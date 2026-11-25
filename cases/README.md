@@ -84,7 +84,8 @@ Measured on an Apple M3 Ultra, one numerical thread, 2024-05-21 00Z:
 | x1.1024002 (24 km) | 2,566 s, 13.5 GB peak memory | 5,772 s, 60.3 GB peak memory | 25.6 GB |
 
 The 24 km initial condition needs a machine with more than 64 GB of memory. A 1 h float64 CPU forecast of
-`x1.163842-2024052100` from the 60 km initial condition runs to completion with finite values in all output fields.
+`x1.163842-2024052100` from the 60 km initial condition runs to completion with finite values in all output fields. On CPU the 60 km case needs about 90 GB
+of host memory (peak RSS 84 GiB on an Apple M3 Ultra); use a GPU for anything longer than a check.
 Initial conditions from mpas-init are not bitwise equal to the cases' own: terrain comes from a different static
 preparation, so fields differ where the terrain differs.
 
