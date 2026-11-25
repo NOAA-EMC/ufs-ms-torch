@@ -25,8 +25,6 @@ RV = 461.50
 EPS = RD / RV
 EPSM1 = RD / RV - 1.0
 RVRDM1 = RV / RD - 1.0
-CON_ROCP = RD / CP
-CON_T0C = 273.15
 CON_KARMAN = 0.4
 _FPVS_TABLE_CACHE: dict[tuple[str, int | None, torch.dtype], torch.Tensor] = {}
 
@@ -410,7 +408,7 @@ def _apply_stability_outputs(
 
 def _evaluate_stability(*args, thsfc_loc):
     # Float32 evaluates in float64 and rounds each output once (no-op in float64). Every column
-    # computes both stability branches and all three surface types; in the discarded branches float32
+    # computes both stability branches and all three surface types; in the discarded lanes float32
     # backward factors (x**-1.5 at the 1e-30 floor, (a/b)/b) overflow, and 0 * inf is NaN.
     working = args[0].dtype
     if working == torch.float32:
@@ -574,22 +572,8 @@ def fpvs(t: torch.Tensor, table: torch.Tensor | None = None) -> torch.Tensor:
     return base + (xj - jx.to(t.dtype)) * (nxt - base)
 
 
-def _mix_surface_field(state: Mapping[str, torch.Tensor], base: str) -> torch.Tensor:
-    state["dry"]  # a required input: dry is the land case left by wet and icy
-    icy = state["icy"]
-    wet = state["wet"]
-    land = state[f"{base}_lnd"]
-    ice = state[f"{base}_ice"]
-    water = state[f"{base}_wat"]
-    return _where(wet, water, _where(icy, ice, land))
-
-
 def _diagnostic_geometry(q, cfg):
-    fm = q["fm"] if "fm" in q else _mix_surface_field(q, "fm")
-    fh = q["fh"] if "fh" in q else _mix_surface_field(q, "fh")
-    fm10 = q["fm10"] if "fm10" in q else _mix_surface_field(q, "fm10")
-    fh2 = q["fh2"] if "fh2" in q else _mix_surface_field(q, "fh2")
-    ust = q["ust"] if "ust" in q else _mix_surface_field(q, "ustar")
+    fm, fh, fm10, fh2, ust = (q[name] for name in ("fm", "fh", "fm10", "fh2", "ust"))
 
     finite_diag = (torch.abs(fm) > 0.0) & (torch.abs(fh) > 0.0) & (torch.abs(fh2) > 0.0)
     safe_fm = _where(torch.abs(fm) > 0.0, fm, torch.ones_like(fm))
@@ -646,92 +630,24 @@ def _nonruc_humidity(q, cfg, geometry, t2_nonruc, fpvs_table):
     return _where(finite_diag, q2_nonruc, torch.full_like(fm, float("nan")))
 
 
-def _ruc_temperature(q, cfg, geometry):
-    fm, fh, fm10, fh2, ust, finite_diag, safe_fm, safe_fh, safe_fh2, have_2m, fhi, wrk = geometry
-    if cfg.diag_flux:
-        thcon = torch.pow(100000.0 / q["ps"], CON_ROCP)
-        chs2 = ust * CON_KARMAN / safe_fh2
-        th2m = q["tskin"] * thcon - q["shflx"] / chs2
-        t2_ruc_base = th2m / thcon
-    else:
-        t2_ruc_base = q["tskin"] * wrk + q["t1"] * fhi - (GRAV + GRAV) / CP
-    t2_ruc = _where(have_2m, q["lake_t2m"], t2_ruc_base)
-    if cfg.diag_log:
-        d_t = q["t1"] - q["tskin"]
-        ff_t = _clip(1.0 - d_t / 10.0, 0.01, 1.0)
-        fac_t = torch.log((2.0 + 0.05) / (0.05 + ff_t)) / torch.log((q["zf"] + 0.05) / (0.05 + ff_t))
-        t2_alt = q["tskin"] + fac_t * d_t
-        t2_ruc = _where((~have_2m) & (d_t > 0.0), t2_alt, t2_ruc)
-    lower_t = torch.minimum(q["tskin"], q["t1"])
-    upper_t = torch.maximum(q["tskin"], q["t1"])
-    t2_ruc_clamped = torch.minimum(upper_t, torch.maximum(lower_t, t2_ruc))
-    t2_ruc = _where(~have_2m, t2_ruc_clamped, t2_ruc)
-    return t2_ruc, _where(finite_diag, t2_ruc, torch.full_like(fm, float("nan")))
-
-
-def _ruc_humidity(q, cfg, geometry, t2_ruc, fpvs_table):
-    fm, fh, fm10, fh2, ust, finite_diag, safe_fm, safe_fh, safe_fh2, have_2m, fhi, wrk = geometry
-    qmin_diag = _R4_QMIN_DIAG
-    fpvs_t1 = fpvs(q["t1"], fpvs_table)
-    qss_t1 = EPS * fpvs_t1 / (q["ps"] + EPSM1 * fpvs_t1)
-    q1c = _min(q["q1"], qss_t1)
-    qv1 = q1c / (1.0 - q1c)
-    qsfcmr = q["qsurf"] / (1.0 - q["qsurf"])
-    if cfg.diag_flux:
-        chs = q["cdq"] * q["wind"]
-        cqs = chs
-        chs2 = ust * CON_KARMAN / safe_fh2
-        cqs2 = chs2
-        qsfcprox = _max(qv1 + q["evap"] / cqs, qmin_diag)
-        x2m = _max(qsfcprox - q["evap"] / cqs2, qmin_diag)
-        q2_ruc_base = x2m / (1.0 + x2m)
-    else:
-        q2_ruc_base = q["qsurf"] * wrk + _max(q1c, qmin_diag) * fhi
-    q2_ruc = _where(have_2m, q["lake_q2m"], q2_ruc_base)
-    if cfg.diag_log:
-        d_q = qv1 - qsfcmr
-        ff_q = _clip(1.0 - d_q / 0.003, 0.01, 1.0)
-        fac_q = torch.log((2.0 + 0.05) / (0.05 + ff_q)) / torch.log((q["zf"] + 0.05) / (0.05 + ff_q))
-        q2_alt = (qsfcmr + fac_q * d_q) / (1.0 + qsfcmr + fac_q * d_q)
-        q2_ruc = _where((~have_2m) & (d_q > 0.0), q2_alt, q2_ruc)
-    lower_q = torch.minimum(q["qsurf"], q1c)
-    upper_q = torch.maximum(q["qsurf"], q1c)
-    q2_ruc_clamped = torch.minimum(upper_q, torch.maximum(lower_q, q2_ruc))
-    q2_ruc = _where(~have_2m, q2_ruc_clamped, q2_ruc)
-    fpvs_t2_ruc = fpvs(t2_ruc, fpvs_table)
-    qss_t2_ruc = EPS * fpvs_t2_ruc / (q["ps"] + EPSM1 * fpvs_t2_ruc)
-    q2_ruc = _where(~have_2m, _min(q2_ruc, qss_t2_ruc), q2_ruc)
-    if cfg.diag_flux:
-        q2_ruc = _where(~have_2m, _min(q2_ruc, 1.05 * q1c), q2_ruc)
-    return q2_ruc, _where(finite_diag, q2_ruc, torch.full_like(fm, float("nan")))
-
-
-def _dewpoint(q, geometry, t2_ruc, q2_ruc):
-    finite_diag = geometry[5]
-    qmin_diag = _R4_QMIN_DIAG
-    qv = _max(q2_ruc / (1.0 - q2_ruc), qmin_diag)
-    tem = _max(q["ps"] * qv / (EPS - EPSM1 * qv), qmin_diag)
-    dpt2m = 243.5 / (17.67 / torch.log(tem / 611.2) - 1.0) + CON_T0C
-    dpt2m = _min(dpt2m, t2_ruc)
-
-    return _where(finite_diag, dpt2m, torch.full_like(dpt2m, float("nan")))
-
-
 def sfc_diag_run(fields: Mapping[str, torch.Tensor], cfg: SurfaceCaseConfig, *,
                  fpvs_table: torch.Tensor | None = None) -> dict[str, torch.Tensor]:
+    """sfc_diag for a land surface model other than RUC: 10 m wind, 2 m temperature and humidity.
+
+    ``fields`` holds the composite (all-surface) ``fm``, ``fh``, ``fm10``, ``fh2`` and ``ust``. Only the source's
+    RUC branch assigns the 2 m dewpoint, so ``dpt2m`` is NaN. A RUC configuration (``lsm == lsm_ruc``) is refused:
+    the coupled model runs Noah-MP.
+    """
+    if cfg.lsm == cfg.lsm_ruc:
+        raise NotImplementedError("sfc_diag_run does not support the RUC land surface diagnostics (lsm == lsm_ruc)")
     q = fields
     out = dict(q)
     if fpvs_table is None:
         fpvs_table = fpvs_table_like(q["ps"])
     geometry = _diagnostic_geometry(q, cfg)
     out["f10m"], out["u10m_diag"], out["v10m_diag"] = _wind_diagnostics(q, cfg, geometry)
-    if cfg.lsm == cfg.lsm_ruc:
-        t2, out["t2m"] = _ruc_temperature(q, cfg, geometry)
-        q2, out["q2m"] = _ruc_humidity(q, cfg, geometry, t2, fpvs_table)
-        out["dpt2m"] = _dewpoint(q, geometry, t2, q2)
-    else:
-        t2, out["t2m"] = _nonruc_temperature(q, cfg, geometry)
-        out["q2m"] = _nonruc_humidity(q, cfg, geometry, t2, fpvs_table)
-        out["dpt2m"] = torch.full_like(t2, float("nan"))
+    t2, out["t2m"] = _nonruc_temperature(q, cfg, geometry)
+    out["q2m"] = _nonruc_humidity(q, cfg, geometry, t2, fpvs_table)
+    out["dpt2m"] = torch.full_like(t2, float("nan"))
     out["errflg_diag"] = torch.zeros((), dtype=torch.int64, device=q["ps"].device)
     return out

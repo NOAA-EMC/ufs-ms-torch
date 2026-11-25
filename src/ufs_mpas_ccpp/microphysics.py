@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Live R4 TEMPO cap binding; generic microphysics commit is separate."""
+"""Live UFS TEMPO cap binding; generic microphysics commit is separate."""
 
 from dataclasses import dataclass, replace
 import math
@@ -19,7 +19,7 @@ from .convection import apply_convection
 from .convective_clouds import ConvectiveCloudHistory, prepare_convective_clouds
 from .physics_post import finish_microphysics
 from .physics_prefix import PhysicsPrefixResult
-from ufs_physics_common.compile_policy import compiled
+from ufs_physics_common.compile_policy import compiled, stored
 from ufs_physics_common.precision import working_power
 
 from .column_chunks import run_column_chunks
@@ -151,7 +151,7 @@ def _tempo_core(profiles,static):
 
 
 def microphysics_post(fields, *, control):
-    """Selected R4 GFS_MP_generic_post, including its persistent writes.
+    """Selected UFS GFS_MP_generic_post, including its persistent writes.
 
     Source-only mass ledgers are validation output, not numerical state.
     Active precip-type algorithms and radar assimilation are not this scope.
@@ -205,7 +205,8 @@ def microphysics_post(fields, *, control):
         delz = zo-zfrz[:,None]
         fctz = torch.pow(10.,factor[:,None]*torch.where(delz < 0.,0.,delz))
         cuprate = torch.where(convective,f["rainc"]*3.6e6/dtp,1.)
-        ze_conv = fctz*(300.*working_power(cuprate,1.4))[:,None]
+        # One FP64 power per column: stored, so a compiled kernel does not repeat it on every level.
+        ze_conv = fctz*stored(300.*working_power(cuprate,1.4))[:,None]
         ze_mp = torch.pow(10.,.1*f["refl_10cm"])
         dbz_sum = torch.clamp_min(10.*torch.log10(ze_mp+ze_conv),-20.)
         active = convective[:,None] & (levels <= htop[:,None])
@@ -321,7 +322,7 @@ def run_microphysics_sequence(statein, grid, prefix, *, hpbl, ud_mf, prevsq,
     cloud_history, clstp, dtp, dtf, dtidx, coefficients, convection_control,
     cloud_control, tables, min_layer_depth, tempo_control, frain, post_control,
     kdt, avg_max_length, is_photochem, tail_control, parameter_scales=None):
-    """Run the selected R4 cap after prepare_microphysics_prefix.
+    """Run the selected UFS cap after prepare_microphysics_prefix.
 
     The caller owns projection/ozone preparation and the final native commit.
     Persistent updraft and cloud history enter and leave this sequence unchanged

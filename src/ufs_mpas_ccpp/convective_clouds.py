@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""R4 interstitial4 number/ledger updates and persistent cnvc90 history."""
+"""UFS interstitial4 number/ledger updates and persistent cnvc90 history."""
 
 from dataclasses import dataclass, replace
 from math import pi

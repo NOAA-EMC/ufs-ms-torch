@@ -59,7 +59,7 @@ class TridiagonalSolve(torch.autograd.Function):
     Notes:
     - Input `rhs` is expected to have shape `(nCells, nVertLevels + 1)`.
     - The extra last level is the boundary value used during back substitution.
-    - Compatible with gradient checkpointing when
+    - Compatible with gradient checkpointing in later phases when
       `torch.utils.checkpoint(..., use_reentrant=False)` is used.
 
     Second-order extensibility (double backward) options:
@@ -106,7 +106,7 @@ class TridiagonalSolve(torch.autograd.Function):
         We first backprop through step (2), then through step (1). The
         `grad_gamma` term intentionally uses `out_{k+1}` from the final solution
         (saved as `out`), which is the exact dependency in step (2). Correctness
-        is checked with gradcheck.
+        is covered by `tests/test_tridiagonal_solve.py` gradcheck tests.
         """
         a_tri, alpha_tri, gamma_tri, rhs, out = ctx.saved_tensors
         _n_cells, n_levels = a_tri.shape

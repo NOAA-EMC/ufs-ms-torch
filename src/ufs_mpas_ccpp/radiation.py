@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Native bridge to the existing R4 radiation group and its persistent writes.
+"""Native bridge to the existing UFS radiation group and its persistent writes.
 
 The selected MPAS driver creates/resets/destroys Interstitial for every group.
 Only Radtend, radiation Coupling/Intdiag members, Cldprop and Tbd persist here.
@@ -54,7 +54,7 @@ from .radiation_seeds import RadiationSeeds
 from ufs_physics_common.compile_policy import compiled
 from ufs_physics_common import compile_policy
 
-from .column_chunks import rows_view, run_column_chunks, take
+from .column_chunks import rows_view, run_column_chunks, run_full_batch, take, warm_due
 from .runtime_policy import (scheme_column_chunk, cycle_observers_enabled, scheme_compile_selected, step_graphs_enabled,
     sw_daylit_fraction)
 from .surface_containers import Sfcprop
@@ -75,14 +75,15 @@ def _sw_column_regions(*args, **kwargs):
 
 
 _sw_column_regions.__wrapped__ = _sw_daylit_columns
-_sw_column_regions.warm = lambda *args, **kwargs: None
+compile_policy.warm_through(_sw_column_regions)
 compile_policy._compiled[_sw_daylit_columns] = _sw_column_regions
 
 
 # The McICA layer steps read their layer's words as slices of the tempered twist block, in place. The LW and SW
-# sweep blocks and the SW band layer chunks read layer slices and band rows of whole-column or whole-spectrum arrays,
-# which layout normalization would copy at every call. The LW band transport reads each band's g-point rows of the
-# level-major inference gas optics (strided views, which normalization would copy).
+# sweep blocks and the SW band layer chunks read layer slices and band rows of whole-column or whole-spectrum arrays:
+# normalization copied 9,155 of them per 60 km radiation step (85 ms of RTX PRO 6000 kernels). The LW band
+# transport reads each band's g-point rows of the level-major inference gas optics (strided views, which
+# normalization would copy).
 _BORROWED_INPUTS = (_longwave_absorption_v17, _longwave_sources_tensor, _sw_daylit_optics, _mcica_layer_maxrand,
                     _mcica_layer_dcorr, _lw_down_levels, _lw_up_levels, _lw_scatter_up_levels, _lw_scatter_down_levels,
                     _lw_finish_levels, _sw_layer_levels, _sw_adding_levels, _sw_flux_levels, _sw_band_layer_levels,
@@ -91,8 +92,8 @@ _BORROWED_INPUTS = (_longwave_absorption_v17, _longwave_sources_tensor, _sw_dayl
 
 def _radiation_tensor_region(fn):
     # Avoid repeated forward copies of call-local preparation: the interpolation plan and band Planck tables
-    # are views into buffers their compiled producer shares, and layout normalization would copy them at every
-    # call while the originals stay live. These
+    # are views into buffers their compiled producer shares, and layout normalization copied them at every
+    # call while the originals stayed live (6.2 GiB at the 60 km LW absorption peak, round-4 G4a). These
     # islands only read their inputs. AD keeps the canonical layouts: strided reductions need a separate
     # adjoint envelope.
     borrowed = not torch.is_grad_enabled() and fn in _BORROWED_INPUTS
@@ -104,7 +105,7 @@ def _lw_column_regions(columns, **kwargs):
 
 
 _lw_column_regions.__wrapped__ = _lw_columns
-_lw_column_regions.warm = lambda *args, **kwargs: None
+compile_policy.warm_through(_lw_column_regions)
 compile_policy._compiled[_lw_columns] = _lw_column_regions
 
 _SFC_FLUXES = tuple(
@@ -119,6 +120,7 @@ _TOP_FLUXES = (
     "topflw_upfxc",
     "topflw_upfx0",
 )
+_RADTIME_FLUXES = ("fluxlwUP_radtime", "fluxlwDOWN_radtime")
 _COUPLING_SURFACE = (
     "nirbmdi",
     "nirdfdi",
@@ -161,7 +163,7 @@ _SURFACE_INPUTS = (
 
 @dataclass(frozen=True)
 class RadiationCarry:
-    """Column-first persistent radiation members of the selected R4 containers."""
+    """Column-first persistent radiation members of the selected UFS containers."""
 
     radtend: Mapping[str, torch.Tensor]
     coupling: Mapping[str, torch.Tensor]
@@ -414,7 +416,7 @@ def reset_physics_diagnostics(
     step_index: int | None = None, h2o_phys: bool = False, reset: bool | None = None,
     region=None,
 ) -> RadiationCarry:
-    """CCPP_driver/diag_phys_zero for represented selected R4 diagnostics.
+    """CCPP_driver/diag_phys_zero for represented selected UFS diagnostics.
 
     This scope has Noah-MP, no IAU, MYNN or optional UGWP diagnostics; H2O physics with h2o_phys.
     Forecast-total precipitation survives a normal bucket reset. Held radiation,
@@ -493,8 +495,11 @@ for _reset in (reset_radiation_diagnostics, reset_physics_diagnostics):
     compile_policy._compiled[_reset] = _regions
 
 
-def _level_major_copies(prsi, prsl, prslk, gt0, gq0, cnvw):
-    """The column-major inputs radiation computes from, copied level-major (columns innermost) once."""
+def _level_major_copies(prsi, prsl, prslk, gt0, gq0, cnvw, columns=None):
+    """The column-major inputs radiation computes from, copied level-major (columns innermost) once; ``columns``:
+    the aligned columns (``_aligned_index``), gathered in the same copy."""
+    if columns is not None:
+        prsi, prsl, prslk, gt0, gq0, cnvw = (x.index_select(0, columns) for x in (prsi, prsl, prslk, gt0, gq0, cnvw))
     return (prsi.T.contiguous(), prsl.T.contiguous(), prslk.T.contiguous(), gt0.T.contiguous(),
             gq0.permute(2, 1, 0).contiguous(), cnvw.T.contiguous())
 
@@ -506,8 +511,10 @@ def radiation_group_inputs(
     sfcprop: Sfcprop,
     carry: RadiationCarry,
     seeds: RadiationSeeds,
+    columns: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor]:
-    """Map the generated cap's inputs; scratch inouts start at source reset values."""
+    """Map the generated cap's inputs; scratch inouts start at source reset values. ``columns``: the state on these
+    columns (``_aligned_index``): every column input, and the reset values made on them."""
     ncol, nlev = statein.prsl.shape
     if (
         stateout.gq0.shape != (ncol, nlev, 10)
@@ -532,12 +539,13 @@ def radiation_group_inputs(
     # Inputs already in that layout (state in Fortran order) are not copied. Fields
     # radiation only passes on (winds, the previous heating rates, fluxr, phy_f3d) stay views. Values unchanged.
     # With the radiation compiled and no gradient, the copies are one compiled region: Inductor tiles each transpose
-    # (an eager transposing copy reads with a column stride).
+    # (an eager transposing copy reads with a column stride; gq0's took 6 ms per 60 km radiation step on the RTX PRO
+    # 6000).
     copies = (compiled(_level_major_copies)
               if scheme_compile_selected("run_native_radiation") and not torch.is_grad_enabled()
               else _level_major_copies)
     prsi, prsl, prslk, gt0, gq0, cnvw = copies(statein.prsi, statein.prsl, statein.prslk, stateout.gt0,
-                                               stateout.gq0, carry.cnvw)
+                                               stateout.gq0, carry.cnvw, columns)
     state.update(prsi=prsi, prsl=prsl, prslk=prslk)
     state.update(gt0=gt0, gu0=stateout.gu0.T, gv0=stateout.gv0.T)
     state.update(
@@ -547,15 +555,17 @@ def radiation_group_inputs(
         phy_f3d_prev=carry.phy_f3d.permute(2, 1, 0),
         icsdsw=seeds.icsdsw,
         icsdlw=seeds.icsdlw,
-        si=torch.ones(nlev + 1, dtype=statein.prsl.dtype, device=statein.prsl.device),
         semis_prev=carry.radtend["semis"],
         lwhc_prev=carry.radtend["lwhc"].T,
         swhc_prev=carry.radtend["swhc"].T,
         fluxr_prev=carry.intdiag["fluxr"].T,
     )
+    if columns is not None:  # the level-major copies are on the aligned columns already (their extent differs)
+        state = take(state, columns, axis=-1, ncol=ncol)
+    state["si"] = torch.ones(nlev + 1, dtype=statein.prsl.dtype, device=statein.prsl.device)
     # MPAS creates and destroys Interstitial around EACH group, including radiation.
     zero_layer = torch.zeros_like(state["prsl"])
-    state["clouds_prev"] = zero_layer.unsqueeze(0).expand(9, nlev, ncol)
+    state["clouds_prev"] = zero_layer.unsqueeze(0).expand(9, *zero_layer.shape)
     for name in (
         "cld_cnv_frac",
         "cld_cnv_lwp",
@@ -593,36 +603,35 @@ def radiation_group_inputs(
 COLUMN_ALIGNMENT = 4
 
 
-def _aligned_columns(call, columns, **options):
-    """``call(columns)`` on the columns padded to a multiple of ``COLUMN_ALIGNMENT`` (copies of the last column),
-    returning the real columns.
+def _aligned_index(ncol: int, device: torch.device) -> torch.Tensor:
+    """The columns a full-batch radiation call without gradients runs on: the ``ncol`` columns, then copies of the
+    last to a multiple of ``COLUMN_ALIGNMENT``.
 
     The column work slices its column-innermost arrays by band and level, and its sweep regions read those slices
     in place. With a column count that is not a multiple of four, most slices start off a 16-byte boundary, which
     a GPU kernel reads at a fraction of its aligned bandwidth. Each column is computed from its own values, so the
-    real columns are unchanged. The padding runs on every device, so CPU and GPU run one form and the CPU checks
-    cover the code the GPU runs. Calls with gradients keep their columns: their whole-column forms read no slices
-    in place. The padding is 1 to 4 columns (4 for a count already a multiple of four), so every count takes the
-    same gathers and copies and the work per column does not depend on the count.
+    real columns are unchanged. ``radiation_group_inputs`` makes the state on these columns once (the level-major
+    copies gather them in their copy), the whole group runs on them, the SW daylit buffer holds a multiple of four
+    columns, and ``run_native_radiation`` keeps the real columns of the results it reads: no column block copies its
+    inputs (a padded copy of the LW inputs beside the group's own was 2.06 GiB at 60 km). The padding runs on every
+    device, so CPU and GPU run one form and the CPU checks cover the code the GPU runs. Calls with gradients keep
+    their columns: their whole-column forms read no slices in place. The padding is 1 to 4 columns (4 for a count
+    already a multiple of four), so every count takes the same gathers and copies and the work per column does not
+    depend on the count.
     """
-    ncol = columns["p_lay"].shape[-1]
     pad = COLUMN_ALIGNMENT - ncol % COLUMN_ALIGNMENT
-    if torch.is_grad_enabled():
-        return call(columns, **options)
-    device = columns["p_lay"].device
-    index = torch.cat((torch.arange(ncol, device=device), torch.full((pad,), ncol - 1, device=device)))
-    return rows_view(call(take(columns, index, axis=-1, ncol=ncol), **options), 0, ncol, axis=-1, ncol=ncol + pad)
+    return torch.cat((torch.arange(ncol, device=device), torch.full((pad,), ncol - 1, device=device)))
 
 
-def _radiation_group(inputs, config, tables, scales=None):
+def _radiation_group(inputs, config, tables, scales=None, columns=None):
     """The radiation group; with column chunks (runtime_policy.set_column_chunk) its two mains run
-    their column work over chunks of that size.
+    their column work over chunks of that size. ``columns``: ``inputs`` are on these columns (``_aligned_index``).
 
     The shortwave first gathers the daylit columns of the whole mesh, then runs them in chunks, so
     chunks do not reduce the daylit compaction. Under grad each chunk is a checkpoint; with the
     radiation entry selected for compile, column work uses the same tensor regions with or without
     column chunks. The whole-mesh parts before and after the mains (setup to cloud diagnostics;
-    post and fluxr) compile only without gradients (their compiled reverse mode is not validated).
+    post and fluxr) compile only without gradients (their compiled reverse is not qualified).
     ``scales``: the radiation parameter scales by group name (``radiation_parameter_scales``; None: no op).
     """
     chunk = scheme_column_chunk("run_native_radiation")
@@ -632,14 +641,19 @@ def _radiation_group(inputs, config, tables, scales=None):
     def blocks(fn, columns, **options):
         call = compiled(fn) if compile_blocks else fn
         if chunk is None:
-            return _aligned_columns(call, columns, **options)
+            # Full batch: the compiled block's eager first call runs on a slice (column_chunks.run_full_batch).
+            due = warm_due(call, options)
+            return run_full_batch(lambda whole: call(whole, **options), columns,
+                                  ncol=columns["p_lay"].shape[-1], axis=-1,
+                                  warm=(lambda part: call.warm(part, **options)) if due else None, pending=due)
         return run_column_chunks(lambda part: call(part, **options), columns,
                                  ncol=columns["p_lay"].shape[-1], size=chunk, axis=-1, views=True,
                                  warm=(lambda part: call.warm(part, **options)) if compile_blocks else None)
 
     return run_radiation_group(inputs, config, tables=tables, sw_day_fraction=fraction, blocks=blocks,
                                       **({} if scales is None else {"parameter_scales": scales}),
-                                      region=compiled if compile_blocks and not torch.is_grad_enabled() else None)
+                                      region=compiled if compile_blocks and not torch.is_grad_enabled() else None,
+                                      columns=columns, day_multiple=1 if columns is None else COLUMN_ALIGNMENT)
 
 
 def sw_daylit_bound(previous, *, duration_seconds: int, grid: Grid, initial_date: torch.Tensor,
@@ -717,7 +731,7 @@ def run_native_radiation(
         (clock.lsswr == config.lsswr) & (clock.lslwr == config.lslwr),
         "static radiation selection disagrees with the device clock",
     )
-    # atmos_model seeds Stateout before the radiation-step test, but calls no cap on skipped steps.
+    # atmos_model seeds Stateout before the gate, but calls no cap on skipped steps.
     if not (config.lsswr or config.lslwr):
         return NativeRadiationResult(Stateout.from_statein(statein), sfcprop, carry, {})
     config.require_supported()
@@ -743,10 +757,28 @@ def run_native_radiation(
         raise ValueError("native radiation coefficients must share the state device")
     # The radiation group reads these buffers and constructs functional replacements.
     stateout = Stateout(statein.ugrs, statein.vgrs, statein.tgrs, statein.qgrs)
-    inputs = radiation_group_inputs(statein, stateout, grid, sfcprop, carry, seeds)
+    ncol = statein.prsl.shape[0]
+    # A full-batch call without gradients runs on the aligned columns (_aligned_index); the results read below keep
+    # the real columns, in the layout the group gives them.
+    aligned = scheme_column_chunk("run_native_radiation") is None and not torch.is_grad_enabled()
+    columns = _aligned_index(ncol, statein.prsl.device) if aligned else None
+    inputs = radiation_group_inputs(statein, stateout, grid, sfcprop, carry, seeds, columns)
     # The scales enter the compiled group head as 1-element views on the numerical device (parameters.region_views).
     stages = _radiation_group(inputs, config, tables,
-                              parameters.region_views(radiation_parameter_scales(parameter_scales), inputs["prsl"]))
+                              parameters.region_views(radiation_parameter_scales(parameter_scales), inputs["prsl"]),
+                              columns)
+    del inputs
+    if columns is not None:
+        observed = cycle_observers_enabled()
+
+        def real(value, names=None):
+            kept = value if observed or names is None else {name: value[name] for name in names}
+            return rows_view(kept, 0, ncol, axis=-1, ncol=columns.shape[0])
+        stages = {**stages, "pre": real(stages["pre"], ("coszen", "coszdg", "tsfc_radtime")),
+                  "surface": real(stages["surface"]), "lw": real(stages["lw"], _RADTIME_FLUXES),
+                  "cloud_mp": real(stages["cloud_mp"], (*_CLOUD_DIAGNOSTICS, "phy_f3d")), "post": real(stages["post"]),
+                  **({name: real(stages[name]) for name in ("cloud_overlap", "diagnostics", "aerosol", "sw")}
+                     if observed else {})}
     pre, surface, cloud, lw, post = (
         stages[name] for name in ("pre", "surface", "cloud_mp", "lw", "post")
     )
@@ -767,7 +799,7 @@ def run_native_radiation(
             coupling[name] = post[name]
     coupling["tsfc_radtime"] = pre["tsfc_radtime"]
     coupling["htrlw"] = post["htrlwu"].T
-    for name in ("fluxlwUP_radtime", "fluxlwDOWN_radtime"):
+    for name in _RADTIME_FLUXES:
         coupling[name] = lw[name].T
     diag = dict(carry.intdiag)
     for name in (*_TOP_FLUXES, "total_albedo"):

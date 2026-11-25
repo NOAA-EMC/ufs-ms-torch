@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Selected R4 unified gravity-wave drag assembly and live host binding."""
+"""Selected UFS unified gravity-wave drag assembly and live host binding."""
 
 from collections.abc import Mapping
 from dataclasses import replace
@@ -29,7 +29,7 @@ def unified_gwd(fields: Mapping[str, torch.Tensor], *, dtp: torch.Tensor,
                 control: Mapping[str, object], launch_level: int = 54):
     """Execute legacy -> PSL -> nonstationary drag with source-owned winds.
 
-    The selected R4 parent uses UGWP-v0 plus the PSL SS/TOFD implementation.
+    The selected UFS parent uses UGWP-v0 plus the PSL SS/TOFD implementation.
     Alternative versions and the alternate PSL LS/BL solver reject execution.
     """
     if not control["do_ugwp_v0"] or not control["do_gwd_opt_psl"] or control["do_gsl_drag_ls_bl"]:

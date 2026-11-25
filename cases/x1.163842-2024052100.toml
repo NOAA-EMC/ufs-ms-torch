@@ -1,0 +1,189 @@
+[case]
+id = "x1.163842-2024052100"
+mesh = "x1.163842"
+cells = 163842
+start = "2024-05-21_00:00:00"
+suite = "MPAS_GFS_v17_target"
+dt_seconds = 360
+
+[[file]]
+path = "aeroclim.m01.nc"
+bytes = 757348864
+sha256 = "6b6855b75246226fd45fead9a2f440abc0bebc0914f1ebe275b7a9702f4b2144"
+role = "aeroclim.m01.nc"
+url = "https://noaa-nws-global-pds.s3.amazonaws.com/fix/aer/20220805/merra2.aerclim.2014-2023.m01.nc"
+
+[[file]]
+path = "aeroclim.m05.nc"
+bytes = 748772000
+sha256 = "40cf8ae62289358c3751414c80bb9d348e3130e89912f98815fde71a1b07b835"
+role = "aeroclim.m05.nc"
+url = "https://noaa-nws-global-pds.s3.amazonaws.com/fix/aer/20220805/merra2.aerclim.2014-2023.m05.nc"
+
+[[file]]
+path = "aeroclim.m06.nc"
+bytes = 748567804
+sha256 = "0e9f306750ecb537b640e8cfb3bc83e0ca426c479cf2f653afd882c2493f9340"
+role = "aeroclim.m06.nc"
+url = "https://noaa-nws-global-pds.s3.amazonaws.com/fix/aer/20220805/merra2.aerclim.2014-2023.m06.nc"
+
+[[file]]
+path = "ccn_activate.bin"
+bytes = 35288
+sha256 = "f2b8d3916560f9046f89f8ac5f32c5292a1800498fd75301e422f147c82a3dbd"
+role = "ccn_activate.bin"
+url = "https://noaa-nws-global-pds.s3.amazonaws.com/fix/am/20220805/CCN_ACTIVATE.BIN"
+
+[[file]]
+path = "co2historicaldata_2024.txt"
+bytes = 24484
+sha256 = "32e61959c44066c243fac9178354a99dcd89a76adfd3704e07de5c16aa12d5d1"
+role = "co2historicaldata for 2024; co2historicaldata for 2025"
+url = "https://noaa-nws-global-pds.s3.amazonaws.com/fix/am/20220805/fix_co2_proj/global_co2historicaldata_2024.txt"
+
+[[file]]
+path = "freeze_water_data_tempo_v3"
+bytes = 254944800
+sha256 = "4624120418c25b9c84865c7ab3e15fc4185437e947f23e308fd5f8f51d19aa54"
+role = "freeze_water_data_tempo_v3"
+url = "https://noaa-ufs-regtests-pds.s3.amazonaws.com/input-data-20260621/FV3_input_data_TEMPO/freeze_water_data_tempo_v3"
+
+[[file]]
+path = "gfs.20240521.00Z.x1.163842.full-tracer.surface-v8-gwd.runtime.nc"
+bytes = 2145708344
+sha256 = "380fe3896225758b3a79d532adbd3aa7dc2a73da6efb5a800be744958552bd09"
+role = "initial conditions"
+
+[[file]]
+path = "global_h2oprdlos.f77"
+bytes = 778256
+sha256 = "2d710cc6a58e077bcd4f0b8440dbe23397636d677aa442b311b6fec67a3e6f61"
+role = "global_h2oprdlos.f77"
+url = "https://noaa-nws-global-pds.s3.amazonaws.com/fix/am/20220805/global_h2o_pltc.f77"
+
+[[file]]
+path = "global_o3prdlos.f77"
+bytes = 1114844
+sha256 = "41315c2c3ae49311a6e2ca36b0e08ace6242e1d15cf3ae08f2f90644094a5cc5"
+role = "global_o3prdlos.f77"
+url = "https://noaa-nws-global-pds.s3.amazonaws.com/fix/am/20220805/ozprdlos_2015_new_sbuvO3_tclm15_nuchem.f77"
+
+[[file]]
+path = "input.nml"
+bytes = 5431
+sha256 = "97e7f59abc37acf9fe91d3fa2c4fb2eff2b6cea0ae145220977c71038e9aa504"
+role = "input.nml"
+local = "x1.163842-2024052100/input.nml"
+
+[[file]]
+path = "namelist.atmosphere"
+bytes = 1852
+sha256 = "23bf8fb6783cf3c496e4c03c0eaea372f75342e91d8b9f45c2acbe8f067d45c6"
+role = "namelist.atmosphere"
+local = "x1.163842-2024052100/namelist.atmosphere"
+
+[[file]]
+path = "noahmptable.tbl"
+bytes = 69015
+sha256 = "e00d7df6716da98db8ff0b5e7ba16fa3a9b88e32cd04adfd283902381b96d107"
+role = "noahmptable.tbl"
+url = "https://raw.githubusercontent.com/NCAR/ccpp-physics/3a361b2440e73f8c734d05a2ddcae2d69d7abc85/physics/SFC_Models/Land/Noahmp/noahmptable.tbl"
+
+[[file]]
+path = "optics_BC.dat"
+bytes = 202000
+sha256 = "54c3050d0db8ce8fa238d235cb414cfd662258c5e04f9db4f0e24d0db5e575a9"
+role = "optics_BC.dat"
+url = "https://noaa-nws-global-pds.s3.amazonaws.com/fix/lut/20220805/optics_BC.v1_3.dat"
+
+[[file]]
+path = "optics_DU.dat"
+bytes = 461637
+sha256 = "49cb1d7d92147711a8d9a19f49700aaf8890a0bdf5ccb31032af119b2e9a7450"
+role = "optics_DU.dat"
+url = "https://noaa-nws-global-pds.s3.amazonaws.com/fix/lut/20220805/optics_DU.v15_3.dat"
+
+[[file]]
+path = "optics_OC.dat"
+bytes = 202000
+sha256 = "e1b465500cfb52a8a126d1369d547e57dc777c89c8cc6a5b029cc074b2d3e850"
+role = "optics_OC.dat"
+url = "https://noaa-nws-global-pds.s3.amazonaws.com/fix/lut/20220805/optics_OC.v1_3.dat"
+
+[[file]]
+path = "optics_SS.dat"
+bytes = 502753
+sha256 = "32b1d728db069ed9157f6d6a1b425a2370d6ddd67136787cb402369ee52fb33a"
+role = "optics_SS.dat"
+url = "https://noaa-nws-global-pds.s3.amazonaws.com/fix/lut/20220805/optics_SS.v3_3.dat"
+
+[[file]]
+path = "optics_SU.dat"
+bytes = 101749
+sha256 = "e116cae06300b957529514a0415cfc8f56dee319c041fdc52295c0b257a67ac9"
+role = "optics_SU.dat"
+url = "https://noaa-nws-global-pds.s3.amazonaws.com/fix/lut/20220805/optics_SU.v1_3.dat"
+
+[[file]]
+path = "qr_acr_qg_data_tempo_v3"
+bytes = 674697960
+sha256 = "537d784eb479ca98c82b0c7f33530b3fff984a8c1181c7b08c5e1f1d5d6ee926"
+role = "qr_acr_qg_data_tempo_v3"
+url = "https://noaa-ufs-regtests-pds.s3.amazonaws.com/input-data-20260621/FV3_input_data_TEMPO/qr_acr_qg_data_tempo_v3"
+
+[[file]]
+path = "qr_acr_qs_data_tempo_v3"
+bytes = 43764192
+sha256 = "09e1037a6dd79bb848b344332d9b33e53df15d356c222a3080eed6f5f5882ceb"
+role = "qr_acr_qs_data_tempo_v3"
+url = "https://noaa-ufs-regtests-pds.s3.amazonaws.com/input-data-20260621/FV3_input_data_TEMPO/qr_acr_qs_data_tempo_v3"
+
+[[file]]
+path = "rrtmgp/rrtmgp-cloud-optics-coeffs-lw.nc"
+bytes = 32212
+sha256 = "443eae499e46e871163eb379ea975cea01f65b8b45d5524bd79ee50ea5eb3773"
+role = "rrtmgp-cloud-optics-coeffs-lw.nc"
+url = "https://noaa-nws-global-pds.s3.amazonaws.com/fix/am/20220805/rrtmgp-cloud-optics-coeffs-lw.nc"
+
+[[file]]
+path = "rrtmgp/rrtmgp-cloud-optics-coeffs-reordered-sw.nc"
+bytes = 29380
+sha256 = "189ae00e97f41d3c2c8de793786aa47d7d21a6bfd87adab64965231f7002b96c"
+role = "rrtmgp-cloud-optics-coeffs-reordered-sw.nc"
+url = "https://raw.githubusercontent.com/earth-system-radiation/rte-rrtmgp/74a0e098b2163425e4b5466c2dfcf8ae26d560a5/extensions/cloud_optics/rrtmgp-cloud-optics-coeffs-reordered-sw.nc"
+
+[[file]]
+path = "rrtmgp/rrtmgp-data-lw-g128-210809.nc"
+bytes = 16333600
+sha256 = "77c39fc74e5cddf3aef4c1cf1ccc73aba5008cdb32b22a56ad068fb517ecbebd"
+role = "rrtmgp-data-lw-g128-210809.nc"
+url = "https://noaa-nws-global-pds.s3.amazonaws.com/fix/am/20220805/rrtmgp-data-lw-g128-210809.nc"
+
+[[file]]
+path = "rrtmgp/rrtmgp-data-sw-g112-210809.nc"
+bytes = 7537668
+sha256 = "74f699d147cd5074eb495793a1fafd2924442d0350c06295f8e6a00b738cf932"
+role = "rrtmgp-data-sw-g112-210809.nc"
+url = "https://noaa-nws-global-pds.s3.amazonaws.com/fix/am/20220805/rrtmgp-data-sw-g112-210809.nc"
+
+[[file]]
+path = "solarconstant_noaa_an.txt"
+bytes = 7973
+sha256 = "d2177cf38b60ac4fca23524aa1d187bed58dfcd412e96a6a3c50c9cef9b71cb8"
+role = "solarconstant_noaa_an.txt"
+url = "https://noaa-nws-global-pds.s3.amazonaws.com/fix/am/20220805/global_solarconstant_noaa_an.txt"
+
+[[file]]
+path = "ugwp_limb_tau.nc"
+bytes = 5352
+sha256 = "71d47ea24d9c81996dd7ebead8be2f5b903ca2917385a14460ef1a3d157f8f86"
+role = "ugwp_limb_tau.nc"
+url = "https://raw.githubusercontent.com/ufs-community/MPAS-Model/f23f9801bc98821527b016380442bc21be3b9629/src/core_atmosphere/physics/physics_wrf/files/ugwp_limb_tau.nc"
+
+[[file]]
+path = "x1.163842.grid.nc"
+bytes = 224139172
+sha256 = "e90ac8fadbe1330f3e4ef26bccb3125e37cc7031c70affeb68c2b69860c69c0c"
+role = "mesh"
+url = "https://www2.mmm.ucar.edu/projects/mpas/atmosphere_meshes/x1.163842.tar.gz"
+member = "x1.163842.grid.nc"

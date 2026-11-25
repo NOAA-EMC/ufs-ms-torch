@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Selected R4 SAMF cores and real-cap post diagnostics."""
+"""Selected UFS SAMF cores and real-cap post diagnostics."""
 
 from dataclasses import dataclass, replace
 
@@ -22,7 +22,7 @@ from sa_sas_shallow_convection_torch.state import SaSasShallowConvectionState
 from sa_tke_edmf_torch.diagnostics import add_diagnostic_
 from ufs_physics_common import compile_policy
 from . import parameters
-from .containers import static_tensor, assert_all_finite, _finite_flags
+from .containers import static_tensor, assert_all_finite, device_message, _finite_flags
 from .photochemistry import photochemistry_post
 from .physics_prefix import PhysicsPrefixResult
 from .precision import WORKING_DTYPES, working_like
@@ -74,7 +74,7 @@ def convection_core(fields, *, control, shallow=False):
     t = f["t1"]
     if t.ndim != 2 or t.dtype not in WORKING_DTYPES or min(t.shape) < 1:
         raise ValueError("convection requires nonempty float32/float64 column profiles")
-    # Source optional sigma/omega, MYNN, MG and CA arguments are null in R4.
+    # Source optional sigma/omega, MYNN, MG and CA arguments are null in the UFS Fortran code.
     zero = t.new_zeros(())
     zero_profile, zero_column = zero.expand_as(t), zero.expand(t.shape[0])
     for name in ("qmicro", "sigmain", "sigmaout", "omegain", "omegaout",
@@ -131,7 +131,7 @@ def convection_core(fields, *, control, shallow=False):
 def convection_post(fields, *, control, shallow=False):
     """Source post with live diagnostic slots, cloud carry and water correction.
 
-    This selects TEMPO, SAMF and the R4 tracer table. The source's stderr ledger
+    This selects TEMPO, SAMF and the UFS tracer table. The source's stderr ledger
     output is not reproduced.
     """
     if type(shallow) is not bool:
@@ -185,7 +185,7 @@ def convection_post(fields, *, control, shallow=False):
         if names:
             finite = torch.cat(finite).all()
             message = f"nonfinite convection post (one of: {', '.join(names)})"
-            torch_compat.assert_async(finite, message[:250] + "...)" if finite.is_cuda and len(message) >= 255 else message)
+            torch_compat.assert_async(finite, device_message(message, finite.device))
         return result
     assert_all_finite(f, "convection post", exclude=("dtend",))
     return _convection_post_tensors(f, control=control, shallow=shallow)
@@ -295,9 +295,9 @@ _FIELD_SCALES = {"deep": {"samf.tau_deep": "tau_scale", "samf.cinpcr_deep": "cin
                           "samf.rhcrt_deep": "rhcrt_scale"},
                  "shal": {"samf.tau_shal": "tau_scale", "samf.cinpcr_shal": "cinpcr_scale",
                           "samf.rhcrt_shal": "rhcrt_scale"}}
-# samf.tau_shal has a weak effect: the shallow dtconv reaches the outputs only
+# samf.tau_shal is tier 2 (registry note): the shallow dtconv reaches the outputs only
 # through advfac = min(cat_adj_shal*tauadv/dtconv, 1), capped at 1 (or dtconv at its clamp) on every stored shallow
-# column at s = 1, so it has no gradient there at s = 1 (s = 0.5 does change outputs).
+# column at s = 1, so it has no gradient there at s = 1 (s = 0.5 changes outputs on cycle 1).
 
 
 def _scaled_coefficients(coefficients, parameter_scales):
@@ -413,5 +413,5 @@ def _apply_convection_regions(*args, **kwargs):
 
 
 _apply_convection_regions.__wrapped__ = apply_convection
-_apply_convection_regions.warm = lambda *args, **kwargs: None
+compile_policy.warm_through(_apply_convection_regions)
 compile_policy._compiled[apply_convection] = _apply_convection_regions

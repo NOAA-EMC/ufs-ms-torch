@@ -12,23 +12,23 @@ POLICY = SRC / "ufs_physics_common" / "compile_policy.py"
 
 
 def test_import_refuses_another_torch_release():
-    code = "import torch\ntorch.__version__ = '2.8.1'\nimport mpas_pytorch._torch_compat\n"
+    code = "import torch\ntorch.__version__ = '2.15.1'\nimport mpas_pytorch._torch_compat\n"
     done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=300, check=False)
     assert done.returncode != 0
-    assert "RuntimeError" in done.stderr and "torch==2.8.0" in done.stderr, done.stderr[-2000:]
+    assert "RuntimeError" in done.stderr and "torch==2.15.0" in done.stderr, done.stderr[-2000:]
 
 
-@pytest.mark.parametrize("version", ["2.8.1", "2.9.0+cu128"])
+@pytest.mark.parametrize("version", ["2.15.1", "2.16.0+cu132"])
 def test_exact_numerics_refuses_another_torch_release(version, monkeypatch):
     from mpas_pytorch import _torch_compat
     from ufs_physics_common import compile_policy
 
     monkeypatch.setattr(torch, "__version__", version)
-    with pytest.raises(RuntimeError, match="torch==2.8.0"):
+    with pytest.raises(RuntimeError, match="torch==2.15.0"):
         _torch_compat.require_supported_torch()
-    with pytest.raises(RuntimeError, match="torch==2.8.0"):
+    with pytest.raises(RuntimeError, match="torch==2.15.0"):
         compile_policy.install_exact_numerics()
-    monkeypatch.setattr(torch, "__version__", "2.8.0+cpu")  # a local build of the supported release
+    monkeypatch.setattr(torch, "__version__", "2.15.0+cpu")  # a local build of the supported release
     _torch_compat.require_supported_torch()
 
 

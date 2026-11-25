@@ -17,7 +17,7 @@ from sa_sas_deep_convection_torch.thermo import _fpvs_table_for_device
 
 
 def run(state: SaSasDeepConvectionState) -> SaSasDeepConvectionState:
-    """Run lines 3373-3500 of ``samfdeepcnv_run``."""
+    """Run lines 3373-3500 of ``samfdeepcnv_run`` for the approved active case."""
     _, KM, NN, NTR, NTC = runtime_dimensions(state)
 
     cnvflg = state.require("cnvflg")

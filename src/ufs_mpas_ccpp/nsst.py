@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Live R4 NSST surface update, with source-ordered masks and guess restoration."""
+"""Live UFS NSST surface update, with source-ordered masks and guess restoration."""
 
 from __future__ import annotations
 
@@ -70,7 +70,7 @@ def sfc_nst_run(fields, solhr, table, control: NSSTControl):
     """Update all 26 source writes, retaining untouched input buffers."""
     active = fields["wet"] & fields["flag_iter"] & (fields["use_lake_model"] != 1)
     eligible = fields["wet"] & (fields["use_lake_model"] != 1)
-    # Neutralize only source-inactive rows before singular arithmetic.
+    # Neutralize only source-inactive rows before singular arithmetic (A1).
     f = {
         name: torch.where(active, fields[name], value)
         for name, value in {

@@ -38,7 +38,11 @@ def select(scales: Mapping[str, torch.Tensor] | None, names: Mapping[str, str],
     """The scales of ``names`` (registry key -> scheme name) present in ``scales``, by scheme name, in the order of
     ``names``; empty when none is present. With ``like``, as 1-element views on its device and dtype
     (``region_views``), for the arguments of a compiled region."""
-    picked = {name: value for key, name in names.items() if (value := scale(scales, key)) is not None}
+    picked = {}
+    for key, name in names.items():  # a loop: a walrus in a comprehension is a cell Dynamo cannot read (torch 2.15)
+        value = scale(scales, key)
+        if value is not None:
+            picked[name] = value
     return picked if like is None else region_views(picked, like)
 
 

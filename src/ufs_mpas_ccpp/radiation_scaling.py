@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""R4 dcyc2t3: consume held radiation inside the physics group.
+"""UFS dcyc2t3: consume held radiation inside the physics group.
 
 The selected source disables the LW Jacobian adjustment. Its optional Jacobian
 branch remains unsupported; it must not silently use unadjusted heating.

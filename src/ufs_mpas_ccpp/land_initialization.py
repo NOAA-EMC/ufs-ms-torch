@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Selected R4 cold Noah-MP state written by GFS_phys_time_vary_init."""
+"""Selected UFS cold Noah-MP state written by GFS_phys_time_vary_init."""
 
 from __future__ import annotations
 

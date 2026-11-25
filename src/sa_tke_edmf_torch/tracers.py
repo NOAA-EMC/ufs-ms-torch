@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Tracer-layout rules of GFS_PBL_generic_pre/post and the satmedmfvdifq index arguments.
 
-Without ``config["tracer_layout"]`` the legacy layout applies (species slots
+Without ``config["tracer_layout"]`` the legacy profile layout applies (species slots
 from ``constants``, TKE last, ``vdftra = qgrs``). With a layout mapping (1-based
 indices ``ntqv ntcw ntiw ntrw ntsw ntgl ntinc ntrnc ntke ntoz``) the CCPP rules
 apply: when ``nvdiff == ntrac``, ``ntkev = nvdiff /= ntke`` and ``imp_physics`` is

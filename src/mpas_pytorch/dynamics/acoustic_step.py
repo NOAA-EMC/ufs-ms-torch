@@ -898,7 +898,8 @@ def _acoustic_step_acoustic_solve_region(
         full_width_levels=full_width,
     )
 
-    # Default execution keeps Thomas k-ordering. Scan recurrences are opt-in.
+    # Default execution keeps Thomas k-ordering. Scan recurrences are opt-in until
+    # the drift-proof/budget chain authorizes them for production.
     rw_rows = tridiagonal_solve(
         a_tri_active, alpha_tri_active, gamma_tri_active, rw_rows
     )
@@ -1880,8 +1881,8 @@ def atm_advance_acoustic_step_work(
             rtheta_pp_old: Previous rho*theta perturbation
             rw_p: Updated rho*w perturbation
             wwAvg: Updated accumulated rho*omega
-            w: Vertical velocity (unchanged)
-            exner: Exner function (unchanged)
+            w: Vertical velocity (unchanged in this version)
+            exner: Exner function (unchanged in this version)
     """
     device = require_consistent_device(
         "atm_advance_acoustic_step_work",
@@ -2354,10 +2355,6 @@ def atm_advance_acoustic_step_work(
                 )
             )
         else:
-            if acoustic_flux_solve_region is None:
-                raise RuntimeError(
-                    "acoustic-step acoustic solve callable was not initialized"
-                )
             rw_rows, ww_rows, rho_patch, rtheta_patch = acoustic_flux_solve_region(
                 nVertLevels=nVertLevels,
                 dts=dts,

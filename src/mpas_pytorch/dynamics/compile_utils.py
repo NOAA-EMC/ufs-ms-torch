@@ -150,12 +150,12 @@ _COMPILED_FORWARD_AD_EXPERIMENT_TARGETS = frozenset(
         "acoustic_step_horizontal_momentum_pack_region",
     }
 )
-# Inductor options of differentiable compiles, per region. WORKAROUND, torch 2.8.0 CPU codegen:
-# with pointwise expressions inlined into later kernels, Inductor drops
-# whole gradient terms of these regions (zero VJP for ru in theta-tendency), in the lowering of a
-# sum of index_put scatter-add results. Realizing pointwise nodes avoids it here but miscompiles
-# other regions (monotonic streaming transport), so it is scoped to the regions it fixes.
-# The derivative checks of each compiled region guard it.
+# Inductor options of differentiable compiles, per region. WORKAROUND, torch 2.8.0 CPU codegen
+# (COMPILED_AD_LOG 2026-11-04): with pointwise expressions inlined into later kernels, Inductor drops
+# whole gradient terms of these regions (zero VJP for ru in theta-tendency; 7e-3 on w), bisected to
+# the lowering of a sum of index_put scatter-add results. Realizing pointwise nodes avoids it here but
+# miscompiles other regions (monotonic streaming transport), so it is scoped to the regions it fixes.
+# The section-3 derivative checks of each compiled region guard it.
 _DIFFERENTIABLE_INDUCTOR_OPTIONS: dict[str, dict[str, object]] = {
     name: {"realize_opcount_threshold": 0}
     for name in (
@@ -163,20 +163,33 @@ _DIFFERENTIABLE_INDUCTOR_OPTIONS: dict[str, dict[str, object]] = {
         "dynamics_tendency_theta_horizontal_advection_theta_hadv_section",
         "dynamics_tendency_vertical_velocity_horizontal_mixing_vertical_velocity_vertical_transport_w_tendency_region",
         "dynamics_tendency_dyn_tend_whole_stage",
-        # vorticity's gradient is wrong with inputs captured under AD
+        # vorticity's gradient (rel 0.85 wrong) with inputs captured under AD
         "dynamics_tendency_normal_velocity_mixing_normal_velocity_finalization_u_tendency_region",
     )
+}
+# Inductor options of forward-only compiles, per region. The explicit transport's vertical finish is one
+# pointwise update per [cell, level, scalar] built from the interface fluxes of its level and the next. By
+# default Inductor stores the interior flux [cells, levels-3, scalars] and reads it back: it is reused at two
+# level offsets (more than 4 reads), and its range differs from the update's. With these thresholds the
+# interior flux is formed where it is read (twice, at levels k and k+1): the same operations per
+# element, so the same bits. The divergence itself is assembled with cat, so Inductor still stores it.
+_FORWARD_INDUCTOR_OPTIONS: dict[str, dict[str, object]] = {
+    "explicit_scalar_transport_vertical_finish_region": {
+        "realize_reads_threshold": 64,
+        "realize_opcount_threshold": 1024,
+        "realize_acc_reads_threshold": 64,
+    },
 }
 # Regions whose compiled forward mode may run: the experiment targets, plus regions whose installed
 # evidence covers compiled_forward_ad_jvp (install_compiled_ad_evidence adds them).
 _COMPILED_FORWARD_AD_TARGETS: set[str] = set(_COMPILED_FORWARD_AD_EXPERIMENT_TARGETS)
-# Devices and dtypes compiled-AD evidence may cover.
+# Devices and dtypes compiled-AD evidence may cover (COMPILED_AD_PLAN section 3: derivative checks).
 _COMPILED_AD_EVIDENCE_DEVICES = ("cpu", "cuda", "mps")
 _COMPILED_AD_EVIDENCE_DTYPES = ("float64", "float32")
 # Inductor options of compiles for MPS: Metal kernels take at most 31 buffer arguments, and the
 # default fusion builds kernels with more (the shader then fails to compile).
 _MPS_INDUCTOR_OPTIONS: dict[str, object] = {"max_fusion_size": 4}
-# The ordered column solves read more buffers per kernel: smaller fused groups.
+# The ordered 55-level column solves read more buffers per kernel: smaller fused groups.
 _MPS_REGION_INDUCTOR_OPTIONS: dict[str, dict[str, object]] = {
     name: {"max_fusion_size": 2}
     for name in ("acoustic_step_acoustic_flux_solve_region", "acoustic_step_acoustic_flux_solve_pack_region")
@@ -1209,7 +1222,7 @@ _COMPILE_KERNEL_SPECS: tuple[CompileKernelSpec, ...] = (
         stage="monotonic_scalar_transport",
         cpu_evidence=(),
         gpu_evidence=(),
-        # Compiled VJP bitwise with eager VJP on CPU (5-step state VJP);
+        # Compiled VJP bitwise with eager VJP on CPU (x1.10242 5-step state VJP);
         # cpu_experiment policy only.
         compiled_reverse_ad_policy="cpu_experiment",
     ),
@@ -1364,8 +1377,9 @@ _COMPILE_KERNEL_SPECS: tuple[CompileKernelSpec, ...] = (
         stage="acoustic_step",
         cpu_evidence=(),
         gpu_evidence=(),
-        # Compiled reverse AD on CPU needs both experiment flags; CUDA
-        # admission stays closed.
+        # CPU qualification covers four cases, five outputs, seeds19/73 and
+        # all checkpoint policies. Execution still needs both experiment flags;
+        # CUDA production admission remains closed.
         compiled_reverse_ad_policy="cpu_experiment",
     ),
     _candidate_helper_spec(
@@ -1428,7 +1442,7 @@ _COMPILE_KERNEL_SPECS: tuple[CompileKernelSpec, ...] = (
         cpu_evidence=(),
         gpu_evidence=(),
         allow_hot=False,
-        # Compiled VJP bitwise with eager VJP on CPU (5-step state VJP);
+        # Compiled VJP bitwise with eager VJP on CPU (x1.10242 5-step state VJP);
         # cpu_experiment policy only.
         compiled_reverse_ad_policy="cpu_experiment",
     ),
@@ -2056,6 +2070,22 @@ _COMPILE_KERNEL_SPECS: tuple[CompileKernelSpec, ...] = (
         policy_visible=False,
     ),
     _candidate_helper_spec(
+        "dynamics_tendency_normal_velocity_tendency_normal_velocity_finalization_u_final_padded_region",
+        callable="mpas_pytorch.dynamics.dyn_tend._normal_velocity_tendency_normal_velocity_finalization_u_final_padded_region",
+        owning_module="dyn_tend",
+        expected_callsite=(
+            "dyn_tend._dynamics_tendency_canonical_composition: RK stages 2 and 3, the sections "
+            "dynamics_tendency_normal_velocity_tendency_normal_velocity_section and "
+            "dynamics_tendency_normal_velocity_finalization_u_final_section plus the value-moving public padding "
+            "of the final tendency; compiled whenever both sections are compiled"
+        ),
+        stage="dynamics_tendency_normal_velocity_mixing",
+        cpu_evidence=(),
+        gpu_evidence=(),
+        allow_hot=False,
+        policy_visible=False,
+    ),
+    _candidate_helper_spec(
         "dynamics_tendency_vertical_velocity_horizontal_mixing_vertical_velocity_vertical_transport_w_tendency_padded_region",
         callable="mpas_pytorch.dynamics.dyn_tend._vertical_velocity_horizontal_mixing_vertical_velocity_vertical_transport_w_tendency_padded_region",
         owning_module="dyn_tend",
@@ -2609,7 +2639,7 @@ def install_compiled_ad_evidence(
 
 
 def install_compiled_ad_evidence_file(path: str | os.PathLike[str]) -> tuple[str, ...]:
-    """Install one ``mpas-compiled-ad-evidence.v1`` file."""
+    """Install one ``mpas-compiled-ad-evidence.v1`` file (``fusion_ad_check.py --evidence-dir``)."""
     payload = json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
     if (
         not isinstance(payload, Mapping)
@@ -2639,7 +2669,7 @@ _INSTALLED_AD_EVIDENCE_FILES: dict[str, tuple[int, int]] = {}
 def _install_config_ad_evidence(config: Mapping[str, Any] | None) -> None:
     """Install the evidence files ``config_torch_compile_ad_evidence`` names, once per file version.
 
-    An execution-only key, so a host application admits compiled AD through the configuration it
+    An execution-only key, so a host (I-JEDI) admits compiled AD through the configuration it
     already passes. A named file that does not validate raises: compiled AD was asked for.
     """
     paths = (config or {}).get("config_torch_compile_ad_evidence")
@@ -3079,7 +3109,7 @@ def compile_enabled(config: dict) -> bool:
     """Return whether compile wrapping is enabled for this run."""
     # A caller's per-call execution choice (private, so not part of the continuation
     # identity): run this call's regions eagerly, e.g. a derivative request that the
-    # compiled regions are not validated for.
+    # compiled regions are not qualified for.
     if config.get("_torch_compile_suspended") is True:
         return False
     value = _resolve_config_scalar(config, "config_use_torch_compile", False)
@@ -3342,7 +3372,7 @@ def kernel_compiled_reverse_ad_enabled_for_device(
         )
     )
     # An experiment declaration grants execution, never validation authority.
-    # New targets without AD evidence need BOTH explicit experiment switches.
+    # New targets without AD receipts need BOTH explicit experiment switches.
     if not spec.ad_evidence and not (requested == "experiment" and evidence_generation):
         return False
     if requested == "experiment" and evidence_generation:
@@ -3869,6 +3899,8 @@ def maybe_compile_kernel(
                 )
                 if allow_reverse_autodiff:
                     default_options.update(_DIFFERENTIABLE_INDUCTOR_OPTIONS.get(fn_name, {}))
+                else:
+                    default_options.update(_FORWARD_INDUCTOR_OPTIONS.get(fn_name, {}))
                 cuda_options = dict(default_options)
                 # Raw topology checks do not prove derived payload indices:
                 # CUDA bounds checks stay on except for calls whose consumed
@@ -3880,13 +3912,14 @@ def maybe_compile_kernel(
                     "acoustic_step_acoustic_flux_solve_pack_region",
                     "vertical_implicit_coefficients_vert_imp_coefs",
                 ):
-                    # Ordered column sweeps exceed Inductor's default fusion
+                    # Ordered 55-level sweeps exceed Inductor's default fusion
                     # size. Keep final packing in the region, allowing stores
                     # into output views instead of escaping per-level
                     # temporaries. Scoped to the column-recurrence regions.
                     cuda_options["max_fusion_size"] = 2048
                     # One recurrence per column: the default 1D block of 1024
-                    # columns leaves too few threads in flight. Coordinate-descent
+                    # columns leaves too few threads in flight (60 km A100:
+                    # 20,608 threads for 163,842 columns). Coordinate-descent
                     # tuning searches block/warp launch shapes; it changes how
                     # columns map to threads, never the per-column arithmetic.
                     cuda_options["coordinate_descent_tuning"] = True
@@ -4070,7 +4103,7 @@ def maybe_compile_kernel(
         elif carries_autodiff and not allow_reverse_autodiff:
             reason = "reverse_ad_not_enabled"
         elif carries_autodiff:
-            # Evidence judged these calls only: another signature is a graph the evidence does not cover.
+            # Evidence judged these calls only: another signature is a graph nobody checked.
             judged = _judged_call_signatures(
                 fn_name,
                 _call_device_type(args, kwargs),

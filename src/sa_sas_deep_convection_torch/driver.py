@@ -28,7 +28,7 @@ def _runs_through(through: str, segment_id: str) -> bool:
 
 
 def unsupported_config_reasons(config: dict[str, Any], *, through: str = "V") -> tuple[str, ...]:
-    """Return the reasons ``config`` is not supported by segments A through ``through``."""
+    """Return uncheckpointed target-side branch claims for the requested prefix."""
 
     reasons: list[str] = []
     # Supported tracer-index branches: the legacy table (TKE slot 8, chemistry 6:8)
@@ -106,8 +106,9 @@ def run_sa_sas_deep_convection(
 
 # Gathered columns that three or more compiled cloud-model kernels read: each is stored once
 # instead of being gathered again inside every consumer. The others (one or two consumers, or
-# constant workspace) stay fused into their consumers. The set follows the consumer kernels per
-# column of the compiled deep apply_convection; it changes only performance, not values.
+# constant workspace) stay fused into their consumers. Measured on the compiled deep
+# apply_convection at x1.10242 (2026-10-21, consumer kernels per stored column); the set changes
+# only performance, not values.
 _STORED_COLUMNS = frozenset({
     "buo", "c0t", "cnvflg", "cnvwt", "ctr", "ctro", "dbyo", "del", "dellal", "ecdo", "eta", "etad",
     "gdx", "hcdo", "hcko", "heo", "heso", "kb", "kbcon", "kbcon1", "kd94", "kmax", "ktcon", "ktop", "new_qtr",

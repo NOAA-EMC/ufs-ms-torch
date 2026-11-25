@@ -148,7 +148,7 @@ _DYNAMICS_TENDENCY_REGION_COMPILE_TARGETS = frozenset(
 )
 
 # Evolving fields cross the whole-stage compiled boundary. Dimensions,
-# connectivity, metrics, namelist choices, and runner controls are bound
+# connectivity, metrics, namelist choices, and orchestration controls are bound
 # once by DynamicsTendencyNumericPlan and never appear as runtime compiler inputs.
 _DYNAMICS_TENDENCY_DYNAMIC_ARGUMENT_NAMES = (
     "u",
@@ -196,9 +196,10 @@ _DYNAMICS_TENDENCY_OPTIONAL_DYNAMIC_ARGUMENT_NAMES = frozenset(
     {"visc4_scale", "smagorinsky_scale", "del4u_div_scale", "coef_3rd_scale"}
 )
 
-# Retain these public arguments at the API boundary, but do not expose
+# Retain these legacy/public arguments at the API boundary, but do not expose
 # them as whole-stage compiler inputs.  The canonical numeric body does not read
-# them; the plan passes ``None`` placeholders for them.
+# them.  Tests verify this from the AST so a future equation change cannot
+# silently consume the plan-owned ``None`` placeholders.
 _DYNAMICS_TENDENCY_UNUSED_SOURCE_ARGUMENT_NAMES = (
     "qv_init",
     "exner",
@@ -379,7 +380,7 @@ def resolve_dynamics_tendency_ad_compile_mode(
     device_type = torch.device(device).type
     # Compile changes the ordered adjoint's floating-point accumulation on CPU.
     # Keep the implicit policy exact; compiled modes require an explicit runner
-    # request.
+    # request until their AD drift proof is independently authorized.
     effective = (
         ("whole_region_aot" if whole_region_selected else "eager")
         if requested == "auto"
@@ -1090,7 +1091,7 @@ def _dynamics_tendency_use_ordered_reverse_vjp(
     *tensors: torch.Tensor,
     tangent_tensors: tuple[torch.Tensor, ...] = (),
 ) -> bool:
-    """Use output-owned transposes only for ordinary reverse AD.
+    """Use measured output-owned transposes only for ordinary reverse AD.
 
     A forward tangent on any of ``tensors`` or ``tangent_tensors`` (inputs whose gradient the transpose also
     returns, such as a parameter scale) selects the plain numeric path.
@@ -1701,7 +1702,7 @@ class _NormalVelocityTendencyVerticalTendencyFunction(torch.autograd.Function):
             ctx.n_vert_levels,
             flux_divisor,
         )
-        # Direct callers may omit flux_divisor (eight arguments): one None per remaining input.
+        # Preserve direct callers using the historical eight-argument surface.
         return grad_u, grad_rw, *(None for _ in ctx.needs_input_grad[2:])
 
 
@@ -3511,8 +3512,9 @@ def _edge_advective_cell_tendency_ordered_backward(
         if grad_scale is None:
             grad_scale = adv_coef_3rd_base.new_zeros(())
 
-    # ``sign(ru_edge)`` is locally constant away from its switch at zero, so
-    # the exact smooth-region contribution through the sign selector is zero.
+    # ``sign(ru_edge)`` is locally constant away from its switch at zero.  The
+    # release preflight rejects directions that cross that switch, so the exact
+    # smooth-region contribution through the sign selector is zero.
     grad_ru = grad_ru_direct
     return grad_field, grad_ru, grad_scale
 
@@ -3700,11 +3702,11 @@ def _cell_owned_edge_advective_cell_tendency(
     sign_ru: torch.Tensor,
     coef_3rd_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Cell-owned form of the vertical-velocity-horizontal-advection/theta-horizontal-advection advective cell tendency.
+    """A/B-only cell-owned form of the vertical-velocity-horizontal-advection/theta-horizontal-advection advective cell tendency.
 
     This deliberately trades redundant per-cell edge-flux work for avoiding the
-    global edge-owned ``edge_flux_sum`` tensor. It is not the default path; it
-    serves only CUDA comparison runs.
+    global edge-owned ``edge_flux_sum`` tensor. It is not the default path; it is
+    wired only for controlled CUDA A/B runs.
     """
     safe_adv_cells = _dynamics_tendency_slot_field(edge_adv_cell_relation, 0, "indices")
     adv_coef = _dynamics_tendency_slot_field(edge_adv_cell_relation, 4, "coefficients")
@@ -5362,7 +5364,7 @@ def _subtract_weighted_pair_delta_slots_fortran_order(
     The upstream MPAS loop starts with the accumulated del2 tendency and
     subtracts each edge contribution immediately.  Summing the edge terms first
     and subtracting the total changes the binary64 association and is therefore
-    not bitwise equivalent.
+    not numerically equivalent under the release contract.
     """
     cell1 = _dynamics_tendency_pair_field(cell_pair_relation, 0, "first")
     flux_valid = _dynamics_tendency_pair_field(cell_pair_relation, 2, "valid")
@@ -5399,17 +5401,11 @@ def _subtract_weighted_pair_delta_slots_fortran_order(
                 field_cell2_batch[:, local_slot, :]
                 - field_cell1_batch[:, local_slot, :]
             )
-            valid_all = (
-                flux_valid_all_by_slot is not None and flux_valid_all_by_slot[slot]
+            result = torch.where(
+                flux_valid[:, slot].view(cell1.shape[0], 1),
+                result - contribution,
+                result,
             )
-            if valid_all:
-                result = result - contribution
-            else:
-                result = torch.where(
-                    flux_valid[:, slot].view(cell1.shape[0], 1),
-                    result - contribution,
-                    result,
-                )
     return result
 
 
@@ -6662,8 +6658,47 @@ def _theta_horizontal_advection_theta_finalization_theta_tendency_padded_region(
     )
 
 
+def _normal_velocity_tendency_normal_velocity_finalization_u_final_padded_region(
+    *,
+    output_pads: tuple[Any, ...],
+    tend_u_euler_solve: torch.Tensor,
+    rho_edge_solve: torch.Tensor | None,
+    u_solve: torch.Tensor | None,
+    tend_ru_physics_solve: torch.Tensor | None,
+    apply_rayleigh: bool,
+    rayleigh_coef_inverse: float,
+    rayleigh_damp_level_count: int,
+    **arguments: Any,
+) -> tuple[Any, ...]:
+    """Later RK stages: the normal-velocity-tendency section, its finalization and the public padding in one
+    region, so the section's tendency patch is not stored and read back by a second region. The two
+    sections' own expressions, in the order the eager composition calls them."""
+    tend_u_patch, _ = _normal_velocity_tendency_normal_velocity_owned_section_region(
+        **arguments
+    )
+    return _dynamics_tendency_pad_outputs(
+        _normal_velocity_finalization_u_final_section_region(
+            tend_u_solve=tend_u_patch,
+            tend_u_euler_solve=tend_u_euler_solve,
+            rho_edge_solve=rho_edge_solve,
+            u_solve=u_solve,
+            tend_ru_physics_solve=tend_ru_physics_solve,
+            apply_rayleigh=apply_rayleigh,
+            rayleigh_coef_inverse=rayleigh_coef_inverse,
+            rayleigh_damp_level_count=rayleigh_damp_level_count,
+            n_vert_levels=arguments["n_vert_levels"],
+        ),
+        output_pads,
+    )
+
+
+_LATER_STAGE_NORMAL_VELOCITY_FINALIZATION = (
+    "normal_velocity_tendency_normal_velocity_finalization_u_final"
+)
+
 # Section field -> (padded region, its internal compile name). Each compiles
-# when its section is compiled.
+# when its section is compiled (precedent: the monotonic streaming-tile
+# internal regions).
 _DYNAMICS_TENDENCY_PADDED_SECTIONS = MappingProxyType(
     {
         "mixing_initialization_mixing_initialization": (
@@ -6693,6 +6728,11 @@ _DYNAMICS_TENDENCY_PADDED_SECTIONS = MappingProxyType(
         "theta_horizontal_advection_theta_finalization_theta_tendency": (
             _theta_horizontal_advection_theta_finalization_theta_tendency_padded_region,
             "dynamics_tendency_theta_horizontal_advection_theta_finalization_theta_tendency_padded_region",
+        ),
+        # Compiled when both later-stage sections are (RK stages 2 and 3 only).
+        _LATER_STAGE_NORMAL_VELOCITY_FINALIZATION: (
+            _normal_velocity_tendency_normal_velocity_finalization_u_final_padded_region,
+            "dynamics_tendency_normal_velocity_tendency_normal_velocity_finalization_u_final_padded_region",
         ),
     }
 )
@@ -7067,6 +7107,13 @@ def build_dynamics_tendency_section_ops(
             "theta_horizontal_advection_theta_finalization_theta_tendency": (
                 compile_theta_horizontal_advection_theta_finalization
             ),
+            _LATER_STAGE_NORMAL_VELOCITY_FINALIZATION: all(
+                _DYNAMICS_TENDENCY_SECTION_COMPILE_NAMES[name] in requested
+                for name in (
+                    "normal_velocity_tendency_normal_velocity",
+                    "normal_velocity_finalization_u_final",
+                )
+            ),
         }
         for field_name, compiled in section_compiled.items():
             if not compiled:
@@ -7302,8 +7349,8 @@ def _dynamics_tendency_canonical_composition(
     rt_diabatic_tend: torch.Tensor,  # (nCells+1, nVertLevels)
     scalars: torch.Tensor,  # (nCells+1, nVertLevels, num_scalars)
     t_init: torch.Tensor,  # (nCells+1, nVertLevels)
-    tend_w_pgf: torch.Tensor | None,  # unused
-    tend_w_buoy: torch.Tensor | None,  # unused
+    tend_w_pgf: torch.Tensor | None,  # legacy, currently unused
+    tend_w_buoy: torch.Tensor | None,  # legacy, currently unused
     ur_cell: torch.Tensor,  # (nCells+1, nVertLevels)
     vr_cell: torch.Tensor,  # (nCells+1, nVertLevels)
     qtot: torch.Tensor,  # (nCells+1, nVertLevels) Pre-computed by the caller
@@ -7836,7 +7883,14 @@ def _dynamics_tendency_canonical_composition(
         section_ops.normal_velocity_tendency_normal_velocity
     )
 
-    tend_u_patch, tend_u_euler_patch = normal_velocity_tendency_normal_velocity_section(
+    apply_rayleigh = config_rayleigh_damp_u == 1
+    rayleigh_coef_inverse = 0.0
+    if apply_rayleigh:
+        rayleigh_coef_inverse = 1.0 / (
+            float(config_number_rayleigh_damp_u_levels)
+            * (config_rayleigh_damp_u_timescale_days * seconds_per_day)
+        )
+    normal_velocity_tendency_arguments: dict[str, Any] = dict(
         edge_cell_relation=solve_edge_pair_relation,
         edge_neighbor_relation=edge_neighbor_relation,
         edge_solve_start=edge_solve_start,
@@ -7880,6 +7934,44 @@ def _dynamics_tendency_canonical_composition(
         inv_r_earth=inv_r_earth,
         flux_divisor=flux_divisor,
     )
+    # Later RK stages finalize the tendency in the section's own compiled region when one is built
+    # (compiled forward-only plans): the section's tendency patch is not stored and read back.
+    later_stage_normal_velocity_finalization = (
+        section_ops.padded.get(_LATER_STAGE_NORMAL_VELOCITY_FINALIZATION)
+        if rk_step != 1
+        else None
+    )
+    normal_velocity_mixing_normal_velocity_finalization_completed = False
+    if later_stage_normal_velocity_finalization is not None:
+        (public_outputs["tend_u"],) = later_stage_normal_velocity_finalization(
+            output_pads=((edge_solve_start, nEdges + 1, None),),
+            tend_u_euler_solve=(
+                tend_u_euler_edge_patch[
+                    edge_solve_start - edge_start : edge_solve_end - edge_start, :
+                ]
+                if tend_u_euler_edge_patch is not None
+                else tend_u_euler[edge_solve_start:edge_solve_end, :]
+            ),
+            rho_edge_solve=(rho_edge[solve_edge_slice, :] if apply_rayleigh else None),
+            u_solve=(u[solve_edge_slice, :] if apply_rayleigh else None),
+            tend_ru_physics_solve=(
+                tend_ru_physics[solve_edge_slice, :]
+                if tend_ru_physics is not None
+                else None
+            ),
+            apply_rayleigh=apply_rayleigh,
+            rayleigh_coef_inverse=rayleigh_coef_inverse,
+            rayleigh_damp_level_count=(
+                config_number_rayleigh_damp_u_levels if apply_rayleigh else 0
+            ),
+            **normal_velocity_tendency_arguments,
+        )
+        tend_u_patch = tend_u_euler_patch = None
+        normal_velocity_mixing_normal_velocity_finalization_completed = True
+    else:
+        tend_u_patch, tend_u_euler_patch = normal_velocity_tendency_normal_velocity_section(
+            **normal_velocity_tendency_arguments
+        )
 
     if rk_step == 1:
         if tend_u_euler_edge_patch is None:
@@ -7899,14 +7991,6 @@ def _dynamics_tendency_canonical_composition(
             tend_u_euler_edge_patch = updated_tend_u_euler_edge_patch
 
     tend_u_solve_patch = tend_u_patch
-    apply_rayleigh = config_rayleigh_damp_u == 1
-    rayleigh_coef_inverse = 0.0
-    if apply_rayleigh:
-        rayleigh_coef_inverse = 1.0 / (
-            float(config_number_rayleigh_damp_u_levels)
-            * (config_rayleigh_damp_u_timescale_days * seconds_per_day)
-        )
-    normal_velocity_mixing_normal_velocity_finalization_completed = False
     # =========================================================================
     # SECTION 4: Horizontal mixing for u (del2 and del4)
 
@@ -8209,7 +8293,7 @@ def _dynamics_tendency_canonical_composition(
 
     # =========================================================================
 
-    # Add Euler tendency to tend_u
+    # Add Euler tendency to tend_u (no physics tendency in checkpoint)
 
     if not normal_velocity_mixing_normal_velocity_finalization_completed:
         if tend_u_solve_patch is None:
@@ -8770,7 +8854,7 @@ def _dynamics_tendency_canonical_composition(
         else:
             theta_work_solve = theta_m[cell_slice, :] - t_init[cell_slice, :]
 
-    # Add Euler tendency to tend_theta
+    # Add Euler tendency to tend_theta (no physics tendency in checkpoint)
 
     if tend_theta_solve_patch is None:
         tend_theta_solve_patch = tend_theta[cell_solve_start:cell_solve_end, :]
@@ -8879,7 +8963,7 @@ _DYNAMICS_TENDENCY_WORK_ARGUMENT_NAMES = tuple(
 def _validate_dynamics_tendency_numeric_plan_inputs(
     call_arguments: Mapping[str, Any],
 ) -> None:
-    """Validate runner contracts once, before entering compiled math."""
+    """Validate orchestration contracts once, before entering compiled math."""
     tensor_names = (
         "u",
         "v",

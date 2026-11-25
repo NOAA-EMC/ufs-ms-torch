@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Elapsed-time controls shared by the R4 MPAS host and CCPP timestep setup."""
+"""Elapsed-time controls shared by the UFS MPAS host and CCPP timestep setup."""
 
 from __future__ import annotations
 

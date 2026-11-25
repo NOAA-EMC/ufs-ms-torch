@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Source-defined R4 controls and cold MPAS bridge from initialized buffers."""
+"""Source-defined UFS controls and cold MPAS bridge from initialized buffers."""
 
 from __future__ import annotations
 
@@ -137,11 +137,11 @@ class DiagnosticIndices:
 
 def prepare_r4_diagnostic_indices(physics_namelist: Mapping[str, Any], *,
     frozen_chemistry_rows: tuple[int, ...], device: torch.device | str) -> DiagnosticIndices:
-    """Follow GFS_typedefs fill_dtidx call order for the selected R4 layout.
+    """Follow GFS_typedefs fill_dtidx call order for the selected UFS layout.
 
     The source leaves chemistry indices unset when ntchm=0, but consumes them
     during allocation. Require its frozen positive rows explicitly; these are
-    not portable chemistry defaults.
+    not portable chemistry defaults. No captured dtidx supplies the other rows.
     """
     def value(name, default):
         return _static_namelist_value(physics_namelist, name, default)
@@ -212,7 +212,7 @@ def prepare_r4_diagnostic_indices(physics_namelist: Mapping[str, Any], *,
 
 def prepare_r4_physics_controls(physics_namelist: Mapping[str, Any], *,
     dt_physics: float, dt_dycore: float, device: torch.device | str) -> PhysicsSchemeControls:
-    """Defined R4 surface/prefix/PBL setup, without host containers.
+    """Defined UFS surface/prefix/PBL setup, without captured host containers.
 
     GFS_typedefs supplies defaults, indices and source-ordered area scaling.
     The selected TEMPO allocation has one phy_f2d field and no SHOC fields.
@@ -282,14 +282,14 @@ class ConvectionSchemeControls:
 def prepare_r4_convection_controls(physics_namelist: Mapping[str, Any], *,
     dt_physics: float, dt_dycore: float, ncol: int, device: torch.device | str,
     frozen_unassigned_indices: Mapping[str, int], step_index: int = 1) -> ConvectionSchemeControls:
-    """Selected nonrestart SAMF core/post setup without host containers.
+    """Selected nonrestart SAMF core/post setup without captured containers.
 
-    Reuse the frozen R4 tracer contract and source packing rule. Coefficients live on the numerical
+    Reuse the frozen UFS tracer contract and source packing rule. Coefficients live on the numerical
     device; step flags use the static scheduler index checked by the device clock.
     Five cap indices are unassigned on the source MPAS/TEMPO path.
     Require the frozen-build zeros explicitly, not as portable source defaults.
     Source setup also reads unset ntccn/ntccna; the frozen packing contract
-    fixes its resulting transport flags, not those members' initialization.
+    qualifies its resulting transport flags, not those members' initialization.
     This does not prepare dtidx, ozone forcing, cloud or TEMPO-tail controls.
     """
     for timestep in (dt_physics,dt_dycore):
@@ -385,7 +385,7 @@ def prepare_r4_microphysics_controls(physics_namelist: Mapping[str, Any], *,
 
     The caller must complete TEMPO preparation before setting tempo_initialized.
     The frozen dtidx remains a separate input. Source-declared rows and chemistry
-    process flags do not need host buffers or host reads from device tensors.
+    process flags do not need captured buffers or host reads from device tensors.
     """
     unset = ("ntclamt","nthv","ntrz","ntgz","nthz","ntccn")
     if not isinstance(frozen_unassigned_indices, Mapping) or set(frozen_unassigned_indices) != set(unset):
@@ -486,13 +486,14 @@ def prepare_r4_microphysics_controls(physics_namelist: Mapping[str, Any], *,
 
 
 V17_DATA_YEARS = 2  # the initial year and the next: a run may cross one new year
+RADIATION_DATA_HOURS = 384.0  # the lead whose MERRA-2 months a case prepares
 
 
 def prepare_r4_radiation_config(physics_namelist: Mapping[str, Any], *,
     dt_physics: float, dt_dycore: float, initial_year: int, initial_month: int,
     jdat: torch.Tensor, solhr: torch.Tensor, frozen_smearclds: bool,
     input_dir=None, grid: Grid | None = None, aer_jdat: torch.Tensor | None = None,
-    forecast_hours: float = 384.0) -> RadiationConfig:
+    forecast_hours: float = RADIATION_DATA_HOURS) -> RadiationConfig:
     """Defined selected radiation controls with live device calendar inputs.
 
     GFS_typedefs leaves doGP_smearclds unassigned on the implicit-cloud path.
@@ -635,10 +636,10 @@ class GWDSchemeControls:
 def prepare_r4_gwd_controls(physics_namelist: Mapping[str, Any],
     ugwp_namelist: Mapping[str, Any], *, geometry: ReferenceGeometry,
     input_dir=None) -> GWDSchemeControls:
-    """Selected UGWP-v0/PSL (R4) or UGWP-v1/GSL (GFS v17) controls from source namelists.
+    """Selected UGWP-v0/PSL (base UFS suite) or UGWP-v1/GSL (GFS v17) controls from source namelists.
 
     Resolution stays the device integer from native reference geometry.
-    The nonstationary runtime implements the declared R4 launch/spectrum.
+    The current nonstationary runtime implements the declared UFS launch/spectrum.
     Reject other initialization knobs rather than silently use those constants.
     UGWP v1 (do_ugwp_v1 without do_ugwp_v0) reads ugwp_limb_tau.nc from ``input_dir``.
     """

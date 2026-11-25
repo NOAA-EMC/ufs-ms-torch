@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Port of R4 atmos_coupling.F90 atmospheric projection, without surface reset."""
+"""Port of the UFS atmos_coupling.F90 atmospheric projection, without surface reset."""
 
 from __future__ import annotations
 
@@ -124,7 +124,7 @@ class TracerContract:
 
 
 def r4_tracer_contract() -> TracerContract:
-    """Executed R4 tracer_table/map and post-init nt* controls: all ten owned."""
+    """Executed UFS tracer_table/map and post-init nt* controls: all ten owned."""
     names = ("qv", "qc", "qr", "qi", "qs", "qg", "ni", "nr", "sgs_tke", "o3mr")
     units = ("kg kg-1",) * 6 + ("kg-1", "kg-1", "m2 s-2", "kg kg-1")
     return TracerContract(

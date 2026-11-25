@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Selected R4 PSL small-scale gravity-wave drag and turbulent form drag."""
+"""Selected UFS PSL small-scale gravity-wave drag and turbulent form drag."""
 
 import math
 from collections.abc import Mapping
@@ -50,7 +50,7 @@ def drag_suite_psl(
 ) -> dict[str, torch.Tensor]:
     """Port drag_suite_psl: SS, then TOFD, then large-scale GWD plus blocking (LS/BL).
 
-    R4 (unified_ugwp) runs SS/TOFD after legacy gwdps; GFS v17 (ugwpv1_gsldrag) runs
+    The base UFS suite (unified_ugwp) runs SS/TOFD after legacy gwdps; GFS v17 (ugwpv1_gsldrag) runs
     LS/BL and TOFD here. The source's gsd_diss_ht_opt=0 leaves temperature tendency at zero.
     dx_factor_scale (parameter scale gwd.dx_factor, a device-local scalar in the working dtype, or its 1-element
     view as a compiled region's argument) multiplies the LS effective length cleff = psl_gwd_dx_factor*dx; None

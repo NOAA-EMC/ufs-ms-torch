@@ -36,13 +36,13 @@ from typing import Any
 import torch
 from ufs_physics_common.thermo import phase_latent_heat
 
-from sa_sas_deep_convection_torch.constants import HFUS, HVAP
+from sa_sas_deep_convection_torch.constants import HFUS, HVAP, TTP
 
 
 def detrain_cloud_condensate(ice, liquid, temperature, vapor, entry_vapor, amount, active, cp):
     """Add detrained condensate to the ice and liquid tracers, and heat the cell by the fusion heat of the ice part.
 
-    Deliberate change from GFS v17 (samfdeepcnv.F, samfshalcnv.F):
+    Deliberate change from GFS v17 (samfdeepcnv.F, samfshalcnv.F; Fortran patch samf_detrain_fusion_heat_20261116):
     upstream adds the condensate without heating, so the newly frozen part gives no fusion heat. Here it warms the
     cell by ``HFUS/cp`` per unit of ice on the physics-group entry gas mass, which conserves MPAS internal energy;
     it warms cells where detrained condensate freezes.
@@ -62,7 +62,7 @@ def detrain_cloud_condensate(ice, liquid, temperature, vapor, entry_vapor, amoun
 def evaporate_convective_rain(vapor, temperature, amount, entry_vapor, entry_temperature, active, cp, rd, rv):
     """Evaporate ``amount`` of convective rain into the cell's vapour and cool the cell by its latent heat.
 
-    Deliberate change from GFS v17 (samfdeepcnv.F, samfshalcnv.F):
+    Deliberate change from GFS v17 (samfdeepcnv.F, samfshalcnv.F; Fortran patch samf_rain_phase_transfer_20261116):
     upstream adds ``amount`` to the specific humidity and cools by ``hvap/cp`` at any temperature. Here the vapour
     increment adds exactly ``amount`` of water on the physics-group entry dry-air mass, the other tracers keep their
     dry ratios (``rescale_convective_tracers``), and the cooling uses the latent heat at the entry temperature, so
@@ -75,7 +75,7 @@ def evaporate_convective_rain(vapor, temperature, amount, entry_vapor, entry_tem
     increment = amount * before_den * before_den / (entry_den + amount * before_den)
     changed_vapor = torch.where(active, vapor + increment, vapor)
     anchor = torch.where(active, entry_temperature, 273.16)
-    latent = phase_latent_heat(HVAP, anchor, cp, rd, rv)
+    latent = phase_latent_heat(HVAP, anchor, cp, rd, rv, TTP)
     cooling = (latent / cp) * amount
     changed_temperature = torch.where(active, temperature - cooling, temperature)
     return changed_vapor, changed_temperature, cooling
@@ -235,7 +235,7 @@ def mpas_tempo_layout(*, ntc: int | None = None) -> ConvectionTracerLayout:
 
 
 def legacy_layout(ntrac: int, *, indices: Mapping[str, int], ntk: int, itc: int, ntc: int) -> ConvectionTracerLayout:
-    """The legacy tracer table: nn=ntrac+2, all tracers but qv transported."""
+    """The frozen legacy harness table: nn=ntrac+2, all tracers but qv transported."""
 
     return ConvectionTracerLayout(
         name="legacy",
@@ -342,7 +342,7 @@ def tendencies_from_dclw(
 
 
 def interface_pressure(psp: torch.Tensor, delp: torch.Tensor) -> torch.Tensor:
-    """prsi(:,1)=ps, prsi(:,k+1)=prsi(:,k)-delp(:,k), level by level."""
+    """prsi(:,1)=ps, prsi(:,k+1)=prsi(:,k)-delp(:,k), level by level as in the harness."""
 
     levels = [psp]
     for k in range(delp.shape[1]):
@@ -396,12 +396,12 @@ def samf_water_reconciliation(
 
     The convective rain that leaves a column must equal the water the column lost. The reconciliation (an MPAS
     coupling step in the GFS_DCNV/SCNV generic post, not in upstream GFS v17) moves the column's residual into its
-    vapour, as a fraction of the column vapour limited per step. Deliberate changes from its first form: the
-    residual is measured and applied as water mass on the physics-group entry dry-air mass, the other tracers keep
-    their dry ratios, and the vapour change exchanges the latent heat at the entry temperature
-    (``phase_latent_heat``) in place of ``hvap/cp`` at any temperature. This conserves the transfer's water and
-    MPAS internal energy (not potential or kinetic energy, nor convection's own budget); it changes the reconciled
-    columns' humidity and temperature slightly.
+    vapour, as a fraction of the column vapour limited per step. Deliberate changes from its first form (Fortran
+    patches samf_native_mass_20261115 and samf_reconciliation_heat_20261116): the residual is measured and applied
+    as water mass on the physics-group entry dry-air mass, the other tracers keep their dry ratios, and the vapour
+    change exchanges the latent heat at the entry temperature (``phase_latent_heat``) in place of ``hvap/cp`` at
+    any temperature. This conserves the transfer's water and MPAS internal energy (not potential or kinetic energy,
+    nor convection's own budget); it changes the reconciled columns' humidity and temperature slightly.
     The Fortran error returns become ``errflg = 1`` without a host read.
     """
 
@@ -458,7 +458,7 @@ def samf_water_reconciliation(
 
     eps64 = torch.finfo(gq0.dtype).eps
     safe_rd = torch.where(con_rd > 0.0, con_rd, 1.0)
-    native_latent = phase_latent_heat(con_hvap, entry_temperature, con_cp, safe_rd, con_rv)
+    native_latent = phase_latent_heat(con_hvap, entry_temperature, con_cp, safe_rd, con_rv, TTP)
     # Solve the moist/dry transformation exactly, without a no-op ratio round trip.
     requested_dry = fraction[:, None] * positive_qv / denominator
     requested_k = fraction[:, None] * positive_qv * (1.0 - qv_all) / (1.0 + fraction[:, None] * positive_qv)
@@ -502,10 +502,14 @@ def samf_water_reconciliation(
     thermal_total = thermal.sum()
     latent_total = latent.sum()
     # The totals are sums of cancelling column values, so their rounding follows the size of those values and not of
-    # the totals: otherwise a chunk total near zero in FP32 can fail by rounding alone.
+    # the totals: a chunk total near zero in FP32 failed by rounding alone (2024-02-01, column residuals at most 0.22%).
     water_scale = torch.abs(column_delta).sum() + torch.abs(applied).sum()
     energy_scale = torch.abs(thermal).sum() + torch.abs(latent).sum()
-    water_tol = torch.clamp_min(relative * water_scale, 1.0)
+    # The applied change of a reconciled column rounds as its stored vapour does (column_tol above): the total
+    # admits eight steps of the reconciled columns' vapour too. Without it, a few reconciled columns of a coarse
+    # mesh failed by rounding alone (x1.162 FP32, two columns at 0.03-0.05 steps, above the change-scaled bound).
+    reconciled_vapour = torch.where(fraction != 0.0, column_qv_mass, 0.0).sum()
+    water_tol = torch.clamp_min(relative * water_scale + 8.0 * torch.finfo(gq0.dtype).eps * reconciled_vapour, 1.0)
     energy_tol = torch.clamp_min(relative * energy_scale, 1.0)
     aggregate_error = (
         (torch.abs(raw_total + applied_total) > water_tol)

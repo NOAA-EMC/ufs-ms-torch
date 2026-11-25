@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""R4 Noah-MP/NSST surface allocation and native input bindings."""
+"""UFS Noah-MP/NSST surface allocation and native input bindings."""
 
 from __future__ import annotations
 
@@ -124,7 +124,7 @@ class NativeSurface:
 
 @dataclass(frozen=True)
 class SurfaceControl:
-    """Static host controls for the selected R4 surface mapping."""
+    """Static host controls for the selected UFS surface mapping."""
 
     n_cells_solve: int
     jdat_month: int
@@ -145,7 +145,7 @@ class SoilParameters:
 
 @dataclass(frozen=True)
 class Sfcprop:
-    """Allocated pointer members for R4: Noah-MP, NSST, no lake/fire/MYNN."""
+    """Allocated pointer members for UFS: Noah-MP, NSST, no lake/fire/MYNN."""
 
     slmsk: torch.Tensor
     oceanfrac: torch.Tensor

@@ -346,11 +346,17 @@ def merra2_time_weights(climatology: Merra2Climatology, date: torch.Tensor):
     return slot1, slot2, tx1, tx2
 
 
-def merra2_aer_nm(climatology: Merra2Climatology, prsl: torch.Tensor, date: torch.Tensor) -> torch.Tensor:
-    """``aerinterpol``: ``aer_nm`` ``[NTRCAER, nlay, ncol]`` at layer pressure ``prsl`` ``[nlay, ncol]`` (Pa)."""
+def merra2_aer_nm(climatology: Merra2Climatology, prsl: torch.Tensor, date: torch.Tensor,
+                  columns: torch.Tensor | None = None) -> torch.Tensor:
+    """``aerinterpol``: ``aer_nm`` ``[NTRCAER, nlay, ncol]`` at layer pressure ``prsl`` ``[nlay, ncol]`` (Pa).
+
+    ``columns``: the climatology column of each ``prsl`` column (the host's aligned columns, which repeat the
+    last column); the time interpolation is elementwise, so selecting its columns gives each column its values."""
     slot1, slot2, tx1, tx2 = merra2_time_weights(climatology, date)
     fields = climatology.fields
     aerpm = tx1 * fields.index_select(0, slot1.reshape(1))[0] + tx2 * fields.index_select(0, slot2.reshape(1))[0]
+    if columns is not None:
+        aerpm = aerpm.index_select(-1, columns)
     aerpres = aerpm[NTRCAER]                                   # [LEVSAER, ncol]
     aerpm = aerpm[:NTRCAER]
     p = prsl.unsqueeze(0)                                       # [1, nlay, ncol]

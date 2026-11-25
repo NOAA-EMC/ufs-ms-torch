@@ -643,14 +643,12 @@ def _interp3d_all_gpoints_tensor(
     fminor: torch.Tensor | None = None,
     fpress: torch.Tensor | None = None,
     level_major: bool = False,
-    inference: bool = False,
 ) -> torch.Tensor:
     """Without ``fmajor`` (an inference plan), each corner weight is formed as the plan forms it: the pressure weight
     (``1 - fpress`` or ``fpress``) times the flavor-selected ``fminor`` element. ``level_major`` (that form, as the
     compiled inference regions take it): the result is computed in a ``[nlay, ngpt, ncol]`` buffer and returned as its
     ``[ngpt, nlay, ncol]`` transposed view, so each layer's ``[ncol]`` index and weight rows are read once for all
-    g-points. Every element is the same expression either way. ``inference``: no derivative is formed (the caller
-    decides it once, ``radiation_group._derivative_free``)."""
+    g-points. Every element is the same expression either way."""
     if level_major and fmajor is not None:
         raise ValueError("the level-major interpolation forms its weights from fminor (a plan without fmajor)")
     ngpt = coeff_t.shape[-1]
@@ -660,9 +658,9 @@ def _interp3d_all_gpoints_tensor(
         (1, ngpt, 1) if level_major else (ngpt, 1, 1))
     p_indices = (jpress_arg - 2, jpress_arg - 1)
     t_indices = (jtemp - 1, jtemp)
-    # Backward saves gather indices: share that storage under AD. In inference
+    # Backward saves gather indices: share that storage under AD. Without a derivative
     # each gather releases its index before the larger coefficient temporaries.
-    flavor_indices = (_flavor_indices(flavor, itropo) if not inference and fmajor is not None
+    flavor_indices = (_flavor_indices(flavor, itropo) if fmajor is not None
                       and (fmajor.requires_grad or (scale_by_col_mix and col_mix.requires_grad)) else None)
     # interpolate3D_byflav sums eta first, then pressure, before scaling: ((c0 + c1) + c2) + c3,
     # accumulated as each corner is formed so no corner outlives its addition. One eta gather
@@ -709,12 +707,11 @@ def _interp3d_all_gpoints(
     scale_by_col_mix: bool,
     fpress: torch.Tensor | None = None,
     level_major: bool = False,
-    inference: bool = False,
 ) -> torch.Tensor:
     """``fpress``: the pressure fraction of the interpolation coordinates, for an inference plan (no ``fmajor``);
-    ``level_major`` and ``inference``: ``_interp3d_all_gpoints_tensor``."""
+    ``level_major``: ``_interp3d_all_gpoints_tensor``."""
     coeff_t = coeff.to(device=plan.itropo.device)
-    return _interp3d_all_gpoints_tensor(coeff_t, _gpoint_flavor(table, plan), plan.itropo, plan.jtemp, plan.jpress_arg, plan.jeta, plan.fmajor, plan.col_mix, scale_by_col_mix=scale_by_col_mix, fminor=plan.fminor, fpress=fpress, level_major=level_major, inference=inference)
+    return _interp3d_all_gpoints_tensor(coeff_t, _gpoint_flavor(table, plan), plan.itropo, plan.jtemp, plan.jpress_arg, plan.jeta, plan.fmajor, plan.col_mix, scale_by_col_mix=scale_by_col_mix, fminor=plan.fminor, fpress=fpress, level_major=level_major)
 
 
 def _coefficient_corner_tensor(
@@ -759,7 +756,7 @@ def _interp3d_lw_major_planck_tensor(
     fminor: torch.Tensor | None = None,
     fpress: torch.Tensor | None = None,
     level_major: bool = False,
-    inference: bool = False,
+    inference: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Interpolate LW major absorption and Planck fractions together.
 
@@ -785,7 +782,7 @@ def _interp3d_lw_major_planck_tensor(
         (1, ngpt, 1) if level_major else (ngpt, 1, 1))
     p_indices = (jpress_arg - 2, jpress_arg - 1)
     t_indices = (jtemp - 1, jtemp)
-    flavor_indices = (_flavor_indices(flavor, itropo) if not inference and fmajor is not None
+    flavor_indices = (_flavor_indices(flavor, itropo) if fmajor is not None
                       and (fmajor.requires_grad or col_mix.requires_grad) else None)
 
     # Reverse mode must retain each lookup's index. Only the no-grad eager
@@ -927,9 +924,9 @@ def _interp3d_lw_major_planck(
     band_flavors: tuple[tuple[int, int, int, int], ...] | None = None,
     fpress: torch.Tensor | None = None,
     level_major: bool = False,
-    inference: bool = False,
+    inference: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """``band_flavors`` (``radiation_group.table_metadata``): each band's g-points and flavor pair, for the banded
+    """``band_flavors`` (``radiation_group._table_metadata``): each band's g-points and flavor pair, for the banded
     eager inference form (``_interp3d_lw_major_planck_banded``); ``level_major``, ``inference``:
     ``_interp3d_lw_major_planck_tensor``."""
     if table.planck_fraction is None:
@@ -966,20 +963,10 @@ def _build_plan_and_shortwave_major_tensor(
     gpoint_flavor: torch.Tensor,
     tiny: torch.Tensor,
     kmajor: torch.Tensor,
-    solar_source_quiet: torch.Tensor,
-    solar_source_facular: torch.Tensor,
-    solar_source_sunspot: torch.Tensor,
-    mg: torch.Tensor,
-    sb: torch.Tensor,
-    tsi: torch.Tensor,
-    mg_ref: torch.Tensor,
-    sb_ref: torch.Tensor,
-    solcon: torch.Tensor,
     *,
     ntemp: int,
     npres: int,
     neta: int,
-    apply_solcon: bool,
     coordinates: tuple[torch.Tensor, ...] | None = None,
 ) -> tuple[torch.Tensor, ...]:
     plan_values = _build_interpolation_plan_tensor(
@@ -1010,19 +997,7 @@ def _build_plan_and_shortwave_major_tensor(
         plan_values[6],
         scale_by_col_mix=True,
     )
-    source = _shortwave_solar_source_tensor(
-        solar_source_quiet,
-        solar_source_facular,
-        solar_source_sunspot,
-        mg,
-        sb,
-        tsi,
-        mg_ref,
-        sb_ref,
-        solcon,
-        apply_solcon=apply_solcon,
-    )
-    return (*plan_values, tau_major, source)
+    return (*plan_values, tau_major)
 
 
 def _build_plan_and_lw_major_planck_tensor(
@@ -1043,6 +1018,7 @@ def _build_plan_and_lw_major_planck_tensor(
     ntemp: int,
     npres: int,
     neta: int,
+    inference: bool,
     coordinates: tuple[torch.Tensor, ...] | None = None,
 ) -> tuple[torch.Tensor, ...]:
     plan_values = _build_interpolation_plan_tensor(
@@ -1072,6 +1048,7 @@ def _build_plan_and_lw_major_planck_tensor(
         plan_values[3],
         plan_values[4],
         plan_values[6],
+        inference=inference,
     )
     return (*plan_values, tau_major, pfrac)
 
@@ -1083,9 +1060,11 @@ def _build_plan_and_major(
     tlay: torch.Tensor,
     col_gas: torch.Tensor,
     longwave: bool,
-    solcon: torch.Tensor | float | None = None,
+    inference: bool,
     coordinates: tuple[torch.Tensor, ...] | None = None,
-) -> tuple[_GasInterpolationPlan, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+) -> tuple[_GasInterpolationPlan, torch.Tensor, torch.Tensor | None]:
+    """The interpolation plan with ``fmajor`` and the major absorption (LW: and the Planck fraction, else None) of
+    ``table``; ``inference``: no derivative is formed (LW: ``_interp3d_lw_major_planck_tensor``)."""
     common_args = (
         play,
         tlay,
@@ -1103,24 +1082,11 @@ def _build_plan_and_major(
     if longwave:
         if table.planck_fraction is None:
             raise ValueError("longwave table does not include Planck fractions")
-        values = _build_plan_and_lw_major_planck_tensor(*common_args, table.planck_fraction.to(device=play.device, dtype=play.dtype), ntemp=table.ntemp, npres=table.npres, neta=table.neta, coordinates=coordinates)
-        tau_major, pfrac, source = values[8], values[9], None
+        values = _build_plan_and_lw_major_planck_tensor(*common_args, table.planck_fraction.to(device=play.device, dtype=play.dtype), ntemp=table.ntemp, npres=table.npres, neta=table.neta, inference=inference, coordinates=coordinates)
+        tau_major, pfrac = values[8], values[9]
     else:
-        if (
-            table.solar_source_quiet is None
-            or table.solar_source_facular is None
-            or table.solar_source_sunspot is None
-        ):
-            raise ValueError("shortwave gas table does not include solar source components")
-        dtype = play.dtype
-        device = play.device
-        mg = torch.as_tensor(0.1567652, dtype=dtype, device=device) if table.mg_default is None else table.mg_default.to(device=device, dtype=dtype)
-        sb = torch.as_tensor(902.7126, dtype=dtype, device=device) if table.sb_default is None else table.sb_default.to(device=device, dtype=dtype)
-        tsi = torch.as_tensor(1360.85767381726, dtype=dtype, device=device) if table.tsi_default is None else table.tsi_default.to(device=device, dtype=dtype)
-        apply_solcon = solcon is not None
-        solcon_t = tsi if solcon is None else torch.as_tensor(solcon, dtype=dtype, device=device)
-        values = _build_plan_and_shortwave_major_tensor(*common_args, table.solar_source_quiet.to(device=device, dtype=dtype), table.solar_source_facular.to(device=device, dtype=dtype), table.solar_source_sunspot.to(device=device, dtype=dtype), mg, sb, tsi, torch.full((), 0.1495954, dtype=dtype, device=device), torch.full((), 0.00066696, dtype=dtype, device=device), solcon_t, ntemp=table.ntemp, npres=table.npres, neta=table.neta, apply_solcon=apply_solcon, coordinates=coordinates)
-        tau_major, pfrac, source = values[8], None, values[9]
+        values = _build_plan_and_shortwave_major_tensor(*common_args, ntemp=table.ntemp, npres=table.npres, neta=table.neta, coordinates=coordinates)
+        tau_major, pfrac = values[8], None
     plan = _GasInterpolationPlan(
         itropo=values[0],
         jtemp=values[1],
@@ -1131,7 +1097,7 @@ def _build_plan_and_major(
         col_mix=values[6],
         flavor=values[7],
     )
-    return plan, tau_major, pfrac, source
+    return plan, tau_major, pfrac
 
 
 def _interp2d_all_gpoints_tensor(
@@ -1144,10 +1110,8 @@ def _interp2d_all_gpoints_tensor(
     *,
     upper_coeff: torch.Tensor | None = None,
     level_major: bool = False,
-    inference: bool = False,
 ) -> torch.Tensor:
-    """``level_major`` (the compiled inference form): the same elements in a ``[nlay, ngpt, ncol]`` array;
-    ``inference``: no derivative is formed."""
+    """``level_major`` (the compiled inference form): the same elements in a ``[nlay, ngpt, ncol]`` array."""
     ngpt = coeff_t.shape[-1]
     nlay, ncol = jtemp.shape
     g_axis = 1 if level_major else 0
@@ -1155,8 +1119,7 @@ def _interp2d_all_gpoints_tensor(
     gpt_index = torch.arange(ngpt, dtype=torch.int64, device=jtemp.device).reshape(
         (1, ngpt, 1) if level_major else (ngpt, 1, 1)).expand(shape)
     result = torch.zeros(shape, dtype=coeff_t.dtype, device=coeff_t.device)
-    flavor_indices = (_flavor_indices(flavor, itropo) if not inference
-                      and fminor.requires_grad else None)
+    flavor_indices = _flavor_indices(flavor, itropo) if fminor.requires_grad else None
     # The domain is constant across the four corners. Select table entries
     # before interpolation, not two full spectral interpolants afterward.
     if upper_coeff is not None:
@@ -1308,7 +1271,7 @@ def _accumulate_minor_tau_tensor(
     ngpt: int,
     floor: float | None = None,
     level_major: bool = False,
-    inference: bool = False,
+    inference: bool,
 ) -> torch.Tensor:
     """The lower then the upper domain's records added to ``initial_tau`` (``floor``: clamp_min of the result). Eager
     inference adds them into ``initial_tau`` in place and returns it; otherwise the band slices of both domains are
@@ -1351,7 +1314,7 @@ def _accumulate_minor_tau(
     initial_tau: torch.Tensor,
     floor: float | None = None,
     level_major: bool = False,
-    inference: bool = False,
+    inference: bool,
 ) -> torch.Tensor:
     """``initial_tau`` plus the minor-gas optical depths of both pressure domains, in the source order (``floor``,
     ``level_major``: ``_minor_tau_delta_for_domain_tensor``). With ``inference`` (no derivative) the eager call adds
@@ -1471,7 +1434,6 @@ def _rayleigh_and_finalize_shortwave_tensor(
     threshold: float,
     *,
     level_major: bool = False,
-    inference: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """``level_major``: ``tau_abs`` is the transposed view of a level-major buffer (the compiled inference form); the
     results are level-major too, returned as ``[ngpt, nlay, ncol]`` views: the same elements, each layer's rows read
@@ -1485,7 +1447,6 @@ def _rayleigh_and_finalize_shortwave_tensor(
         fminor,
         upper_coeff=rayleigh_upper_coeff,
         level_major=level_major,
-        inference=inference,
     )
     results = _finalize_shortwave_optics_tensor(
         tau_abs.transpose(0, 1) if level_major else tau_abs,
@@ -1507,11 +1468,10 @@ def _rayleigh_and_finalize_shortwave(
     tau_abs: torch.Tensor,
     moist_plus_dry_column: torch.Tensor,
     level_major: bool = False,
-    inference: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     if table.rayl_lower is None or table.rayl_upper is None:
         raise ValueError("shortwave gas table does not include Rayleigh coefficients")
-    return _rayleigh_and_finalize_shortwave_tensor(table.rayl_lower, table.rayl_upper, _gpoint_flavor(table, plan), plan.jtemp, plan.jeta, plan.fminor, tau_abs, plan.itropo, moist_plus_dry_column, torch.zeros((), dtype=tau_abs.dtype, device=tau_abs.device), 2.0 * torch.finfo(tau_abs.dtype).tiny, level_major=level_major, inference=inference)
+    return _rayleigh_and_finalize_shortwave_tensor(table.rayl_lower, table.rayl_upper, _gpoint_flavor(table, plan), plan.jtemp, plan.jeta, plan.fminor, tau_abs, plan.itropo, moist_plus_dry_column, torch.zeros((), dtype=tau_abs.dtype, device=tau_abs.device), 2.0 * torch.finfo(tau_abs.dtype).tiny, level_major=level_major)
 
 
 __all__ = [

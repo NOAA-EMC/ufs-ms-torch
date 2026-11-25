@@ -22,6 +22,11 @@ overlaps the one before it; the join keeps the overlapped rows of the earlier wi
 are column-local, so both computed the same values). Only the fields a chunk reads cost bytes.
 The kernel must not write its inputs in place (a view would carry the write into the caller's
 tensor, and a recompute under grad would repeat it): a changed version counter raises.
+
+Full batch (``run_full_batch``, no column chunk set) runs one call over all columns. A compiled kernel's
+eager first call still runs on a slice of WARM_COLUMNS columns, as it does before chunks: the first full
+batch then runs the compiled region, so the first step holds the compiled working set, not every eager
+temporary of the whole mesh (at 24 km on 4 GPUs the eager radiation of step 1 ran out of memory).
 """
 
 from __future__ import annotations
@@ -149,7 +154,7 @@ def join(parts: list, *, axis: int, size: int, ncol: int, rows: torch.Tensor | N
 # Columns of the eager first call that primes a compiled chunk kernel (run_column_chunks ``warm``).
 # 1024 = 2 x compaction.MIN_COLUMNS: at every capacity fraction below 1 a compacted region of the slice runs
 # its compacted path, as a whole chunk does, so the warm call registers the same overflow-region bits that
-# compiled regions read (a smaller slice runs dense and leaves them unset, so convection and TEMPO recompile).
+# compiled regions read (64 columns ran dense and left them unset: convection and TEMPO recompiled).
 WARM_COLUMNS = 1024
 
 
@@ -198,6 +203,39 @@ def chunk_size(ncol: int, size: int) -> int:
     return -(-ncol // count)
 
 
+def warm_slice(warm: Callable[[Any], Any], columns: Any, *, count: int, axis: int, ncol: int, views: bool) -> None:
+    """``warm`` (a compiled kernel's eager first call) on the first ``count`` columns, without gradients.
+
+    The eager first call only fills caches; on WARM_COLUMNS columns it does not set the memory peak, as a
+    whole eager chunk or batch did. A slice may overflow a compaction buffer the whole batch fits: its
+    overflow bits are discarded (the flag is put back), so it never forces a rerun.
+    """
+    device = next(t for t in _tensors(columns) if t.ndim and t.shape[axis] == ncol).device
+    flag = overflow_flag(device)
+    before = flag.clone()
+    with torch.no_grad():
+        warm(rows_view(columns, 0, count, axis=axis, ncol=ncol) if views
+             else take(columns, torch.arange(count, device=device), axis=axis, ncol=ncol))
+    flag.copy_(before)
+
+
+def warm_due(region: Any, kwargs: Mapping[str, Any]) -> bool:
+    """True while ``region`` (a ``compile_policy.compiled`` call) would make its eager first call for these
+    keywords. Anything else (the plain function that ``compiled`` returns while a region traces, an
+    orchestration wrapper without that state) has no pending first call to move."""
+    pending = getattr(region, "warm_pending", None)
+    return pending is not None and getattr(region, "warm", None) is not None and pending(kwargs)
+
+
+def run_full_batch(call: Callable[[Any], Any], columns: Any, *, ncol: int, axis: int,
+                   warm: Callable[[Any], Any] | None, pending: bool, views: bool = True) -> Any:
+    """``call(columns)`` in one batch; while ``pending`` (``warm_due``: the compiled ``call`` has not had its eager
+    first call for this signature), ``warm`` first makes that call on WARM_COLUMNS columns (``warm_slice``)."""
+    if warm is not None and pending and ncol > WARM_COLUMNS and not eager_regions_active():
+        warm_slice(warm, columns, count=WARM_COLUMNS, axis=axis, ncol=ncol, views=views)
+    return call(columns)
+
+
 def run_column_chunks(call: Callable[[Any], Any], columns: Any, *, ncol: int, size: int, axis: int,
                       warm: Callable[[Any], Any] | None = None, views: bool = False,
                       warm_columns: int | None = WARM_COLUMNS) -> Any:
@@ -234,16 +272,8 @@ def run_column_chunks(call: Callable[[Any], Any], columns: Any, *, ncol: int, si
 
     grad = torch.is_grad_enabled()
     if warm is not None and not eager_regions_active():
-        # The eager first call only fills caches; on WARM_COLUMNS columns it does not set the memory
-        # peak, as a whole eager chunk would. A slice may overflow a compaction buffer the chunks fit:
-        # its overflow bits are discarded (the flag is put back), so it never forces a rerun.
-        count = size if warm_columns is None else min(warm_columns, size)
-        flag = overflow_flag(device)
-        before = flag.clone()
-        with torch.no_grad():
-            warm(rows_view(columns, 0, count, axis=axis, ncol=ncol) if views
-                 else take(columns, rows[:count], axis=axis, ncol=ncol))
-        flag.copy_(before)
+        warm_slice(warm, columns, count=size if warm_columns is None else min(warm_columns, size),
+                   axis=axis, ncol=ncol, views=views)
     result = None
     for index, start in enumerate(starts):
         part = checkpoint(piece, start, use_reentrant=False) if grad else piece(start)

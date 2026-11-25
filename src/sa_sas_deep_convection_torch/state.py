@@ -102,7 +102,7 @@ def runtime_dimensions(state: SaSasDeepConvectionState) -> tuple[int, int, int, 
 
 
 def tracer_layout(state: SaSasDeepConvectionState):
-    """The resolved convective tracer layout (legacy table when undeclared)."""
+    """The resolved convective tracer layout (legacy harness table when undeclared)."""
     from sa_sas_deep_convection_torch.samf_interstitials import layout_from_config, legacy_layout
 
     layout = layout_from_config(state.config.get("tracer_layout"))

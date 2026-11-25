@@ -482,8 +482,8 @@ def _monotonic_scalar_transport_vertical_neighbor_bounds_numeric(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Local vertical bounds, neighbor bounds and the vertical scalar flux.
 
-    Levels are joined with ``torch.cat`` instead of slice stores, which moves
-    no arithmetic.
+    Same expressions and order as the former inline block: levels are joined
+    with ``torch.cat`` instead of slice stores, which moves no arithmetic.
     """
     so = scalar_old_all[cell_start:cell_stop, :, :]
     sn = scalar_new_all[cell_start:cell_stop, :, :]
@@ -1401,6 +1401,7 @@ def _monotonic_scalar_transport_streaming_scale_prepare_numeric(
     )
     del flux_upwind_candidate
     flux_tmp_edge_patch = dt * flux_edge_patch - flux_upwind_edge_patch
+    del flux_edge_patch
     if return_scratch:
         flux_upwind_last = flux_upwind_edge_patch[:, :, last_scalar].clone()
     if return_scratch:
@@ -1425,7 +1426,7 @@ def _monotonic_scalar_transport_streaming_scale_prepare_numeric(
     if torch.is_grad_enabled():
         # Under AD (eager, or a compiled region tracing for reverse mode) the quotients divide in the
         # working dtype through fct_quotient, whose derivatives never square the denominator: near eps
-        # that square underflows in float32, and the clamp's zero cotangent would then make 0/0. The quotient
+        # that square underflows in float32, and the clamp's zero cotangent then made 0/0. The quotient
         # equals the no-grad path's on every device (IEEE division is correctly rounded).
         scale_in_limited = fct_clamp_01(fct_quotient(
             s_max_patch * rho_zz_int_rows.unsqueeze(2) - scalar_cell_patch,
@@ -1454,18 +1455,16 @@ def _monotonic_scalar_transport_streaming_scale_prepare_numeric(
         scale_out_limited = scale_factor_out.div_(scale_out_cell_patch).clamp_(min=0.0, max=1.0)
         del scale_out_cell_patch
 
+    # The flux after the upwind step: flux_tmp on the active edges; elsewhere the interior-masked flux_edge_patch,
+    # which is zero there (masked by edge_active_mask above), so +0.0 as zeros_like gives it. Formed from flux_tmp
+    # alone, it is not a third edge-level-scalar array beside the upwind and tmp fluxes through the cell updates
+    # (1.01 GiB per 60 km store region on the RTX PRO 6000).
     flux_after = _monotonic_scalar_transport_masked_value_or_zero(
-        flux_edge_patch,
-        edge_interior_mask,
-        mask_all=edge_interior_all,
-    )
-    flux_after = _monotonic_scalar_transport_masked_select(
-        edge_active_mask,
         flux_tmp_edge_patch,
-        flux_after,
+        edge_active_mask,
         mask_all=edge_active_all,
     )
-    del flux_edge_patch, flux_tmp_edge_patch
+    del flux_tmp_edge_patch
     if not return_scratch:
         flux_upwind_last = flux_tmp_last = scalar_cell_patch.new_empty((0,))
     return (
@@ -2249,11 +2248,11 @@ def _monotonic_scalar_transport_streaming_scalar_transport_region(
     torch.Tensor,
     torch.Tensor,
 ]:
-    """Run monotonic scalar transport streaming phase scalar tiles outside compiled numeric code.
+    """Orchestrate monotonic scalar transport streaming phase scalar tiles outside compiled numeric code.
 
     Both the public chunk loop and this scalar-tile loop stay outside compile.
     Every tile uses the same functional numeric callable; concatenation and
-    final-scalar scratch selection run outside it.
+    final-scalar scratch selection are orchestration-only operations.
     """
     tile_region = _monotonic_scalar_transport_streaming_scalar_transport_tile_region
     if _tile_region is not None:
@@ -2446,7 +2445,7 @@ def _monotonic_scalar_transport_stencil_field_with_zero_padding(
     """Return a scalar stencil field with the unused padding row set to zero.
 
     monotonic-scalar-transport uses the trailing cell row as the safe gather target for absent
-    neighbors.  Differentiable and compiled execution keep a functional
+    neighbors.  Differentiable and compiled execution keep the old functional
     clone boundary; forward-only eager execution canonicalizes that unused row in
     place instead of cloning the full 3D scalar field.
     """
@@ -2495,7 +2494,7 @@ def _monotonic_scalar_transport_source_tendency_numeric(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Apply the source tendency to the solve rows, then zero the tendency.
 
-    The tendency is only
+    Same expression and order as the former inline block. The tendency is only
     read: its zeroed rows go into a new field (it may be a broadcast zero, see
     stencil_ops._read_only_zeros).
     """
@@ -2532,7 +2531,10 @@ def _monotonic_scalar_transport_density_update_numeric(
     write_end: int,
     n_vert_levels: int,
 ) -> torch.Tensor:
-    """rho_zz_int on the solve rows from the flux divergences."""
+    """rho_zz_int on the solve rows from the flux divergences.
+
+    Same expressions and order as the former inline block.
+    """
     rows = slice(read_start, read_stop)
     horiz_div = _sum_density_flux_slots(
         edge_field=uhAvg,
@@ -3112,7 +3114,7 @@ def atm_advance_scalars_mono_work(
     _emit_scratch_outputs: bool = True,
     coef_3rd_scale: torch.Tensor | None = None,
 ) -> dict:
-    """Public monotonic-scalar-transport entrypoint with runner-owned scalar chunking.
+    """Public monotonic-scalar-transport entrypoint with runner-owned scalar chunk orchestration.
 
     ``coef_3rd_scale`` (0-d tensor or None; ``config["parameter_scales"]["config_coef_3rd_order"]``) multiplies
     coef_3rd_order and adv_coefs_3rd at their uses; 1.0 is bitwise neutral.

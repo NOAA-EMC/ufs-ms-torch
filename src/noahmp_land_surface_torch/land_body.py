@@ -1,10 +1,12 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Noah-MP land-column physics (``noahmp_sflx``) called by the driver in ``driver.py``.
+"""Torch helpers for the Noah-MP land-body H/I/J checkpoint surfaces.
 
-The routines follow the Noah-MP options of the GFS v17 suite and raise
-``NotImplementedError`` for unsupported branches.
+This module is intentionally separate from ``driver.py`` so it can be wired into
+the cumulative target after the H/I/J implementation is reviewed.  The routines
+below follow the source-smoke option corridor only and reject unsupported
+branches instead of broadening the target claim silently.
 """
 
 from __future__ import annotations
@@ -90,7 +92,7 @@ LAND_BODY_SUPPORTED_OPTIONS = {
 
 @dataclass(frozen=True)
 class LandBodyState:
-    """Column-major input state of the land-body physics (case fields and the driver's ``G__`` outputs)."""
+    """Column-major state needed immediately after Noah-MP land boundary G."""
 
     column_indices: torch.Tensor
     vegtype: torch.Tensor
@@ -214,7 +216,7 @@ class LandBodyState:
 
 @dataclass(frozen=True)
 class LandBodyHIJ:
-    """Vectorized land-body results by group (``h``, ``i``, ``j``) and the driver-facing ``tail`` fields."""
+    """Vectorized H/I/J fields before checkpoint-shaped emission."""
 
     h: Mapping[str, torch.Tensor]
     i: Mapping[str, torch.Tensor]
@@ -374,7 +376,7 @@ def _g_boundary_matrix(g_outputs: Mapping[str, torch.Tensor], field: str, indice
         return values[indices]
     if field in g_outputs:
         return g_outputs[field][indices]
-    # Per-column keys (``G__<field>__col<n>``) carry static column labels, not tensor values.
+    # Legacy checkpoint keys carry static column labels, not tensor values.
     prefix = f"G__{field}__col"
     labels = sorted(int(key[len(prefix):]) for key in g_outputs if key.startswith(prefix))
     if not labels:
@@ -686,10 +688,11 @@ def state_from_case_after_g(
     device: str | torch.device | None = None,
     dtype: torch.dtype | None = None,
 ) -> LandBodyState:
-    """Build the land-body inputs from a materialized case and the driver's ``G__`` outputs.
+    """Build H/I/J helper inputs from a materialized case and current G output.
 
-    This reads only case JSON fields and those driver outputs. ``dtype`` defaults to the case's
-    working dtype (``_case_real``): float64, the precision of the Fortran reference, or float32 when the
+    This reads only case JSON fields and the target's own G emissions.  It does
+    not read or infer from checkpoint or reference values. ``dtype`` defaults to the case's
+    working dtype (``_case_real``): float64 for checkpoint parity, float32 when the
     coupled state is float32.
     """
     dtype = _case_real(case_data) if dtype is None else dtype
@@ -1337,7 +1340,7 @@ def _divide_snow_source_corridor(
     snliq: torch.Tensor,
     stc: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Port Noah-MP ``divide`` for one- and two-layer land snow packs."""
+    """Port Noah-MP ``divide`` for the sealed one/two-layer land snow corridor."""
 
     msno = torch.clamp(-isnow, min=0, max=3)
     dz, ice, liq, temp = _snow_slots_from_fortran_order(isnow, dzsnso, snice, snliq, stc)
@@ -1440,19 +1443,6 @@ def _divide_snow_source_corridor(
     return (isnow_out,) + _write_snow_slots_to_fortran_order(isnow_out, dz, ice, liq, temp, dzsnso, snice, snliq, stc)
 
 
-_divide_snow_source_corridor_impl = _divide_snow_source_corridor
-
-
-def _divide_snow_source_corridor(
-    isnow: torch.Tensor,
-    dzsnso: torch.Tensor,
-    snice: torch.Tensor,
-    snliq: torch.Tensor,
-    stc: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    return _divide_snow_source_corridor_impl(isnow, dzsnso, snice, snliq, stc)
-
-
 def _snowwater_source_corridor_flat_impl(
     *,
     snow_levels: torch.Tensor,
@@ -1548,7 +1538,7 @@ def _snowwater_source_corridor_flat_impl(
         accumulate_ponding=False,
     )
 
-    isnow, dzsnso, snice_work, snliq_work, stc_work = _divide_snow_source_corridor_impl(
+    isnow, dzsnso, snice_work, snliq_work, stc_work = _divide_snow_source_corridor(
         isnow,
         dz_work,
         snice_work,
@@ -1887,7 +1877,7 @@ def _phasechange_source_corridor_flat_impl(
     sh2o: torch.Tensor,
     dt: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Port Noah-MP ``phasechange`` for ``opt_frz=1``."""
+    """Port Noah-MP ``phasechange`` for the sealed ``opt_frz=1`` corridor."""
 
     sneqv = snow_water_equiv
     snowh = snow_depth
@@ -1968,7 +1958,8 @@ def _phasechange_source_corridor_flat_impl(
     imelt = imelt * keep_after_reset
     xm = hm * dt_col / NOAHMP_HFUS
 
-    # Thin snow with no explicit snow layer.
+    # Thin snow with no explicit snow layer.  This corridor is included for
+    # completeness; the currently sealed snow cases both have explicit layers.
     thin_active = (snow_levels == 0) & (sneqv > 0.0) & (xm[:, 3] > 0.0)
     temp1 = sneqv
     sneqv_thin = torch.clamp(temp1 - xm[:, 3], min=0.0)
@@ -2087,8 +2078,7 @@ def _phasechange_source_corridor(
     dt: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     soiltyp = state.soiltyp if state.soiltyp.dtype == torch.int64 else state.soiltyp.to(torch.int64)
-    return _phasechange_source_corridor_flat_impl(snow_water_equiv=state.snow_water_equiv, snow_depth=state.snow_depth, dzsnso=state.dzsnso, soiltyp=soiltyp, snow_levels=state.snow_levels, psisat=energy_tables.psisat, smcmax_by_column=_state_cached_tensor(state, "smcmax_surface_by_column",
-                                              lambda: soil_parameter_by_column(energy_tables, "smcmax", soiltyp - 1, state.vegtype)), bexp_table=energy_tables.bexp, fact_matrix=thermo.fact, stc=stc, snice=snice, snliq=snliq, smc=smc, sh2o=sh2o, dt=dt)
+    return _phasechange_source_corridor_flat_impl(snow_water_equiv=state.snow_water_equiv, snow_depth=state.snow_depth, dzsnso=state.dzsnso, soiltyp=soiltyp, snow_levels=state.snow_levels, psisat=energy_tables.psisat, smcmax_by_column=state.smcmax_surface_by_column, bexp_table=energy_tables.bexp, fact_matrix=thermo.fact, stc=stc, snice=snice, snliq=snliq, smc=smc, sh2o=sh2o, dt=dt)
 
 
 def _bare_flux_merge_flat_impl(
@@ -2469,8 +2459,8 @@ def _numerical_water_loss(errwat: torch.Tensor) -> torch.Tensor:
 
     It enters the water-budget diagnostic only, as its own named sink; it is not added to surface runoff. The
     soil-water solve can lose a small water depth in its iterations; added to runoff, that round-off sized loss
-    would become a physical flux whose derivative is dominated by round-off. GFS v17 has no such term; the patched
-    Fortran reference carries the same diagnostic, so runoff equals the noahmp_sflx output in both."""
+    would become a physical flux whose derivative is dominated by round-off. GFS v17 has no such term; the Fortran
+    reference carries the same diagnostic, so runoff equals the noahmp_sflx output in both."""
     return torch.where(errwat < 0.0, -errwat, errwat * 0.0)
 
 

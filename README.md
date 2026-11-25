@@ -19,16 +19,30 @@ be differentiated in reverse and forward mode.
 | `gfs_surface_layer_torch` | GFS surface layer |
 | `noahmp_land_surface_torch` | Noah-MP land surface |
 
+## Quick start: a real forecast from public inputs
+
+[`cases/README.md`](cases/README.md) runs a global forecast from public inputs only, on one GPU or several:
+
+1. Install: `scripts/install_env.sh ENV cu132` (PyTorch 2.15.0 and the pinned packages; `cpu` for CPU only).
+2. Fetch a case: `ENV/bin/python scripts/case.py fetch cases/x1.163842-2024052100.toml RUN --ic IC`
+   downloads the 60 km mesh, tables and fix files from their public sources and checks each SHA256.
+3. Make the initial condition `IC` of any date from the public NOAA GFS analysis with
+   [mpas-init](https://github.com/IC-Weather/mpas-init) and its prepared static file for the mesh.
+4. Run on one GPU, or with `torchrun` on several, and read the speed from the run record of each process.
+
+Two cases are ready: 60 km (163,842 cells) and 24 km (1,024,002 cells). On one RTX PRO 6000 the 60 km case
+runs at 3.28 s per forecast hour (0.33 s per step) in float32 after the first compile.
+
 ## Install
 
-Python 3.11 or 3.12 and PyTorch 2.8.0:
+Python 3.11 or 3.12 and PyTorch 2.15.0:
 
 ```bash
-python -m pip install .
+scripts/install_env.sh ENV cu132    # or: python -m pip install .
 ```
 
 The model uses a few PyTorch internals that change between releases, so it
-supports PyTorch 2.8.0 only and refuses other versions at import.
+supports PyTorch 2.15.0 only and refuses other versions at import.
 
 ## Run a forecast
 

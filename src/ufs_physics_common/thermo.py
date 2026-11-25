@@ -5,10 +5,8 @@
 
 from __future__ import annotations
 
-TRIPLE_POINT = 273.16
 
-
-def phase_latent_heat(l0, temperature, cp, rd, rv, ttp=TRIPLE_POINT):
+def phase_latent_heat(l0, temperature, cp, rd, rv, ttp):
     """Vapour-liquid latent heat at ``temperature`` in MPAS moist thermodynamics.
 
     ``l0 - rv*ttp + (cp - rd)*(rv/rd)*(temperature - ttp)``: the internal-energy latent heat at the triple point

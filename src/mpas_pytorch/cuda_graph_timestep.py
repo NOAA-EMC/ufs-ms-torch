@@ -33,7 +33,7 @@ HostView = Callable[[Mapping[str, Any]], Mapping[str, Any]]
 Rebind = Callable[[dict[str, Any], Mapping[str, Any]], None]
 # Comparable description of caches that recording must not fill.
 CacheView = Callable[[], Any]
-# Process-wide counts of recordings and replays.
+# Process-wide evidence that recording and replay actually happened.
 COUNTERS = {"captures": 0, "replays": 0}
 
 
@@ -319,15 +319,61 @@ def _copy_plan(
         if not isinstance(target, torch.Tensor) or value is target:
             continue
         if id(target) in seen:
-            # Aliased keys must stay one tensor on both sides.
-            if seen[id(target)] is not value:
+            # Aliased keys must stay one tensor on both sides: the same object, or the same view of one storage
+            # (compiled regions return aliased outputs as separate views of one buffer, so a cold eager boundary
+            # whose keys hold one object meets a step output whose keys hold two equal views).
+            if not _same_view(seen[id(target)], value):
                 raise RuntimeError(f"timestep graph aliasing changes at {key}")
             continue
         seen[id(target)] = value
         destinations.append(target)
         sources.append(value)
+    destinations, sources = _drop_covered(destinations, sources)
     targets = {_storage(value) for value in destinations}
     # A source that lives in a destination would be overwritten first: copy it before any copy-back.
     # Other sources are read directly (a clone of each would hold the step's outputs twice).
     sources = [value.clone() if _storage(value) in targets else value for value in sources]
     return tuple(destinations), tuple(sources)
+
+
+def _same_view(first: torch.Tensor, second: torch.Tensor) -> bool:
+    """Whether two tensors are one object or read the same elements of one storage."""
+    return first is second or (
+        _storage(first) == _storage(second)
+        and first.storage_offset() == second.storage_offset()
+        and first.shape == second.shape
+        and first.stride() == second.stride()
+        and first.dtype == second.dtype
+    )
+
+
+def _span(value: torch.Tensor) -> tuple[int, int]:
+    """First and one-past-last element offset of ``value`` in its storage."""
+    first = value.storage_offset()
+    return first, first + 1 + sum((size - 1) * stride for size, stride in zip(value.size(), value.stride()))
+
+
+def _within(outer: torch.Tensor, inner: torch.Tensor) -> bool:
+    """``outer`` (contiguous, of the same dtype) holds every element of ``inner``, a tensor of the same storage."""
+    if outer.dtype != inner.dtype or not outer.is_contiguous():
+        return False
+    start, end = _span(inner)
+    return outer.storage_offset() <= start and end <= outer.storage_offset() + outer.numel()
+
+
+def _drop_covered(
+    destinations: list[torch.Tensor], sources: list[torch.Tensor]
+) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+    """Without the copies another copy already writes: a destination inside a larger contiguous destination
+    (``qv``, a strided view of ``scalars``). Its source sits at the same place inside the larger source, because
+    ``_copy_plan`` accepts only a steady boundary: the same storage sharing, offsets, shapes, strides and dtypes
+    on both sides (``boundary_changes``)."""
+    kept: list[int] = []
+    by_storage: dict[int, list[int]] = {}
+    for i in sorted(range(len(destinations)), key=lambda i: -destinations[i].numel()):
+        sharing = by_storage.setdefault(_storage(destinations[i]), [])
+        if not any(_within(destinations[j], destinations[i]) for j in sharing):
+            kept.append(i)
+            sharing.append(i)
+    kept.sort()
+    return [destinations[i] for i in kept], [sources[i] for i in kept]

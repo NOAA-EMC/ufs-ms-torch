@@ -1,9 +1,9 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""R4 topographic binding and legacy mountain-blocking/orographic-wave solver.
+"""UFS topographic binding and legacy mountain-blocking/orographic-wave solver.
 
-This module does not implement small-scale/nonstationary drag or UGWP post.
+This module does not yet implement small-scale/nonstationary drag or UGWP post.
 """
 
 from dataclasses import replace
@@ -202,7 +202,7 @@ def gwdps(
     fields: Mapping[str, torch.Tensor], *, imx: int | torch.Tensor, cdmbgwd: torch.Tensor,
     dtp: torch.Tensor, ldiag_ugwp: bool = False,
 ) -> dict[str, torch.Tensor]:
-    """Selected R4 legacy mesoscale wave drag plus mountain blocking.
+    """Selected UFS legacy mesoscale wave drag plus mountain blocking.
 
     This solver returns tendencies and finalized reaction stress, not committed
     winds. unified_ugwp owns combination with small-scale and nonstationary drag.

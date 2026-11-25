@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Exact column compaction with a recoverable overflow.
+"""Exact column compaction with a recoverable overflow (coupled GPU plan, direction D3).
 
 A compacted region runs part of a scheme only on the columns that need it: a stable ``argsort``
 gathers them into a buffer of static capacity, the region runs there, and the results are copied
@@ -29,9 +29,9 @@ _flags: dict[torch.device, torch.Tensor] = {}
 _bits: dict[str, int] = {}
 
 
-def capacity(ncol: int, fraction: float) -> int:
-    """Static buffer size for ``fraction`` of ``ncol`` columns."""
-    return max(math.ceil(fraction * ncol), MIN_COLUMNS)
+def capacity(ncol: int, fraction: float, multiple: int = 1) -> int:
+    """Static buffer size for ``fraction`` of ``ncol`` columns, rounded up to a multiple of ``multiple``."""
+    return -(-max(math.ceil(fraction * ncol), MIN_COLUMNS) // multiple) * multiple
 
 
 def rung_up(fraction: float) -> float:
@@ -110,9 +110,10 @@ def merge_by_gather(original: torch.Tensor, update: torch.Tensor, axis: int, pos
                     take: torch.Tensor) -> torch.Tensor:
     """``original`` with the columns where ``take`` holds replaced by their buffer rows of ``update``.
 
-    A gather and a select, never a scatter into a buffer: Inductor (torch 2.8) can fuse a later
-    reader of an ``index_copy`` result with the pre-scatter values. ``position`` is
-    ``buffer_positions(need)``; the values are copied unchanged.
+    A gather and a select, never a scatter into a buffer: Inductor (torch 2.8) fused a later reader
+    of an ``index_copy`` result with the pre-scatter values (TEMPO's rain-number tendency in the
+    compiled sedimentation tiers, round-4 log entry 3). ``position`` is ``buffer_positions(need)``;
+    the values are copied unchanged.
     """
     shape = [1] * original.ndim
     shape[axis] = position.shape[0]
@@ -129,12 +130,12 @@ def _compact_merge(originals, updates, axes, need, size):
 
 def run_compacted(run, columns: dict[str, torch.Tensor], need: torch.Tensor, *, region: str,
                   fraction: float, axes: dict[str, int] | None = None,
-                  tensor_call=None, inputs: tuple[str, ...] | None = None) -> dict[str, torch.Tensor]:
+                  tensor_call=None, inputs: tuple[str, ...] | None = None, multiple: int = 1) -> dict[str, torch.Tensor]:
     """Run ``run(columns)`` only on the columns where ``need`` is true; return the merged columns.
 
     ``columns`` maps names to tensors with a column axis (``axes[name]``, default 0); ``run``
     returns a subset of them, updated. Columns outside ``need`` keep their inputs. The buffer
-    holds ``capacity(ncol, fraction)`` columns: the needed ones first (stable order), then filler
+    holds ``capacity(ncol, fraction, multiple)`` columns: the needed ones first (stable order), then filler
     columns whose results are discarded. With ``fraction`` 1.0 (or a buffer as large as the
     columns) ``run`` sees every column, as the dense code. ``tensor_call(fn, *args)`` optionally
     dispatches the read-only gather and merge through the caller's existing tensor regions.
@@ -142,7 +143,7 @@ def run_compacted(run, columns: dict[str, torch.Tensor], need: torch.Tensor, *, 
     """
     axes = {name: (axes[name] if axes is not None and name in axes else 0) for name in columns}
     ncol = need.shape[0]
-    size = capacity(ncol, fraction)
+    size = capacity(ncol, fraction, multiple)
     names = tuple(columns) if inputs is None else inputs
     if size >= ncol:
         return {**columns, **run({name: columns[name] for name in names})}

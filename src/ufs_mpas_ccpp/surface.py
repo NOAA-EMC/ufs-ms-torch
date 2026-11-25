@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""One-time R4 MPAS-to-CCPP surface initialization, without host numerics."""
+"""One-time UFS MPAS-to-CCPP surface initialization, without host numerics."""
 
 from __future__ import annotations
 
@@ -53,7 +53,7 @@ def initialize_surface(
 ) -> SurfaceInitialization:
     """Execute an explicit cold-start projection, never a timestep refresh.
 
-    The R4 host calls this before physics_init, then again after physics_init.
+    The UFS host calls this before physics_init, then again after physics_init.
     Only the second cold-start call reconstructs liquid water and glacier state.
     Restart sidecar restoration follows this operator and owns evolved values.
     """
@@ -356,7 +356,7 @@ def initialize_surface(
             "invalid initialized Noah-MP soil parameters",
         )
         active_frozen = land_mask[:, None] & (x("tslb")[:, :4] < 273.15 - 1.0e-3)
-        # Safe inactive operands preserve the source branch and reverse-mode AD.
+        # Safe inactive operands preserve the source branch and reverse-mode AD (A1).
         safe_t = torch.where(active_frozen, x("tslb")[:, :4], 260.0)
         safe_b = torch.where(active_frozen, b, 1.0)
         safe_psi = torch.where(active_frozen, psi, 1.0)

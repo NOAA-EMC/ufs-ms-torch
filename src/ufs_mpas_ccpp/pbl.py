@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Live PBL bindings for the selected R4 TEMPO/SATMEDMF tracer layout."""
+"""Live PBL bindings for the selected UFS TEMPO/SATMEDMF tracer layout."""
 
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ def _pbl_pre_tensors(q, temperature, u, v):
 def apply_pbl_pre(prefix: PhysicsPrefixResult) -> PhysicsPrefixResult:
     """Bind GFS_PBL_generic_pre to live Stateout, copying only its two outputs.
 
-    This adapter selects the R4 nvdiff=ntrac=10 SATMEDMF/TEMPO contract.
+    This adapter selects the UFS nvdiff=ntrac=10 SATMEDMF/TEMPO contract.
     The caller validates physical input values before entering the physics group.
     """
     stateout = prefix.stateout
@@ -124,7 +124,7 @@ def apply_pbl_mixing(
     delt: torch.Tensor, control: Mapping[str, object], dtidx: torch.Tensor,
     scales: Mapping[str, torch.Tensor] | None = None,
 ) -> PBLMixingResult:
-    """Bind source-owned R4 core outputs without applying the PBL post-step.
+    """Bind source-owned UFS core outputs without applying the PBL post-step.
 
     The caller must first run apply_pbl_pre. This function does not perform
     canopy chemistry, unpack tendencies, or commit the PBL post-step.
@@ -186,7 +186,7 @@ def apply_pbl_mixing(
 
 
 def apply_pbl_canopy(prefix: PhysicsPrefixResult, *, control: Mapping[str, object]) -> PhysicsPrefixResult:
-    """Retain canopy_driver's exact early return for the selected R4 flags."""
+    """Retain canopy_driver's exact early return for the selected UFS flags."""
     if control["do_canopy"] and control["cplaqm"]:
         raise NotImplementedError("canopy_driver with do_canopy and cplaqm is not supported")
     return prefix
@@ -208,7 +208,7 @@ def apply_pbl_post(
     prefix: PhysicsPrefixResult, *, dtp: torch.Tensor, dtf: torch.Tensor,
     dtidx: torch.Tensor, control: Mapping[str, object],
 ) -> PhysicsPrefixResult:
-    """Unpack and commit R4 PBL tendencies and source-owned flux diagnostics.
+    """Unpack and commit UFS PBL tendencies and source-owned flux diagnostics.
 
     The frozen target disables external flux/chemistry coupling. Active external
     coupling must not silently use this selected noncoupled binding.

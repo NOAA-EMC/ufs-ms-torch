@@ -10,6 +10,7 @@ dynamics core.
 Key modules:
     constants: Physical constants (gravity, gas constants, etc.)
     dynamics: Time integration and dynamical processes
+    boundary: Boundary condition handling
     utils: Checkpoint loading and validation utilities
 """
 

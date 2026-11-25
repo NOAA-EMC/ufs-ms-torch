@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Selected R4 physical reservoir/flux totals, in original accumulation order."""
+"""Selected UFS physical reservoir/flux totals, in original accumulation order."""
 
 from typing import Mapping
 
@@ -26,7 +26,7 @@ def physical_reservoirs(
     native: NativeAtmosphere, surface: Sfcprop, diagnostics: Mapping[str, torch.Tensor],
     *, area_cell: torch.Tensor, rdzw: torch.Tensor, dtp: torch.Tensor,
 ) -> dict[str, torch.Tensor]:
-    """Reproduce log_physical_reservoir_ledger for the allocated R4 containers.
+    """Reproduce log_physical_reservoir_ledger for the allocated UFS containers.
 
     Totals cover all cells: a partition sums every cell's rows in global-ID order.
     Number and TKE integrals are not water mass. Snow layers and wtxy overlap

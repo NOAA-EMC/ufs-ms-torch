@@ -1,0 +1,188 @@
+# Every MERRA-2 aerosol month and yearly CO2 table that NOAA publishes, for runs of any date (scripts/case.py
+# fetch --ic). Sizes and SHA256 were taken from the published files on 2026-11-25.
+
+[[file]]
+path = "co2historicaldata_2009.txt"
+bytes = 24629
+sha256 = "0727ef7f380c5ce83dfe18112c13de7e3f11a196ea89b18231506c5b39c96094"
+url = "https://noaa-nws-global-pds.s3.amazonaws.com/fix/am/20220805/fix_co2_proj/global_co2historicaldata_2009.txt"
+
+[[file]]
+path = "co2historicaldata_2010.txt"
+bytes = 24629
+sha256 = "0b4553314ea23d604e95122aa127a0c0040ab73e4466e720af2659ebe95a64e2"
+url = "https://noaa-nws-global-pds.s3.amazonaws.com/fix/am/20220805/fix_co2_proj/global_co2historicaldata_2010.txt"
+
+[[file]]
+path = "co2historicaldata_2011.txt"
+bytes = 24629
+sha256 = "d21fa5aa7bbdf9ed7fbac8deac91ca66c330cf9f445100e88785cf72cc8dfc82"
+url = "https://noaa-nws-global-pds.s3.amazonaws.com/fix/am/20220805/fix_co2_proj/global_co2historicaldata_2011.txt"
+
+[[file]]
+path = "co2historicaldata_2012.txt"
+bytes = 24629
+sha256 = "35c3a89885852129b169ecf742acc81f17804645849e9861268c5594af5a1674"
+url = "https://noaa-nws-global-pds.s3.amazonaws.com/fix/am/20220805/fix_co2_proj/global_co2historicaldata_2012.txt"
+
+[[file]]
+path = "co2historicaldata_2013.txt"
+bytes = 24629
+sha256 = "3df09ccecce31f77f8a326bdc194e2cbe00feffd2d5360e13e1d8f60980f8a6a"
+url = "https://noaa-nws-global-pds.s3.amazonaws.com/fix/am/20220805/fix_co2_proj/global_co2historicaldata_2013.txt"
+
+[[file]]
+path = "co2historicaldata_2014.txt"
+bytes = 24629
+sha256 = "b50ef9e2d86ec41936f8803be2b908bc4cb50383d5e3f3185d45b9b4440c62ec"
+url = "https://noaa-nws-global-pds.s3.amazonaws.com/fix/am/20220805/fix_co2_proj/global_co2historicaldata_2014.txt"
+
+[[file]]
+path = "co2historicaldata_2015.txt"
+bytes = 24484
+sha256 = "fe12252ddd23e66b9da00b82298b5e416322f8514633d5c0167208179d9fa289"
+url = "https://noaa-nws-global-pds.s3.amazonaws.com/fix/am/20220805/fix_co2_proj/global_co2historicaldata_2015.txt"
+
+[[file]]
+path = "co2historicaldata_2016.txt"
+bytes = 24484
+sha256 = "10afff26f767f69da5fc245bf4b4953999d3615b3748223620740f9e0513fbbe"
+url = "https://noaa-nws-global-pds.s3.amazonaws.com/fix/am/20220805/fix_co2_proj/global_co2historicaldata_2016.txt"
+
+[[file]]
+path = "co2historicaldata_2017.txt"
+bytes = 24484
+sha256 = "80a9c4cdb31041d2c2277573b3235a66de509a146da097f65ceb4b6b2de53009"
+url = "https://noaa-nws-global-pds.s3.amazonaws.com/fix/am/20220805/fix_co2_proj/global_co2historicaldata_2017.txt"
+
+[[file]]
+path = "co2historicaldata_2018.txt"
+bytes = 24484
+sha256 = "878485a9f480fa300b412536d0525f9574a9f3ff29310a7699625827d7c7c314"
+url = "https://noaa-nws-global-pds.s3.amazonaws.com/fix/am/20220805/fix_co2_proj/global_co2historicaldata_2018.txt"
+
+[[file]]
+path = "co2historicaldata_2019.txt"
+bytes = 24484
+sha256 = "a56b15997bd3158c1852d5f50cc1da955fc4e72cfd7e8e2a06eca82045617995"
+url = "https://noaa-nws-global-pds.s3.amazonaws.com/fix/am/20220805/fix_co2_proj/global_co2historicaldata_2019.txt"
+
+[[file]]
+path = "co2historicaldata_2020.txt"
+bytes = 24484
+sha256 = "c430428b66027840e4e0e3255e404ca16fe4b1c61ace931c59313a988a710b06"
+url = "https://noaa-nws-global-pds.s3.amazonaws.com/fix/am/20220805/fix_co2_proj/global_co2historicaldata_2020.txt"
+
+[[file]]
+path = "co2historicaldata_2021.txt"
+bytes = 24484
+sha256 = "9f69780ba5fa5573847742053188791126c909700b2e0141aae73f222d2cdc91"
+url = "https://noaa-nws-global-pds.s3.amazonaws.com/fix/am/20220805/fix_co2_proj/global_co2historicaldata_2021.txt"
+
+[[file]]
+path = "co2historicaldata_2022.txt"
+bytes = 24484
+sha256 = "67e733e81acce8cd2df8b3b1ebe1134ef13c8dd7d9079eb961c1c789951ae363"
+url = "https://noaa-nws-global-pds.s3.amazonaws.com/fix/am/20220805/fix_co2_proj/global_co2historicaldata_2022.txt"
+
+[[file]]
+path = "co2historicaldata_2023.txt"
+bytes = 24484
+sha256 = "bf6fb80b79f8dbed01758133e452ba85f9a4d5913a97144ca4c0b76a55e9d64d"
+url = "https://noaa-nws-global-pds.s3.amazonaws.com/fix/am/20220805/fix_co2_proj/global_co2historicaldata_2023.txt"
+
+[[file]]
+path = "co2historicaldata_2024.txt"
+bytes = 24484
+sha256 = "32e61959c44066c243fac9178354a99dcd89a76adfd3704e07de5c16aa12d5d1"
+url = "https://noaa-nws-global-pds.s3.amazonaws.com/fix/am/20220805/fix_co2_proj/global_co2historicaldata_2024.txt"
+
+[[file]]
+path = "co2historicaldata_2025.txt"
+bytes = 24484
+sha256 = "9536c68b711da9e5a5a3c8eb48083c3882265394e889bcc8be403a485b411812"
+url = "https://noaa-nws-global-pds.s3.amazonaws.com/fix/am/20220805/fix_co2_proj/global_co2historicaldata_2025.txt"
+
+[[file]]
+path = "co2historicaldata_2026.txt"
+bytes = 24484
+sha256 = "6f538b423c5b68a2187c9051ed88691d46e666466d7405e63f2dbbb3156c723f"
+url = "https://noaa-nws-global-pds.s3.amazonaws.com/fix/am/20220805/fix_co2_proj/global_co2historicaldata_2026.txt"
+
+[[file]]
+path = "co2historicaldata_2027.txt"
+bytes = 24484
+sha256 = "8452f8089141d408ffb3c71271656cc0b0d88150b2a55d1363408d40733799e4"
+url = "https://noaa-nws-global-pds.s3.amazonaws.com/fix/am/20220805/fix_co2_proj/global_co2historicaldata_2027.txt"
+
+[[file]]
+path = "aeroclim.m01.nc"
+bytes = 757348864
+sha256 = "6b6855b75246226fd45fead9a2f440abc0bebc0914f1ebe275b7a9702f4b2144"
+url = "https://noaa-nws-global-pds.s3.amazonaws.com/fix/aer/20220805/merra2.aerclim.2014-2023.m01.nc"
+
+[[file]]
+path = "aeroclim.m02.nc"
+bytes = 757124972
+sha256 = "e7e42c7ba1001ad313cee1105dd28bb33a65f2b64b0e79e1d527b3741e68960d"
+url = "https://noaa-nws-global-pds.s3.amazonaws.com/fix/aer/20220805/merra2.aerclim.2014-2023.m02.nc"
+
+[[file]]
+path = "aeroclim.m03.nc"
+bytes = 757169773
+sha256 = "23edd79a0c71cd39472bf1a5fd793c96b56ed0d92f629de4bbb6de4884d67e6d"
+url = "https://noaa-nws-global-pds.s3.amazonaws.com/fix/aer/20220805/merra2.aerclim.2014-2023.m03.nc"
+
+[[file]]
+path = "aeroclim.m04.nc"
+bytes = 750928667
+sha256 = "aee078990aeb04f246dbd02b5571c2bd367d8df40095de3ed7b979d1698c72c2"
+url = "https://noaa-nws-global-pds.s3.amazonaws.com/fix/aer/20220805/merra2.aerclim.2014-2023.m04.nc"
+
+[[file]]
+path = "aeroclim.m05.nc"
+bytes = 748772000
+sha256 = "40cf8ae62289358c3751414c80bb9d348e3130e89912f98815fde71a1b07b835"
+url = "https://noaa-nws-global-pds.s3.amazonaws.com/fix/aer/20220805/merra2.aerclim.2014-2023.m05.nc"
+
+[[file]]
+path = "aeroclim.m06.nc"
+bytes = 748567804
+sha256 = "0e9f306750ecb537b640e8cfb3bc83e0ca426c479cf2f653afd882c2493f9340"
+url = "https://noaa-nws-global-pds.s3.amazonaws.com/fix/aer/20220805/merra2.aerclim.2014-2023.m06.nc"
+
+[[file]]
+path = "aeroclim.m07.nc"
+bytes = 752464507
+sha256 = "4eadb45915bdd559cfcc8a9b9a09ba300370c4ae5ef925472bd8b70ae5c6c124"
+url = "https://noaa-nws-global-pds.s3.amazonaws.com/fix/aer/20220805/merra2.aerclim.2014-2023.m07.nc"
+
+[[file]]
+path = "aeroclim.m08.nc"
+bytes = 754662038
+sha256 = "c6ae56a1c4ba54f9240b492f0d3ab608b9bd7aaeb2b8f140b5cb16d827285b29"
+url = "https://noaa-nws-global-pds.s3.amazonaws.com/fix/aer/20220805/merra2.aerclim.2014-2023.m08.nc"
+
+[[file]]
+path = "aeroclim.m09.nc"
+bytes = 766344330
+sha256 = "bcd85f98dcc5c456b73e29721793626fd985b4f3b5f6badad7eff8b62bfbebab"
+url = "https://noaa-nws-global-pds.s3.amazonaws.com/fix/aer/20220805/merra2.aerclim.2014-2023.m09.nc"
+
+[[file]]
+path = "aeroclim.m10.nc"
+bytes = 758850678
+sha256 = "017547ad7df7ca74d5552f70bd75bf7a8a6fcae3e9b9e9eed010bc0828039231"
+url = "https://noaa-nws-global-pds.s3.amazonaws.com/fix/aer/20220805/merra2.aerclim.2014-2023.m10.nc"
+
+[[file]]
+path = "aeroclim.m11.nc"
+bytes = 757331378
+sha256 = "5a8d9fcc446d98328e087eff6481ec605b3f92a233923cb94e578eddda3bde4f"
+url = "https://noaa-nws-global-pds.s3.amazonaws.com/fix/aer/20220805/merra2.aerclim.2014-2023.m11.nc"
+
+[[file]]
+path = "aeroclim.m12.nc"
+bytes = 756858549
+sha256 = "cd6674b06f00ad99e705d627f787e2f5279b320b674bb2c1be504c4df9279e07"
+url = "https://noaa-nws-global-pds.s3.amazonaws.com/fix/aer/20220805/merra2.aerclim.2014-2023.m12.nc"

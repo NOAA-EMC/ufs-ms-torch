@@ -104,8 +104,8 @@ def _fpvs_table_on_device(device: torch.device, dtype: torch.dtype = torch.float
     """Prebuilt ``fpvs`` table per device and working dtype; a compiled region reads it as an input.
 
     Built in float64 on the host (funcphys::gpvs) by preparation or the eager first call. A plain
-    dict, not ``lru_cache``: Dynamo traces through ``lru_cache`` and rebuilds the table inside every
-    graph that reaches it.
+    dict, not ``lru_cache``: Dynamo traces through ``lru_cache`` and rebuilt the table inside every
+    graph that reached it.
     """
     key = (device, dtype)
     table = _FPVS_DEVICE_TABLES.get(key)

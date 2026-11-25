@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Selected R4 hourly diagnostics and ordered end-of-physics diagnostics."""
+"""Selected UFS hourly diagnostics and ordered end-of-physics diagnostics."""
 
 from dataclasses import dataclass, replace
 from typing import Mapping
@@ -189,7 +189,7 @@ def finish_microphysics(statein,prefix,*,dtp,kdt,avg_max_length,dtidx,is_photoch
          "t2m":prefix.sfcprop.t2m,"q2m":prefix.sfcprop.q2m,"dtp":dtp}
     hourly = glue(maximum_hourly_diagnostics)(f,reset=reset,control=control)
     stochastics_off({},control=control)
-    # The generated R4 cap passes null water-chemistry pointers when h2o_phys is off.
+    # The generated UFS cap passes null water-chemistry pointers when h2o_phys is off.
     for flag in ("ldiag3d", "oz_phys_2015", "h2o_phys"):
         if type(control[flag]) is not bool:
             raise TypeError(f"physics post requires static {flag}")

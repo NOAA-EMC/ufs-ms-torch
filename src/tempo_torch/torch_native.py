@@ -7,7 +7,6 @@ modes).
 
 from __future__ import annotations
 
-import cmath
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -28,13 +27,9 @@ from tempo_torch.coefficients import constants
 from tempo_torch.coefficients import CHECKPOINT_FIELDS
 
 
-def _complex_beta_constant_python(m1: complex, m2: complex) -> complex:
-    return 2.0 * m1 / (m2 - m1) * (m2 / (m2 - m1) * cmath.log(m2 / m1) - 1.0)
-
-
 _TORCH_TABLE_CACHE: dict[tuple[Any, ...], torch.Tensor] = {}
 _TORCH_STATIC_NDARRAY_FAST_CACHE: dict[tuple[Any, ...], torch.Tensor] = {}
-# Working dtypes of the native backend: float64 (the parity dtype) and float32.
+# Working dtypes of the native backend: float64 (the parity dtype) and float32 (profiling).
 WORKING_DTYPES = (torch.float32, torch.float64)
 _TORCH_SCALAR_CACHE: dict[tuple[Any, ...], torch.Tensor] = {}
 _TORCH_INT_SCALAR_CACHE: dict[tuple[Any, ...], torch.Tensor] = {}
@@ -72,12 +67,6 @@ SEMI_LAGRANGIAN_ORDERED_WINDOW_SOURCES: int | None = None
 
 from tempo_torch.coefficients import (
     _HOMOGENEOUS_FREEZING_TEMPERATURE,
-    _RADAR_BETA_WATER_ICE,
-    _RADAR_COMPLEX_ICE_0,
-    _RADAR_COMPLEX_ICE_SQ,
-    _RADAR_COMPLEX_WATER_0,
-    _RADAR_COMPLEX_WATER_SQ,
-    _RADAR_REFLECTIVITY_FACTOR,
     _SCALAR_CIE,
     _SCALAR_CIG,
     _SCALAR_CLOUD_WATER_THRESHOLDS,
@@ -86,24 +75,14 @@ from tempo_torch.coefficients import (
     _SCALAR_CSE,
     _SCALAR_CSG,
     _SCALAR_GRAUPEL_AM_G,
-    _SCALAR_GRAUPEL_AV_G,
-    _SCALAR_GRAUPEL_BV_G,
     _SCALAR_GRAUPEL_CGE,
     _SCALAR_GRAUPEL_CGG,
     _SCALAR_GRAUPEL_RHO_G,
     _SCALAR_GRAUPEL_SINGLE_MOMENT_LAMG_SCALE,
     _SCALAR_GRAUPEL_WATER_THRESHOLDS,
-    _SCALAR_RADAR_GRAUPEL_BINS,
-    _SCALAR_RADAR_GRAUPEL_QUADRATURE_WEIGHTS,
-    _SCALAR_RADAR_SNOW_BINS,
-    _SCALAR_RADAR_SNOW_QUADRATURE_WEIGHTS,
     _SCALAR_RAIN_WATER_THRESHOLDS,
     _SCALAR_SNOW_WATER_THRESHOLDS,
     _SNOW_MOMENT_COMPILE_FIELDS,
-    _STATIC_CLOUD_ACTIVATION_NA_AXIS,
-    _STATIC_CLOUD_ACTIVATION_T_AXIS,
-    _STATIC_CLOUD_ACTIVATION_W_AXIS,
-    _STATIC_CLOUD_CCE,
     _STATIC_CLOUD_CCG,
     _STATIC_CLOUD_NUMBER_BINS,
     _STATIC_CLOUD_OCG1,
@@ -116,7 +95,6 @@ from tempo_torch.coefficients import (
     _STATIC_GRAUPEL_CGE,
     _STATIC_GRAUPEL_CGG,
     _STATIC_GRAUPEL_RHO_G,
-    _STATIC_HAIL_BINS,
     _STATIC_ICE_AUTOCONVERSION_TABLES,
     _STATIC_NDARRAY_IDS,
     _STATIC_RAIN_DIAMETER_BINS,
@@ -181,7 +159,7 @@ def _lane_buffer(active: torch.Tensor, group: str) -> tuple[torch.Tensor, torch.
     lanes: Inductor's CPU loop split (torch 2.8) fails on a flattened pointwise node fused beside
     [column, level] nodes when the column count is not a multiple of the levels.
     """
-    # Plain lookups, not dict.get: compile-reachable code keeps no .get calls.
+    # Plain lookups, not dict.get: compile-reachable code keeps no .get calls (structural ratchet).
     fraction = LANE_COMPACTION[group] if group in LANE_COMPACTION else 1.0
     lanes = active.numel()
     size = compaction.capacity(lanes, fraction)
@@ -266,7 +244,7 @@ def _sedimentation_substep_tiers(
     exactly. A tier whose buffer is too small sets overflow region ``tempo.<kind>.<first>``; that
     step's results are not exact and the driver reruns it with a larger buffer.
     """
-    # Plain lookups, not dict.get: compile-reachable code keeps no .get calls.
+    # Plain lookups, not dict.get: compile-reachable code keeps no .get calls (structural ratchet).
     axes = {name: axes[name] if axes is not None and name in axes else 0 for name in columns}
     kind_tiers = SEDIMENTATION_COMPACTION[kind] if kind in SEDIMENTATION_COMPACTION else ()
     tiers = [(first, fraction) for first, fraction in kind_tiers if first < bound]
@@ -508,7 +486,6 @@ class TorchSegmentBResult:
     state: Mapping[str, torch.Tensor]
     ncol: int
     nz: int
-    use_temperature: bool
     is_first_step: bool
 
 
@@ -543,14 +520,6 @@ class TorchSegmentCResult:
 @dataclass(frozen=True)
 class TorchSegmentDWorkspace:
     base: TorchSegmentCWorkspace
-    nwfa: torch.Tensor
-    nifa: torch.Tensor
-    nwfaten: torch.Tensor
-    nifaten: torch.Tensor
-    nwfa1d: torch.Tensor | None
-    nifa1d: torch.Tensor | None
-    nwfa_present: bool
-    nifa_present: bool
     local_first_step: bool
     dt: float
 
@@ -597,8 +566,7 @@ class TorchSegmentFWorkspace:
     l_qc: torch.Tensor
     rc: torch.Tensor
     nc: torch.Tensor
-    ncsave: torch.Tensor | None
-    nc1d: torch.Tensor | None
+    ncsave: torch.Tensor
     ilamc: torch.Tensor
     mvd_c: torch.Tensor
     tendencies: Mapping[str, torch.Tensor]
@@ -624,8 +592,6 @@ class TorchSegmentGWorkspace:
     idx_bg: torch.Tensor
     ilamg: torch.Tensor
     mvd_g: torch.Tensor
-    ng1d: torch.Tensor | None
-    qb1d: torch.Tensor | None
     tendencies: Mapping[str, torch.Tensor]
     thermo: Mapping[str, torch.Tensor]
     do_micro: torch.Tensor
@@ -671,8 +637,6 @@ class TorchSegmentIWorkspace:
     tables: Any
     idx_in: torch.Tensor
     idx_tc: torch.Tensor
-    nwfa: torch.Tensor
-    nifa: torch.Tensor
     dt: float
     odt: float
 
@@ -771,15 +735,10 @@ class TorchSegmentNWorkspace:
     temp: torch.Tensor
     qv: torch.Tensor
     rho: torch.Tensor
-    nwfa: torch.Tensor
-    nifa: torch.Tensor
-    nwfaten: torch.Tensor
-    nifaten: torch.Tensor
     l_qc: torch.Tensor
     rc: torch.Tensor
     nc: torch.Tensor
-    nc1d: torch.Tensor | None
-    ncsave: torch.Tensor | None
+    ncsave: torch.Tensor
     ilamc: torch.Tensor
     mvd_c: torch.Tensor
     l_qr: torch.Tensor
@@ -803,8 +762,6 @@ class TorchSegmentNWorkspace:
     idx_bg: torch.Tensor
     ilamg: torch.Tensor
     mvd_g: torch.Tensor
-    ng1d: torch.Tensor | None
-    qb1d: torch.Tensor | None
     thermo: Mapping[str, torch.Tensor]
     do_micro: torch.Tensor
     supersaturated: torch.Tensor
@@ -833,17 +790,10 @@ class TorchSegmentOWorkspace:
     temp: torch.Tensor
     qv: torch.Tensor
     rho: torch.Tensor
-    nwfa: torch.Tensor
-    nifa: torch.Tensor
-    nwfaten: torch.Tensor
-    nifaten: torch.Tensor
-    nwfa1d: torch.Tensor | None
-    nifa1d: torch.Tensor | None
     l_qc: torch.Tensor
     rc: torch.Tensor
     nc: torch.Tensor
-    nc1d: torch.Tensor | None
-    ncsave: torch.Tensor | None
+    ncsave: torch.Tensor
     ilamc: torch.Tensor
     mvd_c: torch.Tensor
     l_qr: torch.Tensor
@@ -867,8 +817,6 @@ class TorchSegmentOWorkspace:
     idx_bg: torch.Tensor
     ilamg: torch.Tensor
     mvd_g: torch.Tensor
-    ng1d: torch.Tensor | None
-    qb1d: torch.Tensor | None
     thermo: Mapping[str, torch.Tensor]
     idx_d: torch.Tensor
     idx_c: torch.Tensor
@@ -995,8 +943,6 @@ class TorchSegmentP4Workspace:
     idx_bg: torch.Tensor
     ilamg: torch.Tensor
     mvd_g: torch.Tensor
-    ng1d: torch.Tensor | None
-    qb1d: torch.Tensor | None
     vtrg: torch.Tensor
     vtng: torch.Tensor
     substeps_sedi: torch.Tensor
@@ -1049,13 +995,8 @@ class TorchSegmentP5Workspace:
     q_temp: torch.Tensor | None = None
     q_qv: torch.Tensor | None = None
     q_rho: torch.Tensor | None = None
-    q_nc1d: torch.Tensor | None = None
     q_ncsave: torch.Tensor | None = None
     q_snow_moments: Mapping[str, torch.Tensor] | None = None
-    q_ng1d: torch.Tensor | None = None
-    q_qb1d: torch.Tensor | None = None
-    q_nwfa1d: torch.Tensor | None = None
-    q_nifa1d: torch.Tensor | None = None
     q_active_columns: torch.Tensor | None = None
 
 
@@ -1084,8 +1025,7 @@ class TorchSegmentQWorkspace:
     qc1d: torch.Tensor
     rc: torch.Tensor
     nc: torch.Tensor
-    nc1d: torch.Tensor | None
-    ncsave: torch.Tensor | None
+    ncsave: torch.Tensor
     ilamc: torch.Tensor
     mvd_c: torch.Tensor
     l_qr: torch.Tensor
@@ -1109,14 +1049,10 @@ class TorchSegmentQWorkspace:
     qg1d: torch.Tensor
     rg: torch.Tensor
     ng: torch.Tensor
-    ng1d: torch.Tensor | None
-    qb1d: torch.Tensor | None
     rb: torch.Tensor
     idx_bg: torch.Tensor
     ilamg: torch.Tensor
     mvd_g: torch.Tensor
-    nwfa1d: torch.Tensor | None
-    nifa1d: torch.Tensor | None
     frozen_fraction: torch.Tensor
     active_columns: torch.Tensor
     path_id: str
@@ -1147,7 +1083,6 @@ class TorchSegmentR1Workspace:
     cloud_number_mixing_ratio: torch.Tensor
     rain_med_vol_diam: torch.Tensor
     graupel_med_vol_diam: torch.Tensor
-    max_hail_diameter: torch.Tensor
     refl10cm: torch.Tensor
     path_id: str
     semi_sedi_flag: bool
@@ -1167,13 +1102,7 @@ class TorchSegmentR1Result:
 class TorchSegmentR2Workspace:
     base: TorchSegmentR1Workspace
     diagnostics: Mapping[str, torch.Tensor]
-    melting_level_index: torch.Tensor | None  # None: reflectivity skipped (run_r2 compute_reflectivity=False)
-    melting_snow_reflectivity: torch.Tensor | None
-    melting_graupel_reflectivity: torch.Tensor | None
-    complex_water_0: complex
-    complex_ice_0: complex
-    refl10cm: torch.Tensor | None
-    refl10cm_from_melting_flag: bool | torch.Tensor
+    refl10cm: torch.Tensor | None  # None: reflectivity skipped (run_r2 compute_reflectivity=False)
     path_id: str
     semi_sedi_flag: bool
     dt: float
@@ -1276,8 +1205,9 @@ def compact_o_result(result: TorchSegmentOResult) -> TorchSegmentOResult:
     )
 
 
-# State keys of the water- and ice-friendly aerosol fields (segment D reads either name of each).
-_AEROSOL_STATE_FIELDS = ("nwfa", "nwfa1d", "nifa", "nifa1d")
+# State keys of the optional Fortran TEMPO inputs that this port does not support: aerosol fields, the prognostic
+# cloud number, the land mask and the hail-aware graupel number and volume.
+_OPTIONAL_STATE_FIELDS = ("nwfa", "nwfa1d", "nifa", "nifa1d", "nc", "nc1d", "land", "ng", "ng1d", "qb", "qb1d")
 
 
 def run_tempo_native(
@@ -1285,13 +1215,10 @@ def run_tempo_native(
     *,
     dt: float = 1.0,
     is_first_step: bool = True,
-    use_temperature: bool = True,
     tables: Any | None = None,
     turn_off_micro: bool = False,
     cloud_condensation: bool = True,
     semi_sedi_flag: bool = True,
-    refl10cm_from_melting: bool | torch.Tensor = False,
-    max_hail_diameter_flag: bool = True,
     max_sedimentation_substeps: int | None = None,
     max_eulerian_sedimentation_substeps: int = DEFAULT_EULERIAN_SEDIMENTATION_SUBSTEPS,
     max_long_dt_eulerian_sedimentation_substeps: int = DEFAULT_LONG_DT_EULERIAN_SEDIMENTATION_SUBSTEPS,
@@ -1302,7 +1229,6 @@ def run_tempo_native(
     max_sedimentation_fall_speed: float = DEFAULT_MAX_SEDIMENTATION_FALL_SPEED,
     max_snow_sedimentation_fall_speed: float | None = None,
     radar_and_effective_radii: bool = True,
-    copy: bool = False,
     parameter_scales: Mapping[str, torch.Tensor] | None = None,
 ) -> TorchSegmentSResult:
     """Run the full torch-native TEMPO step: segments B-S in order, returning only the final S outputs.
@@ -1311,7 +1237,7 @@ def run_tempo_native(
     the entry gas mass and temperature with which the phase changes heat (``mp_tempo_run`` forms both).
     ``min_layer_depth`` (m, the host grid's thinnest layer) raises each
     sedimentation loop to ``sedimentation_substep_bound`` when that exceeds
-    the default cap, with fall-speed ceiling ``max_sedimentation_fall_speed``
+    the corpus cap, with fall-speed ceiling ``max_sedimentation_fall_speed``
     for rain and graupel and ``max_snow_sedimentation_fall_speed`` (default:
     the same) for snow. ``diagnostics[SEDIMENTATION_SUBSTEP_OVERFLOW]`` flags any
     column whose Fortran substep count exceeded the loop actually run, and the
@@ -1322,15 +1248,16 @@ def run_tempo_native(
     ``parameter_scales`` holds trainable scales by name, 0-d or 1-element (an absent name is no op): ``nt_c`` multiplies
     the constant cloud number (``ncsave``, segment F), ``demott_nuc_ssati`` the DeMott ice-supersaturation threshold
     (segment I), ``av_s`` and ``av_g`` the snow and graupel fall-speed prefactors (sedimentation and the process
-    rates of segments J-L that derive from them; the collection tables stay unscaled). The fall-speed scales act only
-    without aerosol fields (the aerosol scavenging rates use the unscaled fall speeds): with ``nwfa`` or ``nifa`` in
-    ``state`` they raise ``ValueError``.
+    rates of segments J-L that derive from them; the collection tables stay unscaled).
+    TEMPO runs here as ``mp_tempo_run`` calls it: without aerosol fields, a prognostic cloud number, a land mask
+    or hail-aware graupel. A ``state`` with any of ``_OPTIONAL_STATE_FIELDS`` raises ``ValueError``.
     """
 
+    unsupported = [name for name in _OPTIONAL_STATE_FIELDS if name in state]
+    if unsupported:
+        raise ValueError(f"TEMPO runs only without aerosol fields, cloud number, land and hail-aware graupel inputs "
+                         f"(mp_tempo_run is_aerosol_aware=False, is_hail_aware=False): remove {unsupported}")
     scales = parameter_scales or {}
-    if ("av_s" in scales or "av_g" in scales) and any(name in state for name in _AEROSOL_STATE_FIELDS):
-        raise ValueError("TEMPO applies the av_s and av_g fall-speed scales only without aerosol fields (nwfa, "
-                         "nifa): the aerosol scavenging rates use the unscaled fall speeds")
     # A caller's compiled region takes the scales as 1-element views (ufs_mpas_ccpp.parameters.region_views: a 0-d
     # CPU argument costs a guard host read per call); they act as 0-d tensors from here (a 0-d scale is unchanged).
     nt_c_scale, demott_scale, av_s_scale, av_g_scale = (
@@ -1357,16 +1284,16 @@ def run_tempo_native(
                         else max_snow_sedimentation_fall_speed),
     )
 
-    b_result = run_b(state, use_temperature=use_temperature, is_first_step=is_first_step, copy=copy)
-    c_result = run_c(b_result, dt=dt, is_first_step=is_first_step, copy=copy)
+    b_result = run_b(state, is_first_step=is_first_step)
+    c_result = run_c(b_result, dt=dt, is_first_step=is_first_step)
     del b_result
-    d_result = run_d(c_result, dt=dt, is_first_step=is_first_step, copy=copy)
+    d_result = run_d(c_result, dt=dt, is_first_step=is_first_step)
     del c_result
-    e_result = run_e(d_result, dt=dt, is_first_step=is_first_step, copy=copy)
+    e_result = run_e(d_result, dt=dt, is_first_step=is_first_step)
     del d_result
-    f_result = run_f(e_result, dt=dt, is_first_step=is_first_step, copy=copy, nt_c_scale=nt_c_scale)
+    f_result = run_f(e_result, dt=dt, is_first_step=is_first_step, nt_c_scale=nt_c_scale)
     del e_result
-    g_result = run_g(f_result, dt=dt, is_first_step=is_first_step, copy=copy)
+    g_result = run_g(f_result, dt=dt, is_first_step=is_first_step)
     del f_result
     h_result = run_h(
         g_result,
@@ -1374,7 +1301,6 @@ def run_tempo_native(
         is_first_step=is_first_step,
         tables=tables,
         turn_off_micro=turn_off_micro,
-        copy=copy,
     )
     del g_result
     i_result = run_i(
@@ -1383,7 +1309,6 @@ def run_tempo_native(
         is_first_step=is_first_step,
         tables=tables,
         turn_off_micro=turn_off_micro,
-        copy=copy,
         demott_scale=demott_scale,
     )
     del h_result
@@ -1393,7 +1318,6 @@ def run_tempo_native(
         is_first_step=is_first_step,
         tables=tables,
         turn_off_micro=turn_off_micro,
-        copy=copy,
         av_s_scale=av_s_scale, av_g_scale=av_g_scale,
     )
     del i_result
@@ -1403,7 +1327,6 @@ def run_tempo_native(
         is_first_step=is_first_step,
         tables=tables,
         turn_off_micro=turn_off_micro,
-        copy=copy,
         av_s_scale=av_s_scale, av_g_scale=av_g_scale,
     )
     del j_result
@@ -1413,7 +1336,6 @@ def run_tempo_native(
         is_first_step=is_first_step,
         tables=tables,
         turn_off_micro=turn_off_micro,
-        copy=copy,
         av_s_scale=av_s_scale, av_g_scale=av_g_scale,
     )
     del k_result
@@ -1423,7 +1345,6 @@ def run_tempo_native(
         is_first_step=is_first_step,
         tables=tables,
         turn_off_micro=turn_off_micro,
-        copy=copy,
     )
     del l_result
     n_result = run_n(
@@ -1433,7 +1354,6 @@ def run_tempo_native(
         tables=tables,
         turn_off_micro=turn_off_micro,
         production_sedimentation_moments=True,
-        copy=copy,
     )
     del m_result
     o_result = run_o(
@@ -1443,7 +1363,6 @@ def run_tempo_native(
         tables=tables,
         turn_off_micro=turn_off_micro,
         cloud_condensation=cloud_condensation,
-        copy=copy,
     )
     del n_result
     o_result = compact_o_result(o_result)
@@ -1456,7 +1375,6 @@ def run_tempo_native(
             turn_off_micro=turn_off_micro,
             cloud_condensation=cloud_condensation,
             max_sedimentation_substeps=sedimentation_substeps,
-            copy=copy,
             av_g_scale=av_g_scale,
         )
         p5_input: TorchSegmentP3Result | TorchSegmentP4Result = p4_result
@@ -1471,7 +1389,6 @@ def run_tempo_native(
             cloud_condensation=cloud_condensation,
             semi_sedi_flag=False,
             max_sedimentation_substeps=sedimentation_substeps,
-            copy=copy,
         )
         p3_result = run_p3(
             p1_result,
@@ -1482,7 +1399,6 @@ def run_tempo_native(
             cloud_condensation=cloud_condensation,
             semi_sedi_flag=False,
             max_sedimentation_substeps=sedimentation_substeps,
-            copy=copy,
             av_g_scale=av_g_scale,
         )
         del p1_result
@@ -1500,7 +1416,6 @@ def run_tempo_native(
         max_sedimentation_substeps=sedimentation_substeps,
         max_snow_sedimentation_substeps=snow_sedimentation_substeps,
         compact_base=True,
-        copy=copy,
         av_s_scale=av_s_scale,
     )
     del p5_input
@@ -1514,7 +1429,6 @@ def run_tempo_native(
         semi_sedi_flag=semi_sedi_flag,
         max_sedimentation_substeps=sedimentation_substeps,
         compact_base=True,
-        copy=copy,
     )
     del p5_result
     q_result = compact_q_result(q_result)
@@ -1526,10 +1440,7 @@ def run_tempo_native(
         turn_off_micro=turn_off_micro,
         cloud_condensation=cloud_condensation,
         semi_sedi_flag=semi_sedi_flag,
-        refl10cm_from_melting=refl10cm_from_melting,
-        max_hail_diameter_flag=max_hail_diameter_flag,
         sedimentation_substeps=sedimentation_substeps,
-        copy=copy,
         radar_and_effective_radii=radar_and_effective_radii,
     )
 
@@ -1543,13 +1454,10 @@ def _finish_tempo_native_from_q(
     turn_off_micro: bool,
     cloud_condensation: bool,
     semi_sedi_flag: bool,
-    refl10cm_from_melting: bool | torch.Tensor,
-    max_hail_diameter_flag: bool,
     sedimentation_substeps: int,
-    copy: bool,
     radar_and_effective_radii: bool = True,
 ) -> TorchSegmentSResult:
-    """Run segments R1, R2 and S after the Q boundary."""
+    """Finish the single production science path after the graph-stable Q boundary."""
     r1_result = run_r1(
         q_result,
         dt=dt,
@@ -1558,11 +1466,8 @@ def _finish_tempo_native_from_q(
         turn_off_micro=turn_off_micro,
         cloud_condensation=cloud_condensation,
         semi_sedi_flag=semi_sedi_flag,
-        refl10cm_from_melting=False,
-        max_hail_diameter_flag=max_hail_diameter_flag,
         max_sedimentation_substeps=sedimentation_substeps,
         defer_reflectivity_to_r2=True,
-        copy=copy,
     )
     del q_result
     r2_result = run_r2(
@@ -1573,11 +1478,8 @@ def _finish_tempo_native_from_q(
         turn_off_micro=turn_off_micro,
         cloud_condensation=cloud_condensation,
         semi_sedi_flag=semi_sedi_flag,
-        refl10cm_from_melting=refl10cm_from_melting,
-        max_hail_diameter_flag=max_hail_diameter_flag,
         max_sedimentation_substeps=sedimentation_substeps,
         compute_reflectivity=radar_and_effective_radii,
-        copy=copy,
     )
     del r1_result
     s_result = run_s(
@@ -1588,11 +1490,8 @@ def _finish_tempo_native_from_q(
         turn_off_micro=turn_off_micro,
         cloud_condensation=cloud_condensation,
         semi_sedi_flag=semi_sedi_flag,
-        refl10cm_from_melting=refl10cm_from_melting,
-        max_hail_diameter_flag=max_hail_diameter_flag,
         max_sedimentation_substeps=sedimentation_substeps,
         compute_effective_radii=radar_and_effective_radii,
-        copy=copy,
     )
     del r2_result
     compact = compact_s_result(s_result)
@@ -1603,24 +1502,15 @@ def _finish_tempo_native_from_q(
 def run_b(
     state: Mapping[str, torch.Tensor],
     *,
-    use_temperature: bool = True,
     is_first_step: bool = True,
-    copy: bool = False,
 ) -> TorchSegmentBResult:
     staged = dict(state)
     _require_checkpoint_fields(staged, "B")
     ncol, nz = _validate_state(staged, CHECKPOINT_FIELDS, "B")
-    if not use_temperature:
-        if "th" not in staged or "pii" not in staged:
-            raise KeyError("Segment B theta mode requires th and pii fields")
-        staged["t"] = staged["th"] * staged["pii"]
-    if copy:
-        staged = {name: _copy_tensor(values) for name, values in staged.items()}
     return TorchSegmentBResult(
         state=staged,
         ncol=ncol,
         nz=nz,
-        use_temperature=use_temperature,
         is_first_step=is_first_step,
     )
 
@@ -1630,14 +1520,13 @@ def run_c(
     *,
     dt: float = 1.0,
     is_first_step: bool | None = None,
-    copy: bool = False,
 ) -> TorchSegmentCResult:
     input_state = _state_mapping(state)
     _require_checkpoint_fields(input_state, "C")
     ncol, nz = _validate_state(input_state, CHECKPOINT_FIELDS, "C")
     if dt == 0.0:
         raise ZeroDivisionError("Segment C dt must be nonzero")
-    result_state = {name: _copy_tensor(values) for name, values in input_state.items()} if copy else dict(input_state)
+    result_state = dict(input_state)
     profile_shape = (ncol, nz)
     reference = input_state["t"]
     tend = _zero_tensor_mapping(profile_shape, reference, constants.TEND_WORK_FIELDS)
@@ -1684,105 +1573,19 @@ def run_d(
     *,
     dt: float | None = None,
     is_first_step: bool | None = None,
-    nwfa1d: torch.Tensor | None = None,
-    nifa1d: torch.Tensor | None = None,
-    copy: bool = False,
 ) -> TorchSegmentDResult:
     c_result = _segment_c_result(state, dt=dt, is_first_step=is_first_step)
     ncol, nz = c_result.ncol, c_result.nz
     input_state = c_result.state
-    result_state = {name: _copy_tensor(values) for name, values in input_state.items()} if copy else dict(input_state)
+    result_state = dict(input_state)
     resolved_dt = c_result.workspace.dt if dt is None else float(dt)
     local_first_step = c_result.workspace.local_first_step if is_first_step is None else bool(is_first_step)
-    water_1d = _optional_profile("D", "nwfa1d", nwfa1d, input_state, ("nwfa1d", "nwfa"), (ncol, nz))
-    ice_1d = _optional_profile("D", "nifa1d", nifa1d, input_state, ("nifa1d", "nifa"), (ncol, nz))
-    dz = input_state["dz"]
-    base = c_result.workspace
-    nwfaten = base.tendencies["nwfaten"]
-    nifaten = base.tendencies["nifaten"]
-    # The analytic profiles are only observable when the host omits aerosol
-    # fields, or on the first call when an all-zero host column must be seeded.
-    # Avoid their cumsum/exp corridor on ordinary host-provided subsequent calls.
-    nwfa_init = (
-        init_water_friendly_aerosols(dz)
-        if water_1d is None or local_first_step
-        else None
-    )
-    nifa_init = (
-        init_ice_friendly_aerosols(dz)
-        if ice_1d is None or local_first_step
-        else None
-    )
-    nwfa = nwfa_init if nwfa_init is not None and water_1d is None else _scalar(0.0, base.rho)
-    nifa = nifa_init if nifa_init is not None and ice_1d is None else _scalar(0.0, base.rho)
-    if local_first_step and water_1d is not None:
-        assert nwfa_init is not None
-        empty_water_columns = torch.sum(water_1d, dim=1, keepdim=True) < _scalar(constants.EPS, base.rho)
-        nwfa = torch.where(empty_water_columns, nwfa_init, nwfa)
-    if local_first_step and ice_1d is not None:
-        assert nifa_init is not None
-        empty_ice_columns = torch.sum(ice_1d, dim=1, keepdim=True) < _scalar(constants.EPS, base.rho)
-        nifa = torch.where(empty_ice_columns, nifa_init, nifa)
-    nwfa, nifa = aerosol_check_and_update(
-        rho=base.rho,
-        nwfa=nwfa,
-        nifa=nifa,
-        nwfaten=nwfaten,
-        nifaten=nifaten,
-        dt=resolved_dt,
-        nwfa1d=water_1d,
-        nifa1d=ice_1d,
-    )
     workspace = TorchSegmentDWorkspace(
-        base=base,
-        nwfa=nwfa,
-        nifa=nifa,
-        nwfaten=nwfaten,
-        nifaten=nifaten,
-        nwfa1d=water_1d,
-        nifa1d=ice_1d,
-        nwfa_present=water_1d is not None,
-        nifa_present=ice_1d is not None,
+        base=c_result.workspace,
         local_first_step=local_first_step,
         dt=resolved_dt,
     )
     return TorchSegmentDResult(result_state, workspace, ncol, nz)
-
-
-def init_water_friendly_aerosols(dz1d: torch.Tensor) -> torch.Tensor:
-    return _init_aerosol_profile(dz1d, n0=constants.NACCN0, n1=constants.NACCN1)
-
-
-def init_ice_friendly_aerosols(dz1d: torch.Tensor) -> torch.Tensor:
-    return _init_aerosol_profile(dz1d, n0=constants.NAIN0, n1=constants.NAIN1)
-
-
-def aerosol_check_and_update(
-    *,
-    rho: torch.Tensor,
-    nwfa: torch.Tensor,
-    nifa: torch.Tensor,
-    nwfaten: torch.Tensor,
-    nifaten: torch.Tensor,
-    dt: float,
-    nwfa1d: torch.Tensor | None = None,
-    nifa1d: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    water = nwfa
-    ice = nifa
-    if nwfa1d is not None:
-        water = (nwfa1d + nwfaten * dt) * rho
-    if nifa1d is not None:
-        ice = (nifa1d + nifaten * dt) * rho
-    water = _max_first(
-        _scalar(constants.NWFA_DEFAULT, rho) * rho,
-        _min_first(_scalar(constants.AERO_MAX, rho) * rho, water),
-    )
-    ice = _max_first(
-        _scalar(constants.NIFA_DEFAULT, rho) * rho,
-        _min_first(_scalar(constants.AERO_MAX, rho) * rho, ice),
-    )
-    return water, ice
 
 
 def run_e(
@@ -1790,17 +1593,14 @@ def run_e(
     *,
     dt: float | None = None,
     is_first_step: bool | None = None,
-    copy: bool = False,
 ) -> TorchSegmentEResult:
     d_result = _segment_d_result(state, dt=dt, is_first_step=is_first_step)
     input_state = d_result.state
-    result_state = {name: _copy_tensor(values) for name, values in input_state.items()} if copy else dict(input_state)
+    result_state = dict(input_state)
     resolved_dt = d_result.workspace.dt if dt is None else float(dt)
-    if resolved_dt == 0.0:
-        raise ZeroDivisionError("Segment E dt must be nonzero")
     odt = 1.0 / resolved_dt
     base = d_result.workspace.base
-    tendencies = _tensor_mapping(base.tendencies, copy=copy)
+    tendencies = dict(base.tendencies)
     rain = rain_check_and_update(
         rho=base.rho,
         qr1d=input_state["qr"],
@@ -2113,13 +1913,11 @@ def _sedimentation_snow_moment_values(
     rs = torch.where(l_qs, rs, torch.ones_like(rs))
     tc = torch.minimum(temp.new_full((), -0.1), temp - _t0)
     smob = rs * _oams
-    if abs(_bm_s - 2.0) < 0.001:
-        loga = _snow_poly(snow_a, tc, _bm_s)
-        a_value = working_power(10.0, loga)
-        b_value = _snow_poly(snow_b, tc, _bm_s)
-        smo2 = working_power(smob / a_value, 1.0 / b_value)
-    else:
-        smo2 = smob
+    # bm_s is 2 (a TEMPO parameter): Fortran's snow_moments takes this branch.
+    loga = _snow_poly(snow_a, tc, _bm_s)
+    a_value = working_power(10.0, loga)
+    b_value = _snow_poly(snow_b, tc, _bm_s)
+    smo2 = working_power(smob / a_value, 1.0 / b_value)
     smoc = working_power(10.0, _snow_poly(snow_a, tc, _cse0)) * working_power(
         smo2,
         _snow_poly(snow_b, tc, _cse0),
@@ -2139,13 +1937,11 @@ def _snow_moment_values(rs: torch.Tensor, temp: torch.Tensor, l_qs: torch.Tensor
     rs = torch.where(l_qs, rs, torch.ones_like(rs))
     tc = torch.minimum(temp.new_full((), -0.1), temp - float(_const_segment_e_T0))
     smob = rs * float(_const_segment_e_OAMS)
-    if abs(float(_const_segment_e_BM_S) - 2.0) < 0.001:
-        loga = _snow_poly(snow_a, tc, float(_const_segment_e_BM_S))
-        a_value = working_power(10.0, loga)
-        b_value = _snow_poly(snow_b, tc, float(_const_segment_e_BM_S))
-        smo2 = working_power(smob / a_value, 1.0 / b_value)
-    else:
-        smo2 = smob
+    # bm_s is 2 (a TEMPO parameter): Fortran's snow_moments takes this branch.
+    loga = _snow_poly(snow_a, tc, float(_const_segment_e_BM_S))
+    a_value = working_power(10.0, loga)
+    b_value = _snow_poly(snow_b, tc, float(_const_segment_e_BM_S))
+    smo2 = working_power(smob / a_value, 1.0 / b_value)
     smoc = working_power(10.0, _snow_poly(snow_a, tc, _const_SCALAR_CSE_0)) * working_power(smo2, _snow_poly(snow_b, tc, _const_SCALAR_CSE_0))
     smo0 = working_power(10.0, _snow_poly_no_shape(snow_a, tc)) * working_power(smo2, _snow_poly_no_shape(snow_b, tc))
     smo1 = working_power(10.0, _snow_poly(snow_a, tc, 1.0)) * working_power(smo2, _snow_poly(snow_b, tc, 1.0))
@@ -2166,44 +1962,28 @@ def run_f(
     *,
     dt: float | None = None,
     is_first_step: bool | None = None,
-    nc1d: torch.Tensor | None = None,
-    land: torch.Tensor | None = None,
-    copy: bool = False,
     nt_c_scale: torch.Tensor | None = None,
 ) -> TorchSegmentFResult:
     e_result = _segment_e_result(state, dt=dt, is_first_step=is_first_step)
     input_state = e_result.state
-    result_state = {name: _copy_tensor(values) for name, values in input_state.items()} if copy else dict(input_state)
+    result_state = dict(input_state)
     resolved_dt = e_result.workspace.dt if dt is None else float(dt)
-    if resolved_dt == 0.0:
-        raise ZeroDivisionError("Segment F dt must be nonzero")
     odt = 1.0 / resolved_dt
     shape = (e_result.ncol, e_result.nz)
-    nc_values, nc_key = _optional_profile_with_key("F", "nc1d", nc1d, input_state, ("nc1d", "nc"), shape)
-    land_values = land if land is not None else input_state.get("land")
     base = e_result.workspace.base.base
-    tendencies = _tensor_mapping(e_result.workspace.tendencies, copy=copy)
-    initial_nc, ncsave = _initial_cloud_number(
-        rho=base.rho,
-        nc1d=nc_values,
-        land=land_values,
-        shape=shape,
-        nt_c_scale=nt_c_scale,
-    )
+    tendencies = dict(e_result.workspace.tendencies)
+    ncsave = _initial_cloud_number(rho=base.rho, shape=shape, nt_c_scale=nt_c_scale)
     cloud = cloud_check_and_update(
         rho=base.rho,
         qc1d=input_state["qc"],
-        nc=initial_nc,
+        nc=ncsave,
         qcten=tendencies["qcten"],
         ncten=tendencies["ncten"],
         dt=resolved_dt,
         odt=odt,
-        nc1d=nc_values,
         ncsave=ncsave,
     )
     result_state["qc"] = cloud["qc1d"]
-    if nc_key is not None and cloud["nc1d"] is not None:
-        result_state[nc_key] = cloud["nc1d"]
     tendencies["qcten"] = cloud["qcten"]
     tendencies["ncten"] = cloud["ncten"]
     workspace = TorchSegmentFWorkspace(
@@ -2212,7 +1992,6 @@ def run_f(
         rc=cloud["rc"],
         nc=cloud["nc"],
         ncsave=ncsave,
-        nc1d=cloud["nc1d"],
         ilamc=cloud["ilamc"],
         mvd_c=cloud["mvd_c"],
         tendencies=tendencies,
@@ -2222,19 +2001,13 @@ def run_f(
     return TorchSegmentFResult(result_state, workspace, e_result.ncol, e_result.nz)
 
 
-def get_constant_cloud_number(*, shape: tuple[int, int], reference: torch.Tensor, land: torch.Tensor | None = None) -> torch.Tensor:
+def get_constant_cloud_number(*, shape: tuple[int, int], reference: torch.Tensor,
+                              land: torch.Tensor | None = None) -> torch.Tensor:
+    """The single-moment cloud number: ``Nt_c_l`` in every column without ``land`` (the microphysics), else
+    ``Nt_c_l`` where the [ncol] ``land`` is 1 and ``Nt_c_o`` elsewhere (the radiation's effective radii)."""
     if land is None:
         return torch.full(shape, float(constants.NT_C_L), **_factory(reference))
     land_values = land.to(device=reference.device)
-    if land_values.ndim == 0:
-        value = torch.where(
-            land_values == 1,
-            _scalar(constants.NT_C_L, reference),
-            _scalar(constants.NT_C_O, reference),
-        )
-        return torch.full(shape, 1.0, **_factory(reference)) * value
-    if tuple(land_values.shape) != (shape[0],):
-        raise ValueError(f"Segment F land shape {tuple(land_values.shape)} differs from [{shape[0]}]")
     column_values = torch.where(
         land_values[:, None] == 1,
         _scalar(constants.NT_C_L, reference),
@@ -2252,20 +2025,13 @@ def cloud_check_and_update(
     ncten: torch.Tensor,
     dt: float,
     odt: float,
-    nc1d: torch.Tensor | None = None,
-    ncsave: torch.Tensor | None = None,
-) -> dict[str, torch.Tensor | None]:
-    if nc1d is not None:
-        values = _cloud_check_and_update_optional_kernel(rho, qc1d, nc, qcten, ncten, nc1d, _tensor(_STATIC_CLOUD_CCE[1], rho), _tensor(_STATIC_CLOUD_CCG[0], rho), _tensor(_STATIC_CLOUD_OCG2, rho), _tensor(_STATIC_CLOUD_CCG[1], rho), _tensor(_STATIC_CLOUD_OCG1, rho), float(dt), float(odt))
-        names = ("l_qc", "qc1d", "nc1d", "rc", "nc", "qcten", "ncten", "ilamc", "mvd_c")
-        return dict(zip(names, values, strict=True))
-    nc_base = ncsave if ncsave is not None else _scalar(float(constants.NT_C_L), qc1d)
-    values = _cloud_check_and_update_base_kernel(rho, qc1d, nc_base, qcten, ncten, _tensor(_STATIC_CLOUD_CCG[1], rho), _tensor(_STATIC_CLOUD_OCG1, rho), float(dt), float(odt))
+    ncsave: torch.Tensor,
+) -> dict[str, torch.Tensor]:
+    values = _cloud_check_and_update_base_kernel(rho, qc1d, ncsave, qcten, ncten, _tensor(_STATIC_CLOUD_CCG[1], rho), _tensor(_STATIC_CLOUD_OCG1, rho), float(dt), float(odt))
     l_qc, qc1d_out, rc, nc_out, qcten_out, ncten_out, ilamc, mvd_c = values
     return {
         "l_qc": l_qc,
         "qc1d": qc1d_out,
-        "nc1d": None,
         "rc": rc,
         "nc": nc_out,
         "qcten": qcten_out,
@@ -2306,39 +2072,6 @@ def _cloud_check_common_merge(active: torch.Tensor, qc_old: torch.Tensor, qc_act
     return (active, torch.where(active, qc_active, 0.0), torch.where(active, rc_active, float(_const_segment_e_R1)), torch.where(active, nc_work_active, float(_const_segment_f_NT_C_MIN)), torch.where(active, qcten, -qc_old * odt), torch.where(active, nct_active, nct_current), torch.where(active, ilamc_active, 0.0), torch.where(active, mvd_active, float(_const_segment_f_D0C)))
 
 
-def _cloud_check_and_update_optional_kernel(rho: torch.Tensor, qc_old: torch.Tensor, nc: torch.Tensor, qcten: torch.Tensor, ncten: torch.Tensor, nc1d: torch.Tensor, cce1_table: torch.Tensor, ccg0_table: torch.Tensor, ocg2_table: torch.Tensor, ccg1_table: torch.Tensor, ocg1_table: torch.Tensor, dt: float, odt: float, _const_segment_e_R1=constants.R1, _const_segment_f_NT_C_MIN=constants.NT_C_MIN, _const_segment_f_NT_C_MAX=constants.NT_C_MAX, _const_segment_e_BM_R=constants.BM_R, _const_segment_f_D0C=constants.D0C, _const_segment_e_D0R=constants.D0R, _const_segment_e_AM_R=constants.AM_R) -> tuple[torch.Tensor, ...]:
-    del nc
-    active = qc_old + qcten * dt > float(_const_segment_e_R1)
-    qc_active = qc_old + qcten * dt
-    rc_active = qc_active * rho
-    # Inactive lanes use 1, not R1: every output is masked by ``active``, and (x/R1)/R1 in the backward of
-    # x/rc overflows float32 (0 * inf = NaN).
-    rc_for_lam = torch.where(active, rc_active, 1.0)
-    raw_nc = (nc1d + ncten * dt) * rho
-    nc0 = torch.clamp(raw_nc, min=float(_const_segment_f_NT_C_MIN), max=float(_const_segment_f_NT_C_MAX))
-    hit0 = (raw_nc <= float(_const_segment_f_NT_C_MIN)) | (raw_nc > float(_const_segment_f_NT_C_MAX))
-    nu0 = _cloud_nuc_no_cache(nc0)
-    lam0 = _cloud_lam_lanes(nc0, rc_for_lam, nu0, ccg1_table, ocg1_table, active)
-    xdc = (float(_const_segment_e_BM_R) + nu0.to(dtype=rho.dtype) + 1.0) / lam0
-    small = xdc < float(_const_segment_f_D0C)
-    large = ~small & (xdc > float(_const_segment_e_D0R * 2.0))
-    table_index = nu0.to(torch.int64) - 1
-    cce1 = cce1_table[table_index]
-    ccg0_ocg2 = ccg0_table[table_index] * ocg2_table[table_index]
-    lam_limit = torch.where(small, cce1 / float(_const_segment_f_D0C), torch.where(large, cce1 / float(_const_segment_e_D0R * 2.0), lam0))
-    hit_limit = hit0 | small | large
-    nc_work_active = ccg0_ocg2 * rc_for_lam / float(_const_segment_e_AM_R) * _libm_power(lam_limit, 3.0)
-    nct_active = torch.where(hit_limit, (nc_work_active / rho - nc1d) * odt, ncten)
-    nc_optional_candidate = ccg0_ocg2 * qc_active / float(_const_segment_e_AM_R) * _libm_power(lam_limit, 3.0)
-    nc_optional_active = torch.maximum(float(_const_segment_f_NT_C_MIN) / rho, torch.minimum(nc_optional_candidate, float(_const_segment_f_NT_C_MAX) / rho))
-    nu = _cloud_nuc_no_cache(nc_work_active)
-    lam = _cloud_lam_lanes(nc_work_active, rc_for_lam, nu, ccg1_table, ocg1_table, active)
-    ilamc_active = 1.0 / lam
-    mvd_active = torch.clamp((3.0 + nu.to(dtype=rho.dtype) + 0.672) * ilamc_active, min=float(_const_segment_f_D0C), max=float(_const_segment_e_D0R))
-    l_qc, qc1d_out, rc, nc_out, qcten_out, ncten_out, ilamc, mvd_c = _cloud_check_common_merge(active, qc_old, qc_active, rc_active, nc_work_active, qcten, -nc1d * odt, nct_active, ilamc_active, mvd_active, odt)
-    return (l_qc, qc1d_out, torch.where(active, nc_optional_active, 0.0), rc, nc_out, qcten_out, ncten_out, ilamc, mvd_c)
-
-
 def _cloud_check_and_update_base_kernel(rho: torch.Tensor, qc_old: torch.Tensor, nc_base: torch.Tensor, qcten: torch.Tensor, ncten: torch.Tensor, ccg1_table: torch.Tensor, ocg1_table: torch.Tensor, dt: float, odt: float, _const_segment_e_R1=constants.R1, _const_segment_e_D0R=constants.D0R, _const_segment_f_D0C=constants.D0C) -> tuple[torch.Tensor, ...]:
     active = qc_old + qcten * dt > float(_const_segment_e_R1)
     qc_active = qc_old + qcten * dt
@@ -2358,46 +2091,14 @@ def run_g(
     *,
     dt: float | None = None,
     is_first_step: bool | None = None,
-    copy: bool = False,
 ) -> TorchSegmentGResult:
     f_result = _segment_f_result(state, dt=dt, is_first_step=is_first_step)
     input_state = f_result.state
-    result_state = {name: _copy_tensor(values) for name, values in input_state.items()} if copy else dict(input_state)
+    result_state = dict(input_state)
     resolved_dt = f_result.workspace.dt if dt is None else float(dt)
-    if resolved_dt == 0.0:
-        raise ZeroDivisionError("Segment G dt must be nonzero")
     odt = 1.0 / resolved_dt
     c_base = f_result.workspace.base.base.base
-    shape = (f_result.ncol, f_result.nz)
-    ng_values, ng_key = _optional_profile_with_key(
-        "G",
-        "ng1d",
-        None,
-        input_state,
-        ("ng1d", "ng"),
-        shape,
-    )
-    qb_values, qb_key = _optional_profile_with_key(
-        "G",
-        "qb1d",
-        None,
-        input_state,
-        ("qb1d", "qb"),
-        shape,
-    )
-    local_first_step = (
-        f_result.workspace.base.base.local_first_step
-        if is_first_step is None
-        else bool(is_first_step)
-    )
-    if local_first_step and ng_values is not None and qb_values is not None:
-        ng_values, qb_values = initialize_graupel_columns_tensor(
-            rho=c_base.rho,
-            qg1d=input_state["qg"],
-            ng1d=ng_values,
-            qb1d=qb_values,
-        )
-    tendencies = _tensor_mapping(f_result.workspace.tendencies, copy=copy)
+    tendencies = dict(f_result.workspace.tendencies)
     graupel = graupel_check_and_update(
         rho=c_base.rho,
         qg1d=input_state["qg"],
@@ -2406,14 +2107,8 @@ def run_g(
         qbten=tendencies["qbten"],
         dt=resolved_dt,
         odt=odt,
-        ng1d=ng_values,
-        qb1d=qb_values,
     )
     result_state["qg"] = graupel["qg1d"]
-    if ng_key is not None and graupel["ng1d"] is not None:
-        result_state[ng_key] = graupel["ng1d"]
-    if qb_key is not None and graupel["qb1d"] is not None:
-        result_state[qb_key] = graupel["qb1d"]
     tendency_reset_names = ("qcten", "qiten", "qrten", "qsten", "qgten", "ngten", "qbten", "niten", "nrten", "ncten")
     # These tensors are immutable seeds: downstream stages replace mapping
     # entries and never mutate the shared storage.  One fill therefore has
@@ -2438,8 +2133,6 @@ def run_g(
         idx_bg=graupel["idx"],
         ilamg=graupel["ilamg"],
         mvd_g=graupel["mvd_g"],
-        ng1d=graupel["ng1d"],
-        qb1d=graupel["qb1d"],
         tendencies=tendencies,
         thermo=thermo,
         do_micro=do_micro,
@@ -2457,18 +2150,15 @@ def run_h(
     is_first_step: bool | None = None,
     tables: Any | None = None,
     turn_off_micro: bool = False,
-    copy: bool = False,
 ) -> TorchSegmentHResult:
     g_result = _segment_g_result(state, dt=dt, is_first_step=is_first_step)
     input_state = g_result.state
-    result_state = {name: _copy_tensor(values) for name, values in input_state.items()} if copy else dict(input_state)
+    result_state = dict(input_state)
     resolved_dt = g_result.workspace.dt if dt is None else float(dt)
-    if resolved_dt == 0.0:
-        raise ZeroDivisionError("Segment H dt must be nonzero")
     odt = 1.0 / resolved_dt
     c_base = g_result.workspace.base.base.base.base
-    tend = _tensor_mapping(c_base.tend, copy=copy)
-    tendencies = _tensor_mapping(g_result.workspace.tendencies, copy=copy)
+    tend = dict(c_base.tend)
+    tendencies = dict(g_result.workspace.tendencies)
     resolved_tables = tables
 
     if not turn_off_micro:
@@ -2758,7 +2448,6 @@ def run_i(
     is_first_step: bool | None = None,
     tables: Any | None = None,
     turn_off_micro: bool = False,
-    copy: bool = False,
     demott_scale: torch.Tensor | None = None,
 ) -> TorchSegmentIResult:
     h_result = _segment_h_result(
@@ -2769,18 +2458,15 @@ def run_i(
         turn_off_micro=turn_off_micro,
     )
     input_state = h_result.state
-    result_state = {name: _copy_tensor(values) for name, values in input_state.items()} if copy else dict(input_state)
+    result_state = dict(input_state)
     resolved_dt = h_result.workspace.dt if dt is None else float(dt)
-    if resolved_dt == 0.0:
-        raise ZeroDivisionError("Segment I dt must be nonzero")
     odt = 1.0 / resolved_dt
     resolved_tables = tables if tables is not None else h_result.workspace.tables
     g_workspace = h_result.workspace.base
-    d_workspace = g_workspace.base.base.base
     e_workspace = g_workspace.base.base
     c_base = g_workspace.base.base.base.base
-    tend = _tensor_mapping(h_result.workspace.tend, copy=copy)
-    tendencies = _tensor_mapping(h_result.workspace.tendencies, copy=copy)
+    tend = dict(h_result.workspace.tend)
+    tendencies = dict(h_result.workspace.tendencies)
     idx_in = _int_scalar(0, c_base.temp, dtype=torch.int32)
     idx_tc = _int_scalar(0, c_base.temp, dtype=torch.int32)
 
@@ -2796,10 +2482,7 @@ def run_i(
             qvsi=g_workspace.thermo["qvsi"],
             ssati=g_workspace.thermo["ssati"],
             ssatw=g_workspace.thermo["ssatw"],
-            nwfa=d_workspace.nwfa,
-            nifa=d_workspace.nifa,
             ni=e_workspace.ni,
-            smo0=e_workspace.snow_moments["smo0"],
             rc=g_workspace.base.rc,
             nc=g_workspace.base.nc,
             rr=g_workspace.base.base.rr,
@@ -2809,8 +2492,6 @@ def run_i(
             tables=resolved_tables,
             dt=resolved_dt,
             odt=odt,
-            nwfa_present=d_workspace.nwfa_present,
-            nifa_present=d_workspace.nifa_present,
             active_micro=active_micro,
             rain_table_indices=h_result.workspace.rain_table_indices,
             demott_scale=demott_scale,
@@ -2823,8 +2504,6 @@ def run_i(
         tables=resolved_tables,
         idx_in=idx_in,
         idx_tc=idx_tc,
-        nwfa=d_workspace.nwfa,
-        nifa=d_workspace.nifa,
         dt=resolved_dt,
         odt=odt,
     )
@@ -2840,10 +2519,7 @@ def ice_nucleation_tendencies(
     qvsi: torch.Tensor,
     ssati: torch.Tensor,
     ssatw: torch.Tensor,
-    nwfa: torch.Tensor,
-    nifa: torch.Tensor,
     ni: torch.Tensor,
-    smo0: torch.Tensor,
     rc: torch.Tensor,
     nc: torch.Tensor,
     rr: torch.Tensor,
@@ -2853,8 +2529,6 @@ def ice_nucleation_tendencies(
     tables: Any,
     dt: float,
     odt: float,
-    nwfa_present: bool,
-    nifa_present: bool,
     active_micro: torch.Tensor,
     rain_table_indices: tuple[torch.Tensor, torch.Tensor] | None = None,
     demott_scale: torch.Tensor | None = None,
@@ -2869,10 +2543,7 @@ def ice_nucleation_tendencies(
         qvsi=qvsi,
         ssati=ssati,
         ssatw=ssatw,
-        nwfa=nwfa,
-        nifa=nifa,
         ni=ni,
-        smo0=smo0,
         rc=rc,
         nc=nc,
         rr=rr,
@@ -2882,8 +2553,6 @@ def ice_nucleation_tendencies(
         tables=tables,
         dt=dt,
         odt=odt,
-        nwfa_present=nwfa_present,
-        nifa_present=nifa_present,
         active_micro=active_micro,
         rain_table_indices=rain_table_indices,
         demott_scale=demott_scale,
@@ -2899,10 +2568,7 @@ def _ice_nucleation_tendencies_eager(
     qvsi: torch.Tensor,
     ssati: torch.Tensor,
     ssatw: torch.Tensor,
-    nwfa: torch.Tensor,
-    nifa: torch.Tensor,
     ni: torch.Tensor,
-    smo0: torch.Tensor,
     rc: torch.Tensor,
     nc: torch.Tensor,
     rr: torch.Tensor,
@@ -2912,8 +2578,6 @@ def _ice_nucleation_tendencies_eager(
     tables: Any,
     dt: float,
     odt: float,
-    nwfa_present: bool,
-    nifa_present: bool,
     active_micro: torch.Tensor,
     rain_table_indices: tuple[torch.Tensor, torch.Tensor] | None = None,
     demott_scale: torch.Tensor | None = None,
@@ -2927,8 +2591,7 @@ def _ice_nucleation_tendencies_eager(
         _freezing_temperature_index(temp).to(torch.int32),
         _int_scalar(0, temp, dtype=torch.int32),
     )
-    xni_seed = _demott_nucleation(tempc, rho, nifa) if nifa_present else _scalar(1000.0, temp)
-    idx_in = torch.where(cold, _in_table_index(xni_seed).to(torch.int32), _int_scalar(0, temp, dtype=torch.int32))
+    idx_in = torch.where(cold, _in_table_index(_scalar(1000.0, temp)).to(torch.int32), _int_scalar(0, temp, dtype=torch.int32))
     idx_in_i64 = idx_in.to(torch.int64).clamp(1, constants.NTB_IN)
     idx_tc_i64 = idx_tc.to(torch.int64).clamp(1, constants.NTB_T1)
     rate_max = (qv - qvsi) * rho * odt * 0.999
@@ -2973,29 +2636,16 @@ def _ice_nucleation_tendencies_eager(
                    else _scalar(constants.DEMOTT_NUC_SSATI, ssati) * demott_scale))
         | ((ssatw > _scalar(constants.EPS, ssatw)) & (tempc < _scalar(constants.DEMOTT_NUC_TEMPC, tempc)))
     )
-    if nifa_present:
-        xnc = _demott_nucleation(tempc, rho, nifa)
-    else:
-        xnc = torch.clamp_max(
-            _scalar(constants.TNO, temp) * torch.exp(_scalar(constants.ATO, temp) * (_scalar(constants.T0, temp) - temp)),
-            float(constants.ICENUC_MAX),
-        )
+    xnc = torch.clamp_max(
+        _scalar(constants.TNO, temp) * torch.exp(_scalar(constants.ATO, temp) * (_scalar(constants.T0, temp) - temp)),
+        float(constants.ICENUC_MAX),
+    )
     xni_after_freezing = ni + (updated["pni_rfz"] + updated["pni_wfz"]) * _scalar(dt, ni)
     pni_inu = _scalar(0.5, temp) * (xnc - xni_after_freezing + torch.abs(xnc - xni_after_freezing)) * _scalar(odt, temp)
     pri_inu = _min_first(rate_max, _scalar(constants.XM0I, temp) * pni_inu)
     pni_inu = pri_inu / _scalar(constants.XM0I, temp)
     updated["pri_inu"] = torch.where(demott_mask, pri_inu, updated["pri_inu"])
     updated["pni_inu"] = torch.where(demott_mask, pni_inu, updated["pni_inu"])
-
-    if nwfa_present:
-        xni_total = smo0 + ni + (updated["pni_rfz"] + updated["pni_wfz"] + updated["pni_inu"]) * _scalar(dt, ni)
-        homogeneous = cold & (xni_total <= _scalar(constants.MAX_NI, xni_total)) & (temp < _scalar(238.0, temp)) & (ssati >= _scalar(0.4, ssati))
-        xnc_h = _koop_nucleation(temp, ssatw, nwfa, dt)
-        pni_iha = xnc_h * _scalar(odt, xnc_h)
-        pri_iha = _min_first(rate_max, _scalar(constants.XM0I * 0.1, temp) * pni_iha)
-        pni_iha = pri_iha / _scalar(constants.XM0I * 0.1, temp)
-        updated["pni_iha"] = torch.where(homogeneous, pni_iha, updated["pni_iha"])
-        updated["pri_iha"] = torch.where(homogeneous, pri_iha, updated["pri_iha"])
 
     return updated, idx_in, idx_tc
 
@@ -3013,7 +2663,6 @@ def run_j(
     is_first_step: bool | None = None,
     tables: Any | None = None,
     turn_off_micro: bool = False,
-    copy: bool = False,
     av_s_scale: torch.Tensor | None = None,
     av_g_scale: torch.Tensor | None = None,
 ) -> TorchSegmentJResult:
@@ -3025,18 +2674,16 @@ def run_j(
         turn_off_micro=turn_off_micro,
     )
     input_state = i_result.state
-    result_state = {name: _copy_tensor(values) for name, values in input_state.items()} if copy else dict(input_state)
+    result_state = dict(input_state)
     resolved_dt = i_result.workspace.dt if dt is None else float(dt)
-    if resolved_dt == 0.0:
-        raise ZeroDivisionError("Segment J dt must be nonzero")
     odt = 1.0 / resolved_dt
     h_workspace = i_result.workspace.base
     g_workspace = h_workspace.base
     f_workspace = g_workspace.base
     e_workspace = f_workspace.base
     c_base = e_workspace.base.base
-    tend = _tensor_mapping(i_result.workspace.tend, copy=copy)
-    tendencies = _tensor_mapping(i_result.workspace.tendencies, copy=copy)
+    tend = dict(i_result.workspace.tend)
+    tendencies = dict(i_result.workspace.tendencies)
     t1_subl = _scalar(0.0, c_base.temp)
     idx_i = _int_scalar(0, c_base.temp, dtype=torch.int32)
     idx_i1 = _int_scalar(0, c_base.temp, dtype=torch.int32)
@@ -3353,7 +3000,6 @@ def run_k(
     is_first_step: bool | None = None,
     tables: Any | None = None,
     turn_off_micro: bool = False,
-    copy: bool = False,
     av_s_scale: torch.Tensor | None = None,
     av_g_scale: torch.Tensor | None = None,
 ) -> TorchSegmentKResult:
@@ -3365,10 +3011,8 @@ def run_k(
         turn_off_micro=turn_off_micro,
     )
     input_state = j_result.state
-    result_state = {name: _copy_tensor(values) for name, values in input_state.items()} if copy else dict(input_state)
+    result_state = dict(input_state)
     resolved_dt = j_result.workspace.dt if dt is None else float(dt)
-    if resolved_dt == 0.0:
-        raise ZeroDivisionError("Segment K dt must be nonzero")
     odt = 1.0 / resolved_dt
     i_workspace = j_result.workspace.base
     h_workspace = i_workspace.base
@@ -3376,8 +3020,8 @@ def run_k(
     f_workspace = g_workspace.base
     e_workspace = f_workspace.base
     c_base = e_workspace.base.base
-    tend = _tensor_mapping(j_result.workspace.tend, copy=copy)
-    tendencies = _tensor_mapping(j_result.workspace.tendencies, copy=copy)
+    tend = dict(j_result.workspace.tend)
+    tendencies = dict(j_result.workspace.tendencies)
     vtboost = torch.ones_like(c_base.vtboost)
 
     if not turn_off_micro:
@@ -3594,7 +3238,6 @@ def run_l(
     is_first_step: bool | None = None,
     tables: Any | None = None,
     turn_off_micro: bool = False,
-    copy: bool = False,
     av_s_scale: torch.Tensor | None = None,
     av_g_scale: torch.Tensor | None = None,
 ) -> TorchSegmentLResult:
@@ -3606,10 +3249,8 @@ def run_l(
         turn_off_micro=turn_off_micro,
     )
     input_state = k_result.state
-    result_state = {name: _copy_tensor(values) for name, values in input_state.items()} if copy else dict(input_state)
+    result_state = dict(input_state)
     resolved_dt = k_result.workspace.dt if dt is None else float(dt)
-    if resolved_dt == 0.0:
-        raise ZeroDivisionError("Segment L dt must be nonzero")
     odt = 1.0 / resolved_dt
     j_workspace = k_result.workspace.base
     i_workspace = j_workspace.base
@@ -3618,8 +3259,8 @@ def run_l(
     f_workspace = g_workspace.base
     e_workspace = f_workspace.base
     c_base = e_workspace.base.base
-    tend = _tensor_mapping(k_result.workspace.tend, copy=copy)
-    tendencies = _tensor_mapping(k_result.workspace.tendencies, copy=copy)
+    tend = dict(k_result.workspace.tend)
+    tendencies = dict(k_result.workspace.tendencies)
 
     if not turn_off_micro:
         active_micro = g_workspace.do_micro | g_workspace.supersaturated
@@ -3823,7 +3464,6 @@ def run_m(
     is_first_step: bool | None = None,
     tables: Any | None = None,
     turn_off_micro: bool = False,
-    copy: bool = False,
 ) -> TorchSegmentMResult:
     l_result = _segment_l_result(
         state,
@@ -3833,49 +3473,11 @@ def run_m(
         turn_off_micro=turn_off_micro,
     )
     input_state = l_result.state
-    result_state = {name: _copy_tensor(values) for name, values in input_state.items()} if copy else dict(input_state)
+    result_state = dict(input_state)
     resolved_dt = l_result.workspace.dt if dt is None else float(dt)
-    if resolved_dt == 0.0:
-        raise ZeroDivisionError("Segment M dt must be nonzero")
     odt = 1.0 / resolved_dt
-    k_workspace = l_result.workspace.base
-    j_workspace = k_workspace.base
-    i_workspace = j_workspace.base
-    h_workspace = i_workspace.base
-    g_workspace = h_workspace.base
-    f_workspace = g_workspace.base
-    e_workspace = f_workspace.base
-    d_workspace = e_workspace.base
-    c_base = d_workspace.base
-    tend = _tensor_mapping(l_result.workspace.tend, copy=copy)
-    tendencies = _tensor_mapping(l_result.workspace.tendencies, copy=copy)
-
-    if not turn_off_micro and (d_workspace.nwfa_present or d_workspace.nifa_present):
-        tend = aerosol_scavenging_tendencies(
-            temp=c_base.temp,
-            rho=c_base.rho,
-            rhof=g_workspace.thermo["rhof"],
-            visco=g_workspace.thermo["visco"],
-            nwfa=d_workspace.nwfa,
-            nifa=d_workspace.nifa,
-            l_qr=e_workspace.l_qr,
-            nr=e_workspace.nr,
-            ilamr=e_workspace.ilamr,
-            mvd_r=e_workspace.mvd_r,
-            l_qs=e_workspace.l_qs,
-            rs=e_workspace.rs,
-            smob=e_workspace.snow_moments["smob"],
-            smoc=e_workspace.snow_moments["smoc"],
-            smoe=e_workspace.snow_moments["smoe"],
-            l_qg=g_workspace.l_qg,
-            rg=g_workspace.rg,
-            ng=g_workspace.ng,
-            ilamg=g_workspace.ilamg,
-            idx=g_workspace.idx_bg,
-            tend=tend,
-            odt=odt,
-        )
-
+    tend = dict(l_result.workspace.tend)
+    tendencies = dict(l_result.workspace.tendencies)
     workspace = TorchSegmentMWorkspace(
         base=l_result.workspace,
         tend=tend,
@@ -3887,121 +3489,6 @@ def run_m(
     return TorchSegmentMResult(result_state, workspace, l_result.ncol, l_result.nz)
 
 
-def aerosol_scavenging_tendencies(
-    *,
-    temp: torch.Tensor,
-    rho: torch.Tensor,
-    rhof: torch.Tensor,
-    visco: torch.Tensor,
-    nwfa: torch.Tensor,
-    nifa: torch.Tensor,
-    l_qr: torch.Tensor,
-    nr: torch.Tensor,
-    ilamr: torch.Tensor,
-    mvd_r: torch.Tensor,
-    l_qs: torch.Tensor,
-    rs: torch.Tensor,
-    smob: torch.Tensor,
-    smoc: torch.Tensor,
-    smoe: torch.Tensor,
-    l_qg: torch.Tensor,
-    rg: torch.Tensor,
-    ng: torch.Tensor,
-    ilamg: torch.Tensor,
-    idx: torch.Tensor,
-    tend: Mapping[str, torch.Tensor],
-    odt: float,
-) -> dict[str, torch.Tensor]:
-    names = _AEROSOL_SCAVENGING_TENDENCY_FIELDS
-    updated = dict(tend)
-    values = _aerosol_scavenging_tendencies_kernel(temp, rho, rhof, visco, nwfa, nifa, l_qr, nr, ilamr, mvd_r, l_qs, rs, smob, smoc, smoe, l_qg, rg, ng, ilamg, idx, *tuple(updated[name] for name in names), _scalar(float(constants.WF_AEROSOL_SIZE), temp), _scalar(float(constants.IF_AEROSOL_SIZE), temp), _tensor(_STATIC_GRAUPEL_AV_G, temp), _tensor(_STATIC_GRAUPEL_CGG[8], temp), _tensor(_STATIC_GRAUPEL_CGE[8], temp), float(odt))
-    for name, value in zip(names, values, strict=True):
-        updated[name] = value
-    return updated
-
-
-_AEROSOL_SCAVENGING_TENDENCY_FIELDS = (
-    "pna_rca",
-    "pnd_rcd",
-    "pna_sca",
-    "pnd_scd",
-    "pna_gca",
-    "pnd_gcd",
-)
-
-
-def _aerosol_scavenging_tendencies_kernel(temp: torch.Tensor, rho: torch.Tensor, rhof: torch.Tensor, visco: torch.Tensor, nwfa: torch.Tensor, nifa: torch.Tensor, l_qr: torch.Tensor, nr: torch.Tensor, ilamr: torch.Tensor, mvd_r: torch.Tensor, l_qs: torch.Tensor, rs: torch.Tensor, smob: torch.Tensor, smoc: torch.Tensor, smoe: torch.Tensor, l_qg: torch.Tensor, rg: torch.Tensor, ng: torch.Tensor, ilamg: torch.Tensor, idx: torch.Tensor, pna_rca: torch.Tensor, pnd_rcd: torch.Tensor, pna_sca: torch.Tensor, pnd_scd: torch.Tensor, pna_gca: torch.Tensor, pnd_gcd: torch.Tensor, wf_aerosol_size: torch.Tensor, if_aerosol_size: torch.Tensor, graupel_av_g_table: torch.Tensor, graupel_cgg8_table: torch.Tensor, graupel_cge8_table: torch.Tensor, odt: float, _const_segment_e_D0R=constants.D0R, _const_segment_e_ORG2=constants.ORG2, _const_segment_h_T1_QR_QC=constants.T1_QR_QC, _const_segment_h_FV_R=constants.FV_R, _const_SCALAR_CRE_8=_SCALAR_CRE[8], _const_SCALAR_SNOW_WATER_THRESHOLDS_0=_SCALAR_SNOW_WATER_THRESHOLDS[0], _const_segment_k_T1_QS_QC=constants.T1_QS_QC, _const_SCALAR_GRAUPEL_WATER_THRESHOLDS_0=_SCALAR_GRAUPEL_WATER_THRESHOLDS[0], _const_segment_g_NRHG=constants.NRHG, _const_segment_g_BM_G=constants.BM_G, _const_segment_g_MU_G=constants.MU_G, _const_segment_e_PI=constants.PI, _const_segment_g_OGG2=constants.OGG2) -> tuple[torch.Tensor, ...]:
-    rain = l_qr & (mvd_r > float(_const_segment_e_D0R))
-    ilamr_safe = torch.where(ilamr > 0.0, ilamr, 1.0)
-    lamr = 1.0 / ilamr_safe
-    n0_r = nr * float(_const_segment_e_ORG2) * lamr
-    rain_factor = rhof * float(_const_segment_h_T1_QR_QC) * n0_r * (lamr + float(_const_segment_h_FV_R)) ** (-float(_const_SCALAR_CRE_8))
-    ef_ra_w = _aerosol_collection_efficiency_rain(mvd_r, wf_aerosol_size, visco, rho, temp)
-    ef_ra_i = _aerosol_collection_efficiency_rain(mvd_r, if_aerosol_size, visco, rho, temp)
-    pna_rca = torch.where(rain, _min_first(nwfa * odt, rain_factor * ef_ra_w * nwfa), pna_rca)
-    pnd_rcd = torch.where(rain, _min_first(nifa * odt, rain_factor * ef_ra_i * nifa), pnd_rcd)
-    snow = l_qs & (rs > float(_const_SCALAR_SNOW_WATER_THRESHOLDS_0))
-    xds = smoc / _clamp_tiny(smob)
-    ef_sa_w = _aerosol_collection_efficiency_snow(xds, wf_aerosol_size, visco, rho, temp)
-    ef_sa_i = _aerosol_collection_efficiency_snow(xds, if_aerosol_size, visco, rho, temp)
-    # Unscaled T1_QS_QC, and AV_S/AV_G in the aerosol collection efficiencies (aerosol-aware path, unreachable with
-    # scales): apply tempo.av_s / tempo.av_g here if it becomes reachable.
-    snow_factor = rhof * float(_const_segment_k_T1_QS_QC) * smoe
-    pna_sca = torch.where(snow, _min_first(nwfa * odt, snow_factor * ef_sa_w * nwfa), pna_sca)
-    pnd_scd = torch.where(snow, _min_first(nifa * odt, snow_factor * ef_sa_i * nifa), pnd_scd)
-    graupel = l_qg & (rg > float(_const_SCALAR_GRAUPEL_WATER_THRESHOLDS_0))
-    graupel_idx = idx.to(torch.int64).clamp(1, _const_segment_g_NRHG)
-    table_index = graupel_idx - 1
-    ilamg_safe = torch.where(ilamg > 0.0, ilamg, 1.0)
-    xdg = float(_const_segment_g_BM_G + _const_segment_g_MU_G + 1.0) * ilamg_safe
-    ef_ga_w = _aerosol_collection_efficiency_graupel(xdg, wf_aerosol_size, visco, rho, temp)
-    ef_ga_i = _aerosol_collection_efficiency_graupel(xdg, if_aerosol_size, visco, rho, temp)
-    av_g = graupel_av_g_table[table_index]
-    cgg8 = graupel_cgg8_table[table_index]
-    cge8 = graupel_cge8_table[table_index]
-    t1_qg_qc = float(_const_segment_e_PI * 0.25) * av_g * cgg8
-    n0_g = ng * float(_const_segment_g_OGG2) / ilamg_safe
-    graupel_factor = rhof * t1_qg_qc * n0_g * ilamg_safe ** cge8
-    pna_gca = torch.where(graupel, _min_first(nwfa * odt, graupel_factor * ef_ga_w * nwfa), pna_gca)
-    pnd_gcd = torch.where(graupel, _min_first(nifa * odt, graupel_factor * ef_ga_i * nifa), pnd_gcd)
-    return (pna_rca, pnd_rcd, pna_sca, pnd_scd, pna_gca, pnd_gcd)
-
-
-def _aerosol_collection_efficiency_common(d: torch.Tensor, da: torch.Tensor, visc: torch.Tensor, rhoa: torch.Tensor, temp: torch.Tensor, vt: torch.Tensor, rho_p: float, _const_segment_m_MEANPATH=constants.MEANPATH, _const_segment_m_BOLTZMAN=constants.BOLTZMAN, _const_segment_e_PI=constants.PI) -> torch.Tensor:
-    cc = 1.0 + float(2.0 * _const_segment_m_MEANPATH) / da * (1.257 + 0.4 * torch.exp(float(-0.55 / _const_segment_m_MEANPATH) * da))
-    diff = float(_const_segment_m_BOLTZMAN) * temp * cc / (float(3.0 * _const_segment_e_PI) * visc * da)
-    re = 0.5 * rhoa * d * vt / visc
-    sc = visc / (rhoa * diff)
-    st = (float(rho_p) - rhoa) * da * da * vt * cc / (9.0 * visc * d)
-    re_safe = _clamp_tiny(re)
-    sc_safe = _clamp_tiny(sc)
-    aval = torch.log1p(re_safe)
-    st2 = (1.2 + 1.0 / 12.0 * aval) / (1.0 + aval)
-    eff = 4.0 / (re_safe * sc_safe) * (1.0 + 0.4 * torch.sqrt(re_safe) * sc_safe ** 0.3333 + 0.16 * torch.sqrt(re_safe) * torch.sqrt(sc_safe)) + 4.0 * da / d * (0.02 + da / d * (1.0 + 2.0 * torch.sqrt(re_safe)))
-    inertial_base = torch.clamp_min((st - st2) / (st - st2 + 0.666667), 0.0)
-    inertial = inertial_base ** 1.5
-    eff = torch.where(st > st2, eff + inertial, eff)
-    return torch.clamp(eff, min=1e-05, max=1.0)
-
-
-def _aerosol_collection_efficiency_rain(d: torch.Tensor, da: torch.Tensor, visc: torch.Tensor, rhoa: torch.Tensor, temp: torch.Tensor, _const_segment_e_RHO_W=constants.RHO_W) -> torch.Tensor:
-    d = torch.where(d > 0.0, d, torch.ones_like(d))
-    vt = -0.1021 + 4932.0 * d - 955100.0 * d * d + 79340000.0 * d * d * d - 2362000000.0 * d * d * d * d
-    return _aerosol_collection_efficiency_common(d, da, visc, rhoa, temp, vt, float(_const_segment_e_RHO_W))
-
-
-def _aerosol_collection_efficiency_snow(d: torch.Tensor, da: torch.Tensor, visc: torch.Tensor, rhoa: torch.Tensor, temp: torch.Tensor, _const_segment_k_AV_S=constants.AV_S, _const_segment_k_BV_S=constants.BV_S, _const_segment_k_RHO_S=constants.RHO_S) -> torch.Tensor:
-    d = torch.where(d > 0.0, d, torch.ones_like(d))
-    vt = float(_const_segment_k_AV_S) * d ** float(_const_segment_k_BV_S)
-    return _aerosol_collection_efficiency_common(d, da, visc, rhoa, temp, vt, float(_const_segment_k_RHO_S))
-
-
-def _aerosol_collection_efficiency_graupel(d: torch.Tensor, da: torch.Tensor, visc: torch.Tensor, rhoa: torch.Tensor, temp: torch.Tensor, _const_SCALAR_GRAUPEL_AV_G_segment_g_IDX_BG1_1=_SCALAR_GRAUPEL_AV_G[constants.IDX_BG1 - 1], _const_SCALAR_GRAUPEL_BV_G_segment_g_IDX_BG1_1=_SCALAR_GRAUPEL_BV_G[constants.IDX_BG1 - 1], _const_SCALAR_GRAUPEL_RHO_G_segment_g_IDX_BG1_1=_SCALAR_GRAUPEL_RHO_G[constants.IDX_BG1 - 1]) -> torch.Tensor:
-    d = torch.where(d > 0.0, d, torch.ones_like(d))
-    vt = float(_const_SCALAR_GRAUPEL_AV_G_segment_g_IDX_BG1_1) * d ** float(_const_SCALAR_GRAUPEL_BV_G_segment_g_IDX_BG1_1)
-    return _aerosol_collection_efficiency_common(d, da, visc, rhoa, temp, vt, float(_const_SCALAR_GRAUPEL_RHO_G_segment_g_IDX_BG1_1))
-
-
 def run_n(
     state: Mapping[str, torch.Tensor] | TorchSegmentMResult,
     *,
@@ -4010,7 +3497,6 @@ def run_n(
     tables: Any | None = None,
     turn_off_micro: bool = False,
     production_sedimentation_moments: bool = False,
-    copy: bool = False,
 ) -> TorchSegmentNResult:
     m_result = _segment_m_result(
         state,
@@ -4020,10 +3506,8 @@ def run_n(
         turn_off_micro=turn_off_micro,
     )
     input_state = m_result.state
-    result_state = {name: _copy_tensor(values) for name, values in input_state.items()} if copy else dict(input_state)
+    result_state = dict(input_state)
     resolved_dt = m_result.workspace.dt if dt is None else float(dt)
-    if resolved_dt == 0.0:
-        raise ZeroDivisionError("Segment N dt must be nonzero")
     odt = 1.0 / resolved_dt
     l_workspace = m_result.workspace.base
     k_workspace = l_workspace.base
@@ -4035,8 +3519,8 @@ def run_n(
     e_workspace = f_workspace.base
     d_workspace = e_workspace.base
     c_base = d_workspace.base
-    tend = _tensor_mapping(m_result.workspace.tend, copy=copy)
-    tendencies = _tensor_mapping(m_result.workspace.tendencies, copy=copy)
+    tend = dict(m_result.workspace.tend)
+    tendencies = dict(m_result.workspace.tendencies)
     phase_temperature = input_state["phase_heat_reference_temperature"]
     phase_mass = input_state["terminal_heat_mass_scale"]
     # Physics change: upstream TEMPO heats its phase changes with its own lvap(T) and 1/(cp*(1+qv)) of the current
@@ -4072,37 +3556,17 @@ def run_n(
     qv = torch.clamp_min(input_state["qv"] + tendencies["qvten"] * resolved_dt, _scalar(constants.MIN_QV, temp))
     rho = _scalar(constants.ROVERRV, temp) * c_base.pres / (_scalar(constants.RDRY, temp) * temp * (qv + _scalar(constants.ROVERRV, temp)))
 
-    nwfaten = tendencies["nwfaten"]
-    nifaten = tendencies["nifaten"]
-    nwfaten = nwfaten - (tend["pna_rca"] + tend["pna_sca"] + tend["pna_gca"] + tend["pni_iha"]) / rho
-    nifaten = nifaten - (tend["pnd_rcd"] + tend["pnd_scd"] + tend["pnd_gcd"]) / rho
-    tendencies["nwfaten"] = nwfaten
-    tendencies["nifaten"] = nifaten
-    nwfa, nifa = aerosol_check_and_update(
-        rho=rho,
-        nwfa=d_workspace.nwfa,
-        nifa=d_workspace.nifa,
-        nwfaten=nwfaten,
-        nifaten=nifaten,
-        dt=resolved_dt,
-        nwfa1d=d_workspace.nwfa1d,
-        nifa1d=d_workspace.nifa1d,
-    )
-
     cloud, graupel = cloud_graupel_check_and_update(
         rho=rho,
         qc1d=input_state["qc"],
         nc=f_workspace.nc,
         qcten=tendencies["qcten"],
         ncten=tendencies["ncten"],
-        nc1d=f_workspace.nc1d,
         ncsave=f_workspace.ncsave,
         qg1d=input_state["qg"],
         qgten=tendencies["qgten"],
         ngten=tendencies["ngten"],
         qbten=tendencies["qbten"],
-        ng1d=g_workspace.ng1d,
-        qb1d=g_workspace.qb1d,
         dt=resolved_dt,
         odt=odt,
     )
@@ -4173,14 +3637,9 @@ def run_n(
         temp=temp,
         qv=qv,
         rho=rho,
-        nwfa=nwfa,
-        nifa=nifa,
-        nwfaten=nwfaten,
-        nifaten=nifaten,
         l_qc=cloud["l_qc"],
         rc=cloud["rc"],
         nc=cloud["nc"],
-        nc1d=f_workspace.nc1d,
         ncsave=f_workspace.ncsave,
         ilamc=cloud["ilamc"],
         mvd_c=cloud["mvd_c"],
@@ -4205,8 +3664,6 @@ def run_n(
         idx_bg=graupel["idx"],
         ilamg=graupel["ilamg"],
         mvd_g=graupel["mvd_g"],
-        ng1d=g_workspace.ng1d,
-        qb1d=g_workspace.qb1d,
         thermo=thermo,
         do_micro=g_workspace.do_micro,
         supersaturated=supersaturated,
@@ -4250,7 +3707,6 @@ def _o_cloud_tendency_updates(
     qvten: torch.Tensor,
     qcten: torch.Tensor,
     ncten: torch.Tensor,
-    nwfaten: torch.Tensor,
     tten: torch.Tensor,
     lvap: torch.Tensor,
     ocp: torch.Tensor,
@@ -4259,7 +3715,6 @@ def _o_cloud_tendency_updates(
         qvten - prw_vcd,
         qcten + prw_vcd,
         ncten + pnc_wcd,
-        nwfaten - pnc_wcd,
         tten + lvap * ocp * prw_vcd,
     )
 
@@ -4272,7 +3727,6 @@ def run_o(
     tables: Any | None = None,
     turn_off_micro: bool = False,
     cloud_condensation: bool = True,
-    copy: bool = False,
 ) -> TorchSegmentOResult:
     n_result = _segment_n_result(
         state,
@@ -4282,10 +3736,8 @@ def run_o(
         turn_off_micro=turn_off_micro,
     )
     input_state = n_result.state
-    result_state = {name: _copy_tensor(values) for name, values in input_state.items()} if copy else dict(input_state)
+    result_state = dict(input_state)
     resolved_dt = n_result.workspace.dt if dt is None else float(dt)
-    if resolved_dt == 0.0:
-        raise ZeroDivisionError("Segment O dt must be nonzero")
     odt = 1.0 / resolved_dt
     m_workspace = n_result.workspace.base
     l_workspace = m_workspace.base
@@ -4299,8 +3751,8 @@ def run_o(
     d_workspace = e_workspace.base
     c_base = d_workspace.base
 
-    tend = _tensor_mapping(n_result.workspace.tend, copy=copy)
-    tendencies = _tensor_mapping(n_result.workspace.tendencies, copy=copy)
+    tend = dict(n_result.workspace.tend)
+    tendencies = dict(n_result.workspace.tendencies)
     temp = n_result.workspace.temp
     qv = n_result.workspace.qv
     rho = n_result.workspace.rho
@@ -4319,7 +3771,6 @@ def run_o(
         "l_qc": n_result.workspace.l_qc,
         "rc": n_result.workspace.rc,
         "nc": n_result.workspace.nc,
-        "nc1d": n_result.workspace.nc1d,
         "ilamc": n_result.workspace.ilamc,
         "mvd_c": n_result.workspace.mvd_c,
     }
@@ -4327,14 +3778,11 @@ def run_o(
         tend, idx_d, idx_c, idx_n = cloud_condensation_step_tensor(
             rho=rho,
             temp=temp,
-            w1d=input_state["w"],
             ssatw=thermo["ssatw"],
             lvap=thermo["lvap"],
             tcond=thermo["tcond"],
             diffu=thermo["diffu"],
             lvt2=thermo["lvt2"],
-            nwfa1d=d_workspace.nwfa1d,
-            nwfa=n_result.workspace.nwfa,
             ncsave=n_result.workspace.ncsave,
             qv=qv,
             qvs=thermo["qvs"],
@@ -4342,14 +3790,13 @@ def run_o(
             rc=n_result.workspace.rc,
             nc=n_result.workspace.nc,
             tend=tend,
-            tables=n_result.workspace.tables,
             dt=resolved_dt,
             odt=odt,
             idx_d=None,
             idx_c=None,
             idx_n=None,
         )
-        names = ("qvten", "qcten", "ncten", "nwfaten", "tten")
+        names = ("qvten", "qcten", "ncten", "tten")
         values = _o_cloud_tendency_updates(tend["prw_vcd"], tend["pnc_wcd"],
             *(tendencies[name] for name in names), phase_lvap, phase_ocp)
         tendencies.update(zip(names, values, strict=True))
@@ -4362,7 +3809,6 @@ def run_o(
             ncten=tendencies["ncten"],
             dt=resolved_dt,
             odt=odt,
-            nc1d=n_result.workspace.nc1d,
             ncsave=n_result.workspace.ncsave,
         )
         tendencies["qcten"] = cloud["qcten"]
@@ -4405,7 +3851,6 @@ def run_o(
         tendencies["qrten"] = tendencies["qrten"] - tend["prv_rev"]
         tendencies["qvten"] = tendencies["qvten"] + tend["prv_rev"]
         tendencies["nrten"] = tendencies["nrten"] - tend["pnr_rev"]
-        tendencies["nwfaten"] = tendencies["nwfaten"] + tend["pnr_rev"]
         tendencies["tten"] = tendencies["tten"] - phase_lvap * phase_ocp * tend["prv_rev"]
 
         rain = rain_check_and_update(
@@ -4440,16 +3885,9 @@ def run_o(
         temp=temp,
         qv=qv,
         rho=rho,
-        nwfa=n_result.workspace.nwfa,
-        nifa=n_result.workspace.nifa,
-        nwfaten=tendencies["nwfaten"],
-        nifaten=tendencies["nifaten"],
-        nwfa1d=d_workspace.nwfa1d,
-        nifa1d=d_workspace.nifa1d,
         l_qc=cloud["l_qc"],
         rc=cloud["rc"],
         nc=cloud["nc"],
-        nc1d=n_result.workspace.nc1d,
         ncsave=n_result.workspace.ncsave,
         ilamc=cloud["ilamc"],
         mvd_c=cloud["mvd_c"],
@@ -4474,8 +3912,6 @@ def run_o(
         idx_bg=n_result.workspace.idx_bg,
         ilamg=n_result.workspace.ilamg,
         mvd_g=n_result.workspace.mvd_g,
-        ng1d=n_result.workspace.ng1d,
-        qb1d=n_result.workspace.qb1d,
         thermo=thermo,
         idx_d=idx_d,
         idx_c=idx_c,
@@ -4489,52 +3925,6 @@ def run_o(
     return TorchSegmentOResult(result_state, workspace, n_result.ncol, n_result.nz)
 
 
-def initialize_graupel_columns_tensor(
-    *,
-    rho: torch.Tensor,
-    qg1d: torch.Tensor,
-    ng1d: torch.Tensor,
-    qb1d: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    return _initialize_graupel_columns_kernel(rho, qg1d, ng1d, qb1d, _tensor(_STATIC_GRAUPEL_AM_G, qg1d))
-
-
-def _initialize_graupel_columns_kernel(
-    rho: torch.Tensor,
-    qg1d: torch.Tensor,
-    ng1d: torch.Tensor,
-    qb1d: torch.Tensor,
-    am_g_table: torch.Tensor,
-    _mass_limit: float = float(constants.R1),
-    _eps: float = float(constants.EPS),
-    _volume_scale: float = float(
-        constants.METERS3_TO_LITERS / _SCALAR_GRAUPEL_RHO_G[constants.IDX_BG1 - 1]
-    ),
-    _lambda_g: float = float((3.0 + constants.MU_G + 0.672) / 5.0e-3),
-    _number_scale: float = float(_SCALAR_GRAUPEL_CGG[1][0] * constants.OGG3),
-    _density_scale: float = 10.0,
-    _density_offset: float = 0.5,
-    _density_count: int = int(constants.NRHG),
-) -> tuple[torch.Tensor, torch.Tensor]:
-    initialize_column = (
-        (torch.sum(qg1d, dim=1) > _mass_limit)
-        & (torch.sum(ng1d, dim=1) < _eps)
-        & (torch.sum(qb1d, dim=1) < _eps)
-    )[:, None]
-    active = initialize_column & (qg1d > _mass_limit)
-    rg = qg1d * rho
-    rb = rg * _volume_scale
-    density = _density_scale * _clamp_tiny(rg) / _clamp_tiny(rb)
-    idx = torch.clamp(
-        torch.floor(density + _density_offset).to(torch.int64) + 1,
-        1,
-        _density_count,
-    )
-    ng_value = _number_scale * rg * (_lambda_g * _lambda_g * _lambda_g) / am_g_table[idx - 1] / rho
-    qb_value = rb / rho
-    return torch.where(active, ng_value, ng1d), torch.where(active, qb_value, qb1d)
-
-
 def run_p1(
     state: Mapping[str, torch.Tensor] | TorchSegmentOResult,
     *,
@@ -4545,7 +3935,6 @@ def run_p1(
     cloud_condensation: bool = True,
     semi_sedi_flag: bool = False,
     max_sedimentation_substeps: int | None = None,
-    copy: bool = False,
 ) -> TorchSegmentP1Result:
     if max_sedimentation_substeps is not None and max_sedimentation_substeps < 1:
         raise ValueError("Segment P1 max_sedimentation_substeps must be positive")
@@ -4558,7 +3947,7 @@ def run_p1(
         cloud_condensation=cloud_condensation,
     )
     input_state = o_result.state
-    result_state = {name: _copy_tensor(values) for name, values in input_state.items()} if copy else dict(input_state)
+    result_state = dict(input_state)
     resolved_dt = o_result.workspace.dt if dt is None else float(dt)
     if resolved_dt == 0.0:
         raise ZeroDivisionError("Segment P1 dt must be nonzero")
@@ -4569,10 +3958,10 @@ def run_p1(
     )
     odt = 1.0 / resolved_dt
 
-    tend = _tensor_mapping(o_result.workspace.tend, copy=copy)
-    tendencies = _tensor_mapping(o_result.workspace.tendencies, copy=copy)
-    diagnostics = _tensor_mapping(o_result.workspace.diagnostics, copy=copy)
-    fallspeeds = _tensor_mapping(o_result.workspace.fallspeeds, copy=copy)
+    tend = dict(o_result.workspace.tend)
+    tendencies = dict(o_result.workspace.tendencies)
+    diagnostics = dict(o_result.workspace.diagnostics)
+    fallspeeds = dict(o_result.workspace.fallspeeds)
     rr = o_result.workspace.rr
     nr = o_result.workspace.nr
     vtrr = fallspeeds["vtrr"]
@@ -4595,7 +3984,7 @@ def run_p1(
         rain_vt = _species_tensor(vtrr[:, : rr.shape[1]], vtnr[:, : nr.shape[1]])
         rain_xten = _species_tensor(tendencies["qrten"], tendencies["nrten"])
         rain_precip = diagnostics["rain_precip"]
-        rain_xr, rain_xten, rain_precip = _eulerian_sedimentation_species_recurrence(rain_xr, rain_vt, input_state["dz"], o_result.workspace.rho, rain_xten, _species_limit_tensor((constants.R1, constants.R2), reference=rain_xr), _sedimentation_steps_tensor(substeps_sedi, o_result.ncol, rain_xr), _sedimentation_ktop_tensor(ktop_sedi, o_result.ncol, rr.shape[1], rain_xr), rain_precip, sedimentation_substeps, resolved_dt, 0)
+        rain_xr, rain_xten, rain_precip = _eulerian_sedimentation_species_recurrence(rain_xr, rain_vt, input_state["dz"], o_result.workspace.rho, rain_xten, _species_limit_tensor((constants.R1, constants.R2), reference=rain_xr), _sedimentation_steps_tensor(substeps_sedi, rain_xr), _sedimentation_steps_tensor(ktop_sedi, rain_xr), rain_precip, sedimentation_substeps, resolved_dt, 0)
         rr, nr = rain_xr.unbind(dim=0)
         tendencies["qrten"], tendencies["nrten"] = rain_xten.unbind(dim=0)
         diagnostics["rain_precip"] = rain_precip
@@ -4746,7 +4135,7 @@ def _rain_semilagrangian_recurrence_update_step_kernel(
 
 _RAIN_SEMILAGRANGIAN_OUTPUTS = ("l_qr", "rr", "nr", "nr1d", "ilamr", "mvd_r", "qrten", "nrten", "rain_precip",
                                 "vtrr", "vtnr")
-_GRAUPEL_SEMILAGRANGIAN_OUTPUTS = ("l_qg", "rg", "ng", "rb", "idx_bg", "ilamg", "ng1d", "qb1d", "mvd_g", "qgten",
+_GRAUPEL_SEMILAGRANGIAN_OUTPUTS = ("l_qg", "rg", "ng", "rb", "idx_bg", "ilamg", "mvd_g", "qgten",
                                    "ngten", "qbten", "graupel_precip", "vtrg", "vtng")
 
 
@@ -4758,16 +4147,12 @@ def _rain_semilagrangian_member(qr1d: torch.Tensor, nr1d_initial: torch.Tensor, 
     return columns, (rain_zero_based_levels, rain_one_based_levels, rain_power)
 
 
-def _graupel_semilagrangian_member(qg1d: torch.Tensor, visco: torch.Tensor, l_qg: torch.Tensor, rg: torch.Tensor, ng: torch.Tensor, rb: torch.Tensor, idx_bg: torch.Tensor, ilamg: torch.Tensor, mvd_g: torch.Tensor, qgten: torch.Tensor, ngten: torch.Tensor, qbten: torch.Tensor, graupel_precip: torch.Tensor, vtrg: torch.Tensor, vtng: torch.Tensor, ng1d: torch.Tensor | None, qb1d: torch.Tensor | None, ng_template: torch.Tensor | None, qb_template: torch.Tensor | None, graupel_limit_tensor: torch.Tensor, graupel_am_g_table: torch.Tensor, graupel_cgg_table: torch.Tensor, graupel_zero_based_levels: torch.Tensor, graupel_one_based_levels: torch.Tensor, substeps_sedi: torch.Tensor, branch_active: torch.Tensor) -> tuple[dict[str, torch.Tensor], tuple[torch.Tensor, ...]]:
+def _graupel_semilagrangian_member(qg1d: torch.Tensor, visco: torch.Tensor, l_qg: torch.Tensor, rg: torch.Tensor, ng: torch.Tensor, rb: torch.Tensor, idx_bg: torch.Tensor, ilamg: torch.Tensor, mvd_g: torch.Tensor, qgten: torch.Tensor, ngten: torch.Tensor, qbten: torch.Tensor, graupel_precip: torch.Tensor, vtrg: torch.Tensor, vtng: torch.Tensor, graupel_limit_tensor: torch.Tensor, graupel_am_g_table: torch.Tensor, graupel_cgg_table: torch.Tensor, graupel_zero_based_levels: torch.Tensor, graupel_one_based_levels: torch.Tensor, substeps_sedi: torch.Tensor, branch_active: torch.Tensor) -> tuple[dict[str, torch.Tensor], tuple[torch.Tensor, ...]]:
     """Graupel's per-column fields and its static operands for ``_semilagrangian_rain_graupel_recurrence``."""
-    if ng_template is not None and qb_template is not None and (ng1d is None or qb1d is None):
-        raise ValueError("Graupel semi-Lagrangian optional recurrence requires ng1d and qb1d")
     columns = dict(qg1d=qg1d, visco=visco, l_qg=l_qg, rg=rg, ng=ng, rb=rb, idx_bg=idx_bg, ilamg=ilamg,
                    mvd_g=mvd_g, qgten=qgten, ngten=ngten, qbten=qbten, graupel_precip=graupel_precip,
                    vtrg=vtrg, vtng=vtng, graupel_limit=graupel_limit_tensor, graupel_steps=substeps_sedi,
-                   graupel_active=branch_active,
-                   **{n: v for n, v in (("ng1d", ng1d), ("qb1d", qb1d), ("ng_template", ng_template),
-                                        ("qb_template", qb_template)) if v is not None})
+                   graupel_active=branch_active)
     return columns, (graupel_am_g_table, graupel_cgg_table, graupel_zero_based_levels, graupel_one_based_levels)
 
 
@@ -4862,10 +4247,9 @@ def _semilagrangian_rain_graupel_tiers(
                          graupel_xten=_species_tensor(c["qgten"], c["ngten"], c["qbten"]),
                          graupel_vt=_species_tensor(c["vtrg"], c["vtng"], c["vtrg"]),
                          graupel_precip=c["graupel_precip"],
-                         **{n: c[n] for n in ("l_qg", "idx_bg", "ilamg", "mvd_g", "ng1d", "qb1d") if n in c})
+                         **{n: c[n] for n in ("l_qg", "idx_bg", "ilamg", "mvd_g")})
             fixed.update(qg1d=c["qg1d"], visco=c["visco"], graupel_steps=c["graupel_steps"],
-                         graupel_active_1d=c["graupel_active"][:, 0],
-                         **{n: c[n] for n in ("ng_template", "qb_template") if n in c})
+                         graupel_active_1d=c["graupel_active"][:, 0])
         # Per-species substep counts and limits, fixed over the call.
         fixed["zi"] = c["zi"]
         fixed["steps_all"] = (c[f"{kinds[0]}_steps"] if len(kinds) == 1 else
@@ -4895,7 +4279,6 @@ def _semilagrangian_rain_graupel_tiers(
             updated.update(l_qg=carry["l_qg"], rg=rg, ng=ng, rb=rb, idx_bg=carry["idx_bg"], ilamg=carry["ilamg"],
                            mvd_g=carry["mvd_g"], qgten=qgten, ngten=ngten, qbten=qbten,
                            graupel_precip=carry["graupel_precip"], vtrg=vtrg, vtng=vtng)
-            updated.update({n: carry[n] for n in ("ng1d", "qb1d") if n in carry})
         return updated
 
     return _sedimentation_substep_tiers(run, columns, kind="_".join(kinds), need=need, bound=bound,
@@ -4970,14 +4353,9 @@ def _semilagrangian_rain_graupel_substep(
             fixed["graupel_active_1d"],
             step_index,
         )
-        if "ng_template" in fixed and "qb_template" in fixed:
-            (l_qg, graupel_xr, idx_bg, ilamg, ng1d, qb1d, mvd_g, graupel_xten, graupel_precip,
-             graupel_vt) = _graupel_semilagrangian_recurrence_step_optional_kernel(dz1d, fixed["qg1d"], rho, rhof, fixed["visco"], carry["l_qg"], graupel_xr, carry["idx_bg"], carry["ilamg"], carry["ng1d"], carry["qb1d"], carry["mvd_g"], graupel_xten, graupel_precip, graupel_vt, fixed["ng_template"], fixed["qb_template"], fixed["graupel_am_g_table"], fixed["graupel_cgg_table"], fixed["graupel_levels0"], fixed["graupel_levels1"], step_active, dt, odt)
-            carry.update(ng1d=ng1d, qb1d=qb1d)
-        else:
-            l_qg, graupel_xr, idx_bg, ilamg, mvd_g, graupel_xten, graupel_precip, graupel_vt = (
-                _graupel_semilagrangian_recurrence_step_single_kernel(dz1d, fixed["qg1d"], rho, rhof, carry["l_qg"], graupel_xr, carry["idx_bg"], carry["ilamg"], carry["mvd_g"], graupel_xten, graupel_precip, graupel_vt, fixed["graupel_cgg_table"], fixed["graupel_levels0"], fixed["graupel_levels1"], step_active, dt, odt, *((fixed["graupel_av_g_scale"],) if "graupel_av_g_scale" in fixed else ()))
-            )
+        l_qg, graupel_xr, idx_bg, ilamg, mvd_g, graupel_xten, graupel_precip, graupel_vt = (
+            _graupel_semilagrangian_recurrence_step_single_kernel(dz1d, fixed["qg1d"], rho, rhof, carry["l_qg"], graupel_xr, carry["idx_bg"], carry["ilamg"], carry["mvd_g"], graupel_xten, graupel_precip, graupel_vt, fixed["graupel_cgg_table"], fixed["graupel_levels0"], fixed["graupel_levels1"], step_active, dt, odt, *((fixed["graupel_av_g_scale"],) if "graupel_av_g_scale" in fixed else ()))
+        )
         carry.update(graupel_xr=graupel_xr, graupel_xten=graupel_xten, graupel_vt=graupel_vt,
                      graupel_precip=graupel_precip, l_qg=l_qg, idx_bg=idx_bg, ilamg=ilamg, mvd_g=mvd_g)
     return carry
@@ -5308,87 +4686,6 @@ def _graupel_semilagrangian_recurrence_step_single_kernel(
     return (l_qg, _species_tensor(rg, ng, rb), idx_bg, ilamg, mvd_g, _species_tensor(qgten, ngten, qbten), graupel_precip, _species_tensor(vtrg, vtng, vtrg))
 
 
-def _graupel_semilagrangian_recurrence_step_optional_kernel(
-    dz1d: torch.Tensor,
-    qg1d: torch.Tensor,
-    rho: torch.Tensor,
-    rhof: torch.Tensor,
-    visco: torch.Tensor,
-    l_qg: torch.Tensor,
-    graupel_xr: torch.Tensor,
-    idx_bg: torch.Tensor,
-    ilamg: torch.Tensor,
-    ng1d: torch.Tensor,
-    qb1d: torch.Tensor,
-    mvd_g: torch.Tensor,
-    graupel_xten: torch.Tensor,
-    graupel_precip: torch.Tensor,
-    graupel_vt: torch.Tensor,
-    ng_template: torch.Tensor,
-    qb_template: torch.Tensor,
-    graupel_am_g_table: torch.Tensor,
-    graupel_cgg_table: torch.Tensor,
-    graupel_zero_based_levels: torch.Tensor,
-    graupel_one_based_levels: torch.Tensor,
-    step_active: torch.Tensor,
-    dt: float,
-    odt: float,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    vtrg, vtng, _ = graupel_vt.unbind(dim=0)
-    rg, ng, rb = graupel_xr.unbind(dim=0)
-    qgten, ngten, qbten = graupel_xten.unbind(dim=0)
-    graupel_values = _graupel_check_and_update_optional_kernel(
-        rho,
-        qg1d,
-        qgten,
-        ngten,
-        qbten,
-        ng_template,
-        qb_template,
-        graupel_am_g_table,
-        dt,
-        odt,
-    )
-    (
-        l_qg_next,
-        _,
-        ng1d_next,
-        qb1d_next,
-        rg_check,
-        ng_check,
-        rb_check,
-        idx_check,
-        qgten_check,
-        ngten_check,
-        qbten_check,
-        ilamg_check,
-        mvd_g_check,
-    ) = graupel_values
-    l_qg = torch.where(step_active, l_qg_next, l_qg)
-    idx_bg = torch.where(step_active, idx_check, idx_bg)
-    rg, ng, rb, ilamg, mvd_g, qgten, ngten, qbten = _masked_merge_components(step_active, (rg, ng, rb, ilamg, mvd_g, qgten, ngten, qbten), (rg_check, ng_check, rb_check, ilamg_check, mvd_g_check, qgten_check, ngten_check, qbten_check))
-    ng1d = _masked_merge_components(step_active, (ng1d,), (ng1d_next,))[0]
-    qb1d = _masked_merge_components(step_active, (qb1d,), (qb1d_next,))[0]
-    vtrg_next, vtng_next, _, _ = _graupel_fallspeed_optional_zero_tail_kernel(
-        rho,
-        visco,
-        qb_template,
-        rhof,
-        rg,
-        rb,
-        idx_bg,
-        ilamg,
-        dz1d,
-        graupel_cgg_table,
-        graupel_zero_based_levels,
-        graupel_one_based_levels,
-        dt,
-        False,
-    )
-    vtrg, vtng = _masked_merge_components(step_active, (vtrg, vtng), (vtrg_next, vtng_next))
-    return (l_qg, _species_tensor(rg, ng, rb), idx_bg, ilamg, ng1d, qb1d, mvd_g, _species_tensor(qgten, ngten, qbten), graupel_precip, _species_tensor(vtrg, vtng, vtrg))
-
-
 def _snow_sedimentation_recurrence_step_kernel(rs: torch.Tensor, vtrs: torch.Tensor, dz1d: torch.Tensor, rho: torch.Tensor, qsten: torch.Tensor, snow_liquid_equiv_precip: torch.Tensor, snow_limit_tensor: torch.Tensor, snow_steps: torch.Tensor, snow_ktop: torch.Tensor, active_step: torch.Tensor, dt: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     rs, qsten, precip_next = _sedimentation_tensor_active_step(rs, vtrs, dz1d, rho, qsten, snow_limit_tensor, snow_steps, snow_ktop, active_step, snow_liquid_equiv_precip, dt, None)
     return rs, qsten, precip_next if precip_next is not None else snow_liquid_equiv_precip
@@ -5415,63 +4712,18 @@ def _snow_sedimentation_recurrence(rs: torch.Tensor, vtrs: torch.Tensor, dz1d: t
     return (out["rs"], out["qsten"], out["precip"])
 
 
-def run_p2(
-    state: Mapping[str, torch.Tensor] | TorchSegmentOResult,
-    *,
-    dt: float | None = None,
-    is_first_step: bool | None = None,
-    tables: Any | None = None,
-    turn_off_micro: bool = False,
-    cloud_condensation: bool = True,
-    semi_sedi_flag: bool = True,
-    max_sedimentation_substeps: int | None = None,
-    copy: bool = False,
-) -> TorchSegmentP2Result:
-    if max_sedimentation_substeps is not None and max_sedimentation_substeps < 1:
-        raise ValueError("Segment P2 max_sedimentation_substeps must be positive")
-    o_result = _segment_o_result(
-        state,
-        dt=dt,
-        is_first_step=is_first_step,
-        tables=tables,
-        turn_off_micro=turn_off_micro,
-        cloud_condensation=cloud_condensation,
-    )
-    input_state = o_result.state
-    result_state = {name: _copy_tensor(values) for name, values in input_state.items()} if copy else dict(input_state)
-    resolved_dt = o_result.workspace.dt if dt is None else float(dt)
-    if resolved_dt == 0.0:
-        raise ZeroDivisionError("Segment P2 dt must be nonzero")
-    sedimentation_substeps = _default_sedimentation_substeps(
-        dt=resolved_dt,
-        semi_sedi_flag=semi_sedi_flag,
-        override=max_sedimentation_substeps,
-    )
-    odt = 1.0 / resolved_dt
-    p2 = _p2_rain_setup(o_result, input_state, copy=copy, semi_sedi_flag=semi_sedi_flag, dt=resolved_dt)
-    out = (
-        _semilagrangian_rain_graupel_recurrence(
-            p2["member"], None, dz1d=input_state["dz"], rho=o_result.workspace.rho,
-            rhof=o_result.workspace.thermo["rhof"], bound=sedimentation_substeps, dt=resolved_dt, odt=odt)
-        if semi_sedi_flag else None
-    )
-    return _p2_rain_finish(o_result, result_state, p2, out, sedimentation_substeps=sedimentation_substeps,
-                           semi_sedi_flag=semi_sedi_flag, dt=resolved_dt, odt=odt)
-
-
 def _p2_rain_setup(
     o_result: TorchSegmentOResult,
     input_state: Mapping[str, torch.Tensor],
     *,
-    copy: bool,
     semi_sedi_flag: bool,
     dt: float,
 ) -> dict[str, Any]:
     """Segment P2 before its recurrence: rain fall speeds, substep counts and recurrence inputs."""
-    tend = _tensor_mapping(o_result.workspace.tend, copy=copy)
-    tendencies = _tensor_mapping(o_result.workspace.tendencies, copy=copy)
-    diagnostics = _tensor_mapping(o_result.workspace.diagnostics, copy=copy)
-    fallspeeds = _tensor_mapping(o_result.workspace.fallspeeds, copy=copy)
+    tend = dict(o_result.workspace.tend)
+    tendencies = dict(o_result.workspace.tendencies)
+    diagnostics = dict(o_result.workspace.diagnostics)
+    fallspeeds = dict(o_result.workspace.fallspeeds)
     l_qr = o_result.workspace.l_qr
     rr = o_result.workspace.rr
     nr = o_result.workspace.nr
@@ -5586,7 +4838,6 @@ def run_p3(
     cloud_condensation: bool = True,
     semi_sedi_flag: bool = False,
     max_sedimentation_substeps: int | None = None,
-    copy: bool = False,
     av_g_scale: torch.Tensor | None = None,
 ) -> TorchSegmentP3Result:
     if max_sedimentation_substeps is not None and max_sedimentation_substeps < 1:
@@ -5602,7 +4853,7 @@ def run_p3(
         max_sedimentation_substeps=max_sedimentation_substeps,
     )
     input_state = p1_result.state
-    result_state = {name: _copy_tensor(values) for name, values in input_state.items()} if copy else dict(input_state)
+    result_state = dict(input_state)
     resolved_dt = p1_result.workspace.dt if dt is None else float(dt)
     if resolved_dt == 0.0:
         raise ZeroDivisionError("Segment P3 dt must be nonzero")
@@ -5614,10 +4865,10 @@ def run_p3(
     odt = 1.0 / resolved_dt
 
     o_workspace = p1_result.workspace.base
-    tend = _tensor_mapping(p1_result.workspace.tend, copy=copy)
-    tendencies = _tensor_mapping(p1_result.workspace.tendencies, copy=copy)
-    diagnostics = _tensor_mapping(p1_result.workspace.diagnostics, copy=copy)
-    fallspeeds = _tensor_mapping(p1_result.workspace.fallspeeds, copy=copy)
+    tend = dict(p1_result.workspace.tend)
+    tendencies = dict(p1_result.workspace.tendencies)
+    diagnostics = dict(p1_result.workspace.diagnostics)
+    fallspeeds = dict(p1_result.workspace.fallspeeds)
     rg = o_workspace.rg
     ng = o_workspace.ng
     rb = o_workspace.rb
@@ -5630,11 +4881,8 @@ def run_p3(
     if not semi_sedi_flag:
         vtrg, vtng, substeps_sedi, ktop_sedi = graupel_fallspeed_tensor(
             rhof=o_workspace.thermo["rhof"],
-            rho=o_workspace.rho,
-            visco=o_workspace.thermo["visco"],
             rg=rg,
             rb=rb,
-            qb1d=o_workspace.qb1d,
             idx=o_workspace.idx_bg,
             ilamg=o_workspace.ilamg,
             dz1d=input_state["dz"],
@@ -5648,7 +4896,7 @@ def run_p3(
         graupel_vt = _species_tensor(vtrg[:, : rg.shape[1]], vtng[:, : ng.shape[1]], vtrg[:, : rb.shape[1]])
         graupel_xten = _species_tensor(tendencies["qgten"], tendencies["ngten"], tendencies["qbten"])
         graupel_precip = diagnostics["graupel_liquid_equiv_precip"]
-        graupel_xr, graupel_xten, graupel_precip = _eulerian_sedimentation_species_recurrence(graupel_xr, graupel_vt, input_state["dz"], o_workspace.rho, graupel_xten, _species_limit_tensor((constants.R1, constants.R2, volume_limit), reference=graupel_xr), _sedimentation_steps_tensor(substeps_sedi, p1_result.ncol, graupel_xr), _sedimentation_ktop_tensor(ktop_sedi, p1_result.ncol, rg.shape[1], graupel_xr), graupel_precip, sedimentation_substeps, resolved_dt, 0)
+        graupel_xr, graupel_xten, graupel_precip = _eulerian_sedimentation_species_recurrence(graupel_xr, graupel_vt, input_state["dz"], o_workspace.rho, graupel_xten, _species_limit_tensor((constants.R1, constants.R2, volume_limit), reference=graupel_xr), _sedimentation_steps_tensor(substeps_sedi, graupel_xr), _sedimentation_steps_tensor(ktop_sedi, graupel_xr), graupel_precip, sedimentation_substeps, resolved_dt, 0)
         rg, ng, rb = graupel_xr.unbind(dim=0)
         tendencies["qgten"], tendencies["ngten"], tendencies["qbten"] = graupel_xten.unbind(dim=0)
         diagnostics["graupel_liquid_equiv_precip"] = graupel_precip
@@ -5680,54 +4928,6 @@ def run_p3(
     return TorchSegmentP3Result(result_state, workspace, p1_result.ncol, p1_result.nz)
 
 
-def run_p4(
-    state: Mapping[str, torch.Tensor] | TorchSegmentP2Result,
-    *,
-    dt: float | None = None,
-    is_first_step: bool | None = None,
-    tables: Any | None = None,
-    turn_off_micro: bool = False,
-    cloud_condensation: bool = True,
-    semi_sedi_flag: bool = True,
-    max_sedimentation_substeps: int | None = None,
-    copy: bool = False,
-) -> TorchSegmentP4Result:
-    if max_sedimentation_substeps is not None and max_sedimentation_substeps < 1:
-        raise ValueError("Segment P4 max_sedimentation_substeps must be positive")
-    p2_result = _segment_p2_result(
-        state,
-        dt=dt,
-        is_first_step=is_first_step,
-        tables=tables,
-        turn_off_micro=turn_off_micro,
-        cloud_condensation=cloud_condensation,
-        semi_sedi_flag=semi_sedi_flag,
-        max_sedimentation_substeps=max_sedimentation_substeps,
-    )
-    input_state = p2_result.state
-    result_state = {name: _copy_tensor(values) for name, values in input_state.items()} if copy else dict(input_state)
-    resolved_dt = p2_result.workspace.dt if dt is None else float(dt)
-    if resolved_dt == 0.0:
-        raise ZeroDivisionError("Segment P4 dt must be nonzero")
-    sedimentation_substeps = _default_sedimentation_substeps(
-        dt=resolved_dt,
-        semi_sedi_flag=semi_sedi_flag,
-        override=max_sedimentation_substeps,
-    )
-    odt = 1.0 / resolved_dt
-    o_workspace = p2_result.workspace.base
-    p4 = _p4_graupel_setup(o_workspace, _p_mappings(p2_result.workspace), input_state, copy=copy,
-                           semi_sedi_flag=semi_sedi_flag, dt=resolved_dt, ncol=p2_result.ncol)
-    out = (
-        _semilagrangian_rain_graupel_recurrence(
-            None, p4["member"], dz1d=input_state["dz"], rho=o_workspace.rho, rhof=o_workspace.thermo["rhof"],
-            bound=sedimentation_substeps, dt=resolved_dt, odt=odt)
-        if semi_sedi_flag else None
-    )
-    return _p4_graupel_finish(p2_result, result_state, p4, out, sedimentation_substeps=sedimentation_substeps,
-                              semi_sedi_flag=semi_sedi_flag, dt=resolved_dt, odt=odt)
-
-
 def run_p2_p4(
     state: Mapping[str, torch.Tensor] | TorchSegmentOResult,
     *,
@@ -5737,13 +4937,11 @@ def run_p2_p4(
     turn_off_micro: bool = False,
     cloud_condensation: bool = True,
     max_sedimentation_substeps: int | None = None,
-    copy: bool = False,
     av_g_scale: torch.Tensor | None = None,
 ) -> TorchSegmentP4Result:
     """Segments P2 and P4 (semi-Lagrangian rain, then graupel) with one shared substep loop.
 
-    The production path's form of ``run_p4(run_p2(...))``: the same P4 result, with rain and
-    graupel sedimenting in one ``_semilagrangian_rain_graupel_recurrence`` (the source's two
+    Rain and graupel sediment in one ``_semilagrangian_rain_graupel_recurrence`` (the source's two
     loops share no state, main.F90:592-690).
     """
     if max_sedimentation_substeps is not None and max_sedimentation_substeps < 1:
@@ -5757,7 +4955,7 @@ def run_p2_p4(
         cloud_condensation=cloud_condensation,
     )
     input_state = o_result.state
-    p2_state = {name: _copy_tensor(values) for name, values in input_state.items()} if copy else dict(input_state)
+    p2_state = dict(input_state)
     resolved_dt = o_result.workspace.dt if dt is None else float(dt)
     if resolved_dt == 0.0:
         raise ZeroDivisionError("Segment P2/P4 dt must be nonzero")
@@ -5767,9 +4965,9 @@ def run_p2_p4(
         override=max_sedimentation_substeps,
     )
     odt = 1.0 / resolved_dt
-    p2 = _p2_rain_setup(o_result, input_state, copy=copy, semi_sedi_flag=True, dt=resolved_dt)
+    p2 = _p2_rain_setup(o_result, input_state, semi_sedi_flag=True, dt=resolved_dt)
     # Graupel reads none of P2's rain updates: its setup reads the P2 mappings before them.
-    p4 = _p4_graupel_setup(o_result.workspace, {name: p2[name] for name in _P_MAPPINGS}, input_state, copy=copy,
+    p4 = _p4_graupel_setup(o_result.workspace, {name: p2[name] for name in _P_MAPPINGS}, input_state,
                            semi_sedi_flag=True, dt=resolved_dt, ncol=o_result.ncol, av_g_scale=av_g_scale)
     out = _semilagrangian_rain_graupel_recurrence(
         p2["member"], p4["member"], dz1d=input_state["dz"], rho=o_result.workspace.rho,
@@ -5777,11 +4975,11 @@ def run_p2_p4(
         graupel_av_g_scale=av_g_scale)
     p2_result = _p2_rain_finish(o_result, p2_state, p2, out, sedimentation_substeps=sedimentation_substeps,
                                 semi_sedi_flag=True, dt=resolved_dt, odt=odt)
-    # P4's mappings start from P2's (with its rain updates), as run_p4 builds them; rain updated
-    # none of the graupel entries its setup read.
-    p4 = {**p4, **{name: _tensor_mapping(value, copy=copy)
+    # P4's mappings start from P2's (with its rain updates), as the source's graupel loop follows the rain loop;
+    # rain updated none of the graupel entries its setup read.
+    p4 = {**p4, **{name: dict(value)
                    for name, value in _p_mappings(p2_result.workspace).items()}}
-    p4_state = {name: _copy_tensor(values) for name, values in p2_result.state.items()} if copy else dict(p2_result.state)
+    p4_state = dict(p2_result.state)
     return _p4_graupel_finish(p2_result, p4_state, p4, out, sedimentation_substeps=sedimentation_substeps,
                               semi_sedi_flag=True, dt=resolved_dt, odt=odt)
 
@@ -5798,17 +4996,16 @@ def _p4_graupel_setup(
     p2_mappings: Mapping[str, Mapping[str, torch.Tensor]],
     input_state: Mapping[str, torch.Tensor],
     *,
-    copy: bool,
     semi_sedi_flag: bool,
     dt: float,
     ncol: int,
     av_g_scale: torch.Tensor | None = None,
 ) -> dict[str, Any]:
     """Segment P4 before its recurrence: graupel fall speeds, substep counts and recurrence inputs."""
-    tend = _tensor_mapping(p2_mappings["tend"], copy=copy)
-    tendencies = _tensor_mapping(p2_mappings["tendencies"], copy=copy)
-    diagnostics = _tensor_mapping(p2_mappings["diagnostics"], copy=copy)
-    fallspeeds = _tensor_mapping(p2_mappings["fallspeeds"], copy=copy)
+    tend = dict(p2_mappings["tend"])
+    tendencies = dict(p2_mappings["tendencies"])
+    diagnostics = dict(p2_mappings["diagnostics"])
+    fallspeeds = dict(p2_mappings["fallspeeds"])
     l_qg = o_workspace.l_qg
     rg = o_workspace.rg
     ng = o_workspace.ng
@@ -5816,10 +5013,6 @@ def _p4_graupel_setup(
     idx_bg = o_workspace.idx_bg
     ilamg = o_workspace.ilamg
     mvd_g = o_workspace.mvd_g
-    ng_template = _optional_input_profile_tensor(input_state, ("ng1d", "ng"), o_workspace.ng1d)
-    qb_template = _optional_input_profile_tensor(input_state, ("qb1d", "qb"), o_workspace.qb1d)
-    ng1d = ng_template
-    qb1d = qb_template
     vtrg = fallspeeds["vtrg"]
     vtng = fallspeeds["vtng"]
     substeps_sedi = torch.ones((ncol,), dtype=torch.int64, device=rg.device)
@@ -5830,11 +5023,8 @@ def _p4_graupel_setup(
     if semi_sedi_flag:
         vtrg, vtng, substeps_initial, ktop_sedi = graupel_fallspeed_tensor(
             rhof=o_workspace.thermo["rhof"],
-            rho=o_workspace.rho,
-            visco=o_workspace.thermo["visco"],
             rg=rg,
             rb=rb,
-            qb1d=qb_template,
             idx=idx_bg,
             ilamg=ilamg,
             dz1d=input_state["dz"],
@@ -5866,10 +5056,6 @@ def _p4_graupel_setup(
             diagnostics["graupel_liquid_equiv_precip"],
             vtrg,
             vtng,
-            ng1d,
-            qb1d,
-            ng_template,
-            qb_template,
             _species_limit_tensor((constants.R1, constants.R2, volume_limit), reference=graupel_xr_reference),
             _tensor(_STATIC_GRAUPEL_AM_G, rg),
             _tensor(_STATIC_GRAUPEL_CGG, rg),
@@ -5879,7 +5065,7 @@ def _p4_graupel_setup(
             branch_active,
         )
     return dict(tend=tend, tendencies=tendencies, diagnostics=diagnostics, fallspeeds=fallspeeds, l_qg=l_qg, rg=rg,
-                ng=ng, rb=rb, idx_bg=idx_bg, ilamg=ilamg, mvd_g=mvd_g, ng1d=ng1d, qb1d=qb1d, vtrg=vtrg, vtng=vtng,
+                ng=ng, rb=rb, idx_bg=idx_bg, ilamg=ilamg, mvd_g=mvd_g, vtrg=vtrg, vtng=vtng,
                 substeps_sedi=substeps_sedi, ktop_sedi=ktop_sedi, branch_active=branch_active, member=member)
 
 
@@ -5896,12 +5082,12 @@ def _p4_graupel_finish(
 ) -> TorchSegmentP4Result:
     """Segment P4 after its recurrence (``out``: the recurrence's graupel outputs, None without it)."""
     tendencies, diagnostics = p4["tendencies"], p4["diagnostics"]
-    l_qg, rg, ng, rb, idx_bg, ilamg, ng1d, qb1d, mvd_g, vtrg, vtng = (
-        p4[n] for n in ("l_qg", "rg", "ng", "rb", "idx_bg", "ilamg", "ng1d", "qb1d", "mvd_g", "vtrg", "vtng"))
+    l_qg, rg, ng, rb, idx_bg, ilamg, mvd_g, vtrg, vtng = (
+        p4[n] for n in ("l_qg", "rg", "ng", "rb", "idx_bg", "ilamg", "mvd_g", "vtrg", "vtng"))
     if out is not None:
-        (l_qg, rg, ng, rb, idx_bg, ilamg, ng1d, qb1d, mvd_g, tendencies["qgten"], tendencies["ngten"],
+        (l_qg, rg, ng, rb, idx_bg, ilamg, mvd_g, tendencies["qgten"], tendencies["ngten"],
          tendencies["qbten"], diagnostics["graupel_liquid_equiv_precip"], vtrg, vtng) = (
-            out[n] if n in out else None for n in _GRAUPEL_SEMILAGRANGIAN_OUTPUTS)
+            out[n] for n in _GRAUPEL_SEMILAGRANGIAN_OUTPUTS)
         _record_sedimentation_substep_overflow(diagnostics, p4["substeps_sedi"], sedimentation_substeps,
                                                p4["branch_active"], region=SEDIMENTATION_BOUND_RAIN_GRAUPEL)
 
@@ -5921,8 +5107,6 @@ def _p4_graupel_finish(
         idx_bg=idx_bg,
         ilamg=ilamg,
         mvd_g=mvd_g,
-        ng1d=ng1d,
-        qb1d=qb1d,
         vtrg=vtrg,
         vtng=vtng,
         substeps_sedi=p4["substeps_sedi"],
@@ -5948,7 +5132,6 @@ def run_p5(
     max_sedimentation_substeps: int | None = None,
     max_snow_sedimentation_substeps: int | None = None,
     compact_base: bool = False,
-    copy: bool = False,
     av_s_scale: torch.Tensor | None = None,
 ) -> TorchSegmentP5Result:
     if max_sedimentation_substeps is not None and max_sedimentation_substeps < 1:
@@ -5963,7 +5146,6 @@ def run_p5(
             tables=tables,
             turn_off_micro=turn_off_micro,
             cloud_condensation=cloud_condensation,
-            semi_sedi_flag=True,
             max_sedimentation_substeps=max_sedimentation_substeps,
         )
         if semi_sedi_flag
@@ -5982,7 +5164,7 @@ def run_p5(
     ncol = upstream_result.ncol
     nz = upstream_result.nz
     upstream_workspace = upstream_result.workspace
-    result_state = {name: _copy_tensor(values) for name, values in input_state.items()} if copy else dict(input_state)
+    result_state = dict(input_state)
     resolved_dt = upstream_workspace.dt if dt is None else float(dt)
     if resolved_dt == 0.0:
         raise ZeroDivisionError("Segment P5 dt must be nonzero")
@@ -6005,18 +5187,14 @@ def run_p5(
     else:
         rain_workspace = upstream_workspace.base
         o_workspace = rain_workspace.base
-    q_nwfa1d = None
-    q_nifa1d = None
     q_active_columns = None
     if compact_base:
-        q_nwfa1d = o_workspace.nwfa1d
-        q_nifa1d = o_workspace.nifa1d
         q_active_columns = _active_columns_from_o_workspace(o_workspace)
 
-    tend = _tensor_mapping(upstream_workspace.tend, copy=copy)
-    tendencies = _tensor_mapping(upstream_workspace.tendencies, copy=copy)
-    diagnostics = _tensor_mapping(upstream_workspace.diagnostics, copy=copy)
-    fallspeeds = _tensor_mapping(upstream_workspace.fallspeeds, copy=copy)
+    tend = dict(upstream_workspace.tend)
+    tendencies = dict(upstream_workspace.tendencies)
+    diagnostics = dict(upstream_workspace.diagnostics)
+    fallspeeds = dict(upstream_workspace.fallspeeds)
 
     l_qs = o_workspace.l_qs
     rs = o_workspace.rs
@@ -6033,10 +5211,7 @@ def run_p5(
     o_rho = o_workspace.rho
     o_thermo = o_workspace.thermo
     o_snow_moments = o_workspace.snow_moments
-    o_nc1d = o_workspace.nc1d
     o_ncsave = o_workspace.ncsave
-    o_ng1d = o_workspace.ng1d
-    o_qb1d = o_workspace.qb1d
     rain_rr = rain_workspace.rr
     rain_vtrr = rain_workspace.vtrr
     vtboost = o_workspace.vtboost
@@ -6133,13 +5308,8 @@ def run_p5(
         q_temp=o_temp if compact_base else None,
         q_qv=o_qv if compact_base else None,
         q_rho=o_rho if compact_base else None,
-        q_nc1d=o_nc1d if compact_base else None,
         q_ncsave=o_ncsave if compact_base else None,
         q_snow_moments=o_snow_moments if compact_base else None,
-        q_ng1d=o_ng1d if compact_base else None,
-        q_qb1d=o_qb1d if compact_base else None,
-        q_nwfa1d=q_nwfa1d,
-        q_nifa1d=q_nifa1d,
         q_active_columns=q_active_columns,
     )
     return TorchSegmentP5Result(result_state, workspace, ncol, nz)
@@ -6156,7 +5326,6 @@ def run_q(
     semi_sedi_flag: bool = True,
     max_sedimentation_substeps: int | None = None,
     compact_base: bool = False,
-    copy: bool = False,
 ) -> TorchSegmentQResult:
     p5_result = _segment_p5_result(
         state,
@@ -6169,14 +5338,12 @@ def run_q(
         max_sedimentation_substeps=max_sedimentation_substeps,
     )
     input_state = p5_result.state
-    result_state = {name: _copy_tensor(values) for name, values in input_state.items()} if copy else dict(input_state)
+    result_state = dict(input_state)
     ncol = p5_result.ncol
     nz = p5_result.nz
     p5_workspace = p5_result.workspace
     active_columns = _active_columns_from_p5_workspace(p5_workspace)
     resolved_dt = p5_workspace.dt if dt is None else float(dt)
-    if resolved_dt == 0.0:
-        raise ZeroDivisionError("Segment Q dt must be nonzero")
     odt = 1.0 / resolved_dt
 
     p5_tend = p5_workspace.tend
@@ -6197,35 +5364,24 @@ def run_q(
         temp = p5_workspace.q_temp
         qv = p5_workspace.q_qv
         o_rho = p5_workspace.q_rho
-        o_nc1d = p5_workspace.q_nc1d
         o_ncsave = p5_workspace.q_ncsave
         o_snow_moments = p5_workspace.q_snow_moments
-        o_ng1d = p5_workspace.q_ng1d
-        o_qb1d = p5_workspace.q_qb1d
-        d_nwfa1d = p5_workspace.q_nwfa1d
-        d_nifa1d = p5_workspace.q_nifa1d
     else:
         o_workspace = _segment_o_workspace_from_p5(p5_workspace)
-        d_workspace = _segment_d_workspace_from_o(o_workspace)
         temp = o_workspace.temp
         qv = o_workspace.qv
         o_rho = o_workspace.rho
-        o_nc1d = o_workspace.nc1d
         o_ncsave = o_workspace.ncsave
         o_snow_moments = o_workspace.snow_moments
-        o_ng1d = o_workspace.ng1d
-        o_qb1d = o_workspace.qb1d
-        d_nwfa1d = d_workspace.nwfa1d
-        d_nifa1d = d_workspace.nifa1d
     base_workspace = None if compact_base or p5_workspace.base is None else p5_workspace
     if base_workspace is None:
         p5_result = None
         p5_workspace = None
 
-    tend = _tensor_mapping(p5_tend, copy=copy)
-    tendencies = _tensor_mapping(p5_tendencies, copy=copy)
-    diagnostics = _tensor_mapping(p5_diagnostics, copy=copy)
-    fallspeeds = _tensor_mapping(p5_fallspeeds, copy=copy)
+    tend = dict(p5_tend)
+    tendencies = dict(p5_tendencies)
+    diagnostics = dict(p5_diagnostics)
+    fallspeeds = dict(p5_fallspeeds)
     if not turn_off_micro:
         tendencies = {
             **tendencies,
@@ -6246,7 +5402,6 @@ def run_q(
             tten=tendencies["tten"],
             dt=resolved_dt,
             odt=odt,
-            nc1d=o_nc1d,
             ncsave=o_ncsave,
             ),
         }
@@ -6256,37 +5411,17 @@ def run_q(
     rho = _scalar(constants.ROVERRV, temp) * input_state["p"] / (
         _scalar(constants.RDRY, temp) * temp * (qv + _scalar(constants.ROVERRV, temp))
     )
-    nwfa1d = _final_optional_aerosol_tensor(
-        state=input_state,
-        aliases=("nwfa1d", "nwfa"),
-        base=d_nwfa1d,
-        tendency=tendencies["nwfaten"],
-        default=constants.NWFA_DEFAULT,
-        dt=resolved_dt,
-    )
-    nifa1d = _final_optional_aerosol_tensor(
-        state=input_state,
-        aliases=("nifa1d", "nifa"),
-        base=d_nifa1d,
-        tendency=tendencies["nifaten"],
-        default=constants.NIFA_DEFAULT,
-        dt=resolved_dt,
-    )
-
     cloud, graupel = cloud_graupel_check_and_update(
         rho=rho,
         qc1d=input_state["qc"],
         nc=p5_nc,
         qcten=tendencies["qcten"],
         ncten=tendencies["ncten"],
-        nc1d=o_nc1d,
         ncsave=o_ncsave,
         qg1d=input_state["qg"],
         qgten=tendencies["qgten"],
         ngten=tendencies["ngten"],
         qbten=tendencies["qbten"],
-        ng1d=o_ng1d,
-        qb1d=o_qb1d,
         dt=resolved_dt,
         odt=odt,
     )
@@ -6360,7 +5495,6 @@ def run_q(
         qc1d=cloud["qc1d"],
         rc=cloud["rc"],
         nc=cloud["nc"],
-        nc1d=cloud["nc1d"],
         ncsave=o_ncsave,
         ilamc=cloud["ilamc"],
         mvd_c=cloud["mvd_c"],
@@ -6385,14 +5519,10 @@ def run_q(
         qg1d=graupel["qg1d"],
         rg=graupel["rg"],
         ng=graupel["ng"],
-        ng1d=graupel["ng1d"],
-        qb1d=graupel["qb1d"],
         rb=graupel["rb"],
         idx_bg=graupel["idx"],
         ilamg=graupel["ilamg"],
         mvd_g=graupel["mvd_g"],
-        nwfa1d=nwfa1d,
-        nifa1d=nifa1d,
         frozen_fraction=frozen_fraction,
         active_columns=active_columns,
         path_id=path_id,
@@ -6412,11 +5542,8 @@ def run_r1(
     turn_off_micro: bool = False,
     cloud_condensation: bool = True,
     semi_sedi_flag: bool = True,
-    refl10cm_from_melting: bool = False,
-    max_hail_diameter_flag: bool = True,
     max_sedimentation_substeps: int | None = None,
     defer_reflectivity_to_r2: bool = False,
-    copy: bool = False,
 ) -> TorchSegmentR1Result:
     q_result = _segment_q_result(
         state,
@@ -6429,7 +5556,7 @@ def run_r1(
         max_sedimentation_substeps=max_sedimentation_substeps,
     )
     input_state = q_result.state
-    result_state = {name: _copy_tensor(values) for name, values in input_state.items()} if copy else dict(input_state)
+    result_state = dict(input_state)
     q_workspace = q_result.workspace
     copyback_fields = {
         "t": q_workspace.t1d,
@@ -6446,22 +5573,7 @@ def run_r1(
     for name, values in copyback_fields.items():
         result_state[name] = torch.where(active_columns, values, input_state[name])
 
-    # The model-facing Fortran driver returns optional number/aerosol/hail
-    # fields as well as the nine mandatory fields. Inactive columns return
-    # their pre-microphysics checked state, already held in input_state.
-    for aliases, values in (
-        (("nc1d", "nc"), q_workspace.nc1d),
-        (("nwfa1d", "nwfa"), q_workspace.nwfa1d),
-        (("nifa1d", "nifa"), q_workspace.nifa1d),
-        (("ng1d", "ng"), q_workspace.ng1d),
-        (("qb1d", "qb"), q_workspace.qb1d),
-    ):
-        if values is not None:
-            for name in aliases:
-                if name in input_state:
-                    result_state[name] = torch.where(active_columns, values, input_state[name])
-
-    diagnostics = _tensor_mapping(q_workspace.diagnostics, copy=copy)
+    diagnostics = dict(q_workspace.diagnostics)
     diagnostics["frozen_fraction"] = q_workspace.frozen_fraction
     diagnostics["frz_rain_precip"] = freezing_rain_tensor(
         temp=q_workspace.temp[:, 0],
@@ -6473,34 +5585,17 @@ def run_r1(
     cloud_number_mixing_ratio = torch.where(active_columns, q_workspace.nc * q_workspace.rho, 0.0)
     rain_med_vol_diam = torch.where(active_columns, q_workspace.mvd_r, 0.0)
     graupel_med_vol_diam = torch.where(active_columns, q_workspace.mvd_g, 0.0)
-    max_hail_diameter = (
-        max_hail_diam_tensor(
-            rho=q_workspace.rho,
-            rg=q_workspace.rg,
-            ng=q_workspace.ng,
-            ilamg=q_workspace.ilamg,
-            idx=q_workspace.idx_bg,
-        )
-        if max_hail_diameter_flag
-        else torch.zeros_like(q_workspace.rho)
-    )
     if defer_reflectivity_to_r2:
-        # R2 always recomputes ordinary components before optionally applying
-        # melting corrections. The compact B-S path has no R1 observer, so do
-        # not execute the same diagnostic twice there.
+        # R2 computes the reflectivity. The compact B-S path has no R1 observer,
+        # so do not execute the same diagnostic twice there.
         refl10cm = q_workspace.rho.new_empty((0,))
     else:
         refl10cm = reflectivity_10cm_tensor(
-            refl10cm_from_melting_flag=refl10cm_from_melting,
-            temp=q_workspace.temp,
             l_qr=q_workspace.l_qr,
             rr=q_workspace.rr,
             nr=q_workspace.nr,
             ilamr=q_workspace.ilamr,
             l_qs=q_workspace.l_qs,
-            rs=q_workspace.rs,
-            smoc=q_workspace.snow_moments["smoc"],
-            smob=q_workspace.snow_moments["smob"],
             smoz=q_workspace.snow_moments["smoz"],
             l_qg=q_workspace.l_qg,
             rg=q_workspace.rg,
@@ -6521,7 +5616,6 @@ def run_r1(
         cloud_number_mixing_ratio=cloud_number_mixing_ratio,
         rain_med_vol_diam=rain_med_vol_diam,
         graupel_med_vol_diam=graupel_med_vol_diam,
-        max_hail_diameter=max_hail_diameter,
         refl10cm=refl10cm,
         path_id=q_workspace.path_id,
         semi_sedi_flag=q_workspace.semi_sedi_flag,
@@ -6540,11 +5634,8 @@ def run_r2(
     turn_off_micro: bool = False,
     cloud_condensation: bool = True,
     semi_sedi_flag: bool = True,
-    refl10cm_from_melting: bool | torch.Tensor = False,
-    max_hail_diameter_flag: bool = True,
     max_sedimentation_substeps: int | None = None,
     compute_reflectivity: bool = True,
-    copy: bool = False,
 ) -> TorchSegmentR2Result:
     r1_result = _segment_r1_result(
         state,
@@ -6554,41 +5645,29 @@ def run_r2(
         turn_off_micro=turn_off_micro,
         cloud_condensation=cloud_condensation,
         semi_sedi_flag=semi_sedi_flag,
-        max_hail_diameter_flag=max_hail_diameter_flag,
         max_sedimentation_substeps=max_sedimentation_substeps,
     )
-    result_state = {name: _copy_tensor(values) for name, values in r1_result.state.items()} if copy else dict(r1_result.state)
+    result_state = dict(r1_result.state)
     q_workspace = r1_result.workspace.base
-    diagnostics = _tensor_mapping(r1_result.workspace.diagnostics, copy=copy)
+    diagnostics = dict(r1_result.workspace.diagnostics)
     if not compute_reflectivity:
         # A caller that reads no reflectivity skips it (a static choice; the S boundary keeps it).
         workspace = TorchSegmentR2Workspace(
             base=r1_result.workspace,
             diagnostics=diagnostics,
-            melting_level_index=None,
-            melting_snow_reflectivity=None,
-            melting_graupel_reflectivity=None,
-            complex_water_0=_RADAR_COMPLEX_WATER_0,
-            complex_ice_0=_RADAR_COMPLEX_ICE_0,
             refl10cm=None,
-            refl10cm_from_melting_flag=refl10cm_from_melting,
             path_id=r1_result.workspace.path_id,
             semi_sedi_flag=r1_result.workspace.semi_sedi_flag,
             dt=r1_result.workspace.dt,
             odt=r1_result.workspace.odt,
         )
         return TorchSegmentR2Result(result_state, workspace, r1_result.ncol, r1_result.nz)
-    refl10cm, melting_level_index, ze_snow, ze_graupel = reflectivity_10cm_components_tensor(
-        refl10cm_from_melting_flag=refl10cm_from_melting,
-        temp=q_workspace.temp,
+    refl10cm = reflectivity_10cm_tensor(
         l_qr=q_workspace.l_qr,
         rr=q_workspace.rr,
         nr=q_workspace.nr,
         ilamr=q_workspace.ilamr,
         l_qs=q_workspace.l_qs,
-        rs=q_workspace.rs,
-        smoc=q_workspace.snow_moments["smoc"],
-        smob=q_workspace.snow_moments["smob"],
         smoz=q_workspace.snow_moments["smoz"],
         l_qg=q_workspace.l_qg,
         rg=q_workspace.rg,
@@ -6597,17 +5676,10 @@ def run_r2(
         ilamg=q_workspace.ilamg,
     )
     diagnostics["refl10cm"] = refl10cm
-    diagnostics["melting_level_index"] = melting_level_index
     workspace = TorchSegmentR2Workspace(
         base=r1_result.workspace,
         diagnostics=diagnostics,
-        melting_level_index=melting_level_index,
-        melting_snow_reflectivity=ze_snow,
-        melting_graupel_reflectivity=ze_graupel,
-        complex_water_0=_RADAR_COMPLEX_WATER_0,
-        complex_ice_0=_RADAR_COMPLEX_ICE_0,
         refl10cm=refl10cm,
-        refl10cm_from_melting_flag=refl10cm_from_melting,
         path_id=r1_result.workspace.path_id,
         semi_sedi_flag=r1_result.workspace.semi_sedi_flag,
         dt=r1_result.workspace.dt,
@@ -6625,11 +5697,8 @@ def run_s(
     turn_off_micro: bool = False,
     cloud_condensation: bool = True,
     semi_sedi_flag: bool = True,
-    refl10cm_from_melting: bool | torch.Tensor = False,
-    max_hail_diameter_flag: bool = True,
     max_sedimentation_substeps: int | None = None,
     compute_effective_radii: bool = True,
-    copy: bool = False,
 ) -> TorchSegmentSResult:
     r2_result = _segment_r2_result(
         state,
@@ -6639,13 +5708,11 @@ def run_s(
         turn_off_micro=turn_off_micro,
         cloud_condensation=cloud_condensation,
         semi_sedi_flag=semi_sedi_flag,
-        refl10cm_from_melting=refl10cm_from_melting,
-        max_hail_diameter_flag=max_hail_diameter_flag,
         max_sedimentation_substeps=max_sedimentation_substeps,
     )
-    result_state = {name: _copy_tensor(values) for name, values in r2_result.state.items()} if copy else dict(r2_result.state)
+    result_state = dict(r2_result.state)
     q_workspace = r2_result.workspace.base.base
-    diagnostics = _tensor_mapping(r2_result.workspace.diagnostics, copy=copy)
+    diagnostics = dict(r2_result.workspace.diagnostics)
     re_cloud = re_ice = re_snow = None
     if compute_effective_radii:
         re_cloud, re_ice, re_snow = effective_radius_tensor(
@@ -6796,54 +5863,6 @@ def check_over_depletion_tendencies(
     return updated, ice_limiter
 
 
-_SUM_TENDENCY_FIELDS = (
-    "prr_wau", "pnr_wau", "pnc_wau", "prr_rcw", "pnc_rcw", "pnr_rcr",
-    "prs_scw", "pnc_scw", "png_scw", "pbg_scw", "prg_gcw", "pnc_gcw", "pbg_gcw",
-    "pri_ihm", "pni_ihm", "prs_ihm", "prg_ihm", "prg_scw",
-    "prr_rcs", "pnr_rcs", "prg_rcs", "png_rcs", "prs_rcs", "pbg_rcs",
-    "prr_rcg", "pnr_rcg", "prg_rcg", "png_rcg", "pbg_rcg",
-    "pri_inu", "pni_inu", "pri_iha", "pni_iha", "pri_wfz", "pni_wfz",
-    "prg_rfz", "png_rfz", "pnr_rfz", "pri_rfz", "pni_rfz", "pbg_rfz",
-    "prs_sde", "pri_ide", "pni_ide", "prs_ide", "prg_gde", "png_gde",
-    "pni_iau", "prs_iau", "prr_sml", "prr_gml", "pbg_sml", "pbg_gml",
-    "pnr_sml", "pnr_gml", "prr_rci", "pnr_rci", "pri_rci", "pni_rci",
-    "prg_rci", "png_rci", "pbg_rci", "pni_sci", "prs_sci",
-)
-_SUM_TENDENCY_OUTPUT_FIELDS = (
-    "qvten", "qcten", "ncten", "qiten", "niten", "qrten",
-    "nrten", "qsten", "qgten", "ngten", "qbten", "tten",
-)
-_SUM_MASS_INPUT_FIELDS = (
-    "pri_inu", "pri_iha", "pri_ide", "prs_ide", "prs_sde", "prg_gde",
-    "prr_wau", "pri_wfz", "prr_rcw", "prs_scw", "prg_scw", "prg_gcw",
-    "pri_ihm", "pri_rfz", "prs_iau", "prs_sci", "pri_rci",
-    "prr_sml", "prr_gml", "prr_rcs", "prr_rcg", "prg_rfz", "prr_rci",
-    "prs_rcs", "prs_ihm", "prg_rcg", "prg_rci", "prg_rcs", "prg_ihm",
-)
-_SUM_MASS_OUTPUT_FIELDS = ("qvten", "qcten", "qiten", "qrten", "qsten", "qgten")
-_SUM_NUMBER_INPUT_FIELDS = (
-    "pnc_wau", "pnc_rcw", "pni_wfz", "pnc_scw", "pnc_gcw",
-    "pni_inu", "pni_iha", "pni_ihm", "pni_rfz", "pni_ide", "pni_iau", "pni_sci", "pni_rci",
-    "pnr_wau", "pnr_sml", "pnr_gml", "pnr_rfz", "pnr_rcr", "pnr_rcg", "pnr_rcs", "pnr_rci",
-    "png_scw", "png_rfz", "png_rcg", "png_rci", "png_rcs", "png_gde",
-    "pbg_scw", "pbg_rfz", "pbg_gcw", "pbg_rci", "pbg_rcs", "pbg_rcg", "pbg_sml", "pbg_gml",
-    "prg_gde", "prg_ihm",
-)
-_SUM_NUMBER_OUTPUT_FIELDS = ("ncten", "niten", "nrten", "ngten", "qbten")
-_SUM_THERMAL_INPUT_FIELDS = (
-    "pri_inu", "pri_ide", "prs_ide", "prs_sde", "prg_gde", "pri_iha",
-    "pri_wfz", "pri_rfz", "prg_rfz", "prs_scw", "prg_scw", "prg_gcw",
-    "prg_rcs", "prs_rcs", "prr_rci", "prg_rcg",
-    "prr_sml", "prr_gml", "prr_rcg", "prr_rcs",
-)
-_SUM_MASS_INPUT_INDICES = tuple(_SUM_TENDENCY_FIELDS.index(name) for name in _SUM_MASS_INPUT_FIELDS)
-_SUM_MASS_OUTPUT_INDICES = tuple(_SUM_TENDENCY_OUTPUT_FIELDS.index(name) for name in _SUM_MASS_OUTPUT_FIELDS)
-_SUM_NUMBER_INPUT_INDICES = tuple(_SUM_TENDENCY_FIELDS.index(name) for name in _SUM_NUMBER_INPUT_FIELDS)
-_SUM_NUMBER_OUTPUT_INDICES = tuple(_SUM_TENDENCY_OUTPUT_FIELDS.index(name) for name in _SUM_NUMBER_OUTPUT_FIELDS)
-_SUM_THERMAL_INPUT_INDICES = tuple(_SUM_TENDENCY_FIELDS.index(name) for name in _SUM_THERMAL_INPUT_FIELDS)
-_SUM_THERMAL_OUTPUT_INDEX = _SUM_TENDENCY_OUTPUT_FIELDS.index("tten")
-
-
 def sum_tendencies_tensor(
     *,
     rho: torch.Tensor,
@@ -6918,135 +5937,6 @@ def sum_tendencies_tensor(
     return updated
 
 
-def _sum_mass_tendencies_kernel(
-    rho: torch.Tensor,
-    ice_limiter: tuple[torch.Tensor, ...] | None,
-    *values: torch.Tensor,
-) -> tuple[torch.Tensor, ...]:
-    (
-        pri_inu, pri_iha, pri_ide, prs_ide, prs_sde, prg_gde,
-        prr_wau, pri_wfz, prr_rcw, prs_scw, prg_scw, prg_gcw,
-        pri_ihm, pri_rfz, prs_iau, prs_sci, pri_rci,
-        prr_sml, prr_gml, prr_rcs, prr_rcg, prg_rfz, prr_rci,
-        prs_rcs, prs_ihm, prg_rcg, prg_rci, prg_rcs, prg_ihm,
-        qvten, qcten, qiten, qrten, qsten, qgten,
-    ) = values
-    orho = 1.0 / rho
-    qvten = qvten + (-pri_inu - pri_iha - pri_ide - prs_ide - prs_sde - prg_gde) * orho
-    qcten = qcten + (-prr_wau - pri_wfz - prr_rcw - prs_scw - prg_scw - prg_gcw) * orho
-    qiten = qiten + _ice_mass_sum(pri_inu + pri_iha + pri_ihm + pri_wfz + pri_rfz,
-                                 pri_ide, prs_iau, prs_sci, pri_rci, ice_limiter) * orho
-    qrten = qrten + (prr_wau + prr_rcw + prr_sml + prr_gml + prr_rcs + prr_rcg - prg_rfz - pri_rfz - prr_rci) * orho
-    qsten = qsten + (prs_iau + prs_sde + prs_sci + prs_scw + prs_rcs + prs_ide - prs_ihm - prr_sml) * orho
-    qgten = qgten + (prg_scw + prg_rfz + prg_gde + prg_rcg + prg_gcw + prg_rci + prg_rcs - prg_ihm - prr_gml) * orho
-    return qvten, qcten, qiten, qrten, qsten, qgten
-
-
-def _sum_number_tendencies_kernel(
-    rho: torch.Tensor,
-    idx: torch.Tensor,
-    graupel_density: torch.Tensor,
-    *values: torch.Tensor,
-    _meters3_to_liters: float = float(constants.METERS3_TO_LITERS),
-) -> tuple[torch.Tensor, ...]:
-    (
-        pnc_wau, pnc_rcw, pni_wfz, pnc_scw, pnc_gcw,
-        pni_inu, pni_iha, pni_ihm, pni_rfz, pni_ide, pni_iau, pni_sci, pni_rci,
-        pnr_wau, pnr_sml, pnr_gml, pnr_rfz, pnr_rcr, pnr_rcg, pnr_rcs, pnr_rci,
-        png_scw, png_rfz, png_rcg, png_rci, png_rcs, png_gde,
-        pbg_scw, pbg_rfz, pbg_gcw, pbg_rci, pbg_rcs, pbg_rcg, pbg_sml, pbg_gml,
-        prg_gde, prg_ihm,
-        ncten, niten, nrten, ngten, qbten,
-    ) = values
-    orho = 1.0 / rho
-    ncten = ncten + (-pnc_wau - pnc_rcw - pni_wfz - pnc_scw - pnc_gcw) * orho
-    niten = niten + (pni_inu + pni_iha + pni_ihm + pni_wfz + pni_rfz + pni_ide - pni_iau - pni_sci - pni_rci) * orho
-    nrten = nrten + (pnr_wau + pnr_sml + pnr_gml - (pnr_rfz + pnr_rcr + pnr_rcg + pnr_rcs + pnr_rci + pni_rfz)) * orho
-    ngten = ngten + (png_scw + png_rfz - png_rcg + png_rci + png_rcs + png_gde - pnr_gml) * orho
-    graupel_idx = idx.to(torch.int64).clamp(1, graupel_density.shape[0])
-    qbten = qbten + (
-        pbg_scw + pbg_rfz + pbg_gcw + pbg_rci + pbg_rcs + pbg_rcg + pbg_sml - pbg_gml
-        + _meters3_to_liters * (prg_gde - prg_ihm) / graupel_density[graupel_idx - 1]
-    ) * orho
-    return ncten, niten, nrten, ngten, qbten
-
-
-def _sum_thermal_tendency_kernel(
-    rho: torch.Tensor,
-    temp: torch.Tensor,
-    lvap: torch.Tensor,
-    ocp: torch.Tensor,
-    *values: torch.Tensor,
-    _lfus: float = float(constants.LFUS),
-    _t0: float = float(constants.T0),
-) -> torch.Tensor:
-    (
-        pri_inu, pri_ide, prs_ide, prs_sde, prg_gde, pri_iha,
-        pri_wfz, pri_rfz, prg_rfz, prs_scw, prg_scw, prg_gcw,
-        prg_rcs, prs_rcs, prr_rci, prg_rcg,
-        prr_sml, prr_gml, prr_rcg, prr_rcs,
-        tten,
-    ) = values
-    orho = 1.0 / rho
-    # Physics change, as in ``sum_tendencies_tensor``: LFUS for liquid/ice, lvap + LFUS for vapor/ice.
-    lfus2 = _lfus
-    lsub = lvap + _lfus
-    cold_tten = (
-        lsub * ocp * (pri_inu + pri_ide + prs_ide + prs_sde + prg_gde + pri_iha)
-        + lfus2 * ocp * (pri_wfz + pri_rfz + prg_rfz + prs_scw + prg_scw + prg_gcw + prg_rcs + prs_rcs + prr_rci + prg_rcg)
-    ) * orho
-    warm_tten = (
-        _lfus * ocp * (-prr_sml - prr_gml - prr_rcg - prr_rcs)
-        + lsub * ocp * (prs_sde + prg_gde)
-    ) * orho
-    return tten + torch.where(temp < _t0, cold_tten, warm_tten)
-
-
-def _sum_tendencies_kernel(
-    rho: torch.Tensor,
-    temp: torch.Tensor,
-    idx: torch.Tensor,
-    lvap: torch.Tensor,
-    ocp: torch.Tensor,
-    graupel_density: torch.Tensor,
-    ice_limiter: tuple[torch.Tensor, ...] | None,
-    *values: torch.Tensor,
-    _meters3_to_liters: float = float(constants.METERS3_TO_LITERS),
-    _lfus: float = float(constants.LFUS),
-    _t0: float = float(constants.T0),
-) -> tuple[torch.Tensor, ...]:
-    tend_values = values[: len(_SUM_TENDENCY_FIELDS)]
-    tendency_values = values[len(_SUM_TENDENCY_FIELDS) :]
-    mass = _sum_mass_tendencies_kernel(
-        rho,
-        ice_limiter,
-        *(tend_values[index] for index in _SUM_MASS_INPUT_INDICES),
-        *(tendency_values[index] for index in _SUM_MASS_OUTPUT_INDICES),
-    )
-    number = _sum_number_tendencies_kernel(
-        rho,
-        idx,
-        graupel_density,
-        *(tend_values[index] for index in _SUM_NUMBER_INPUT_INDICES),
-        *(tendency_values[index] for index in _SUM_NUMBER_OUTPUT_INDICES),
-        _meters3_to_liters=_meters3_to_liters,
-    )
-    thermal = _sum_thermal_tendency_kernel(
-        rho,
-        temp,
-        lvap,
-        ocp,
-        *(tend_values[index] for index in _SUM_THERMAL_INPUT_INDICES),
-        tendency_values[_SUM_THERMAL_OUTPUT_INDEX],
-        _lfus=_lfus,
-        _t0=_t0,
-    )
-    return (
-        mass[0], mass[1], number[0], mass[2], number[1], mass[3],
-        number[2], mass[4], mass[5], number[3], number[4], thermal,
-    )
-
-
 def limit_and_sum_tendencies_tensor(
     *,
     rho: torch.Tensor,
@@ -7100,57 +5990,14 @@ def limit_and_sum_tendencies_tensor(
     )
 
 
-def graupel_check_and_update(*, rho: torch.Tensor, qg1d: torch.Tensor, qgten: torch.Tensor, ngten: torch.Tensor, qbten: torch.Tensor, dt: float, odt: float, ng1d: torch.Tensor | None=None, qb1d: torch.Tensor | None=None, _const_STATIC_GRAUPEL_AM_G=_STATIC_GRAUPEL_AM_G) -> dict[str, torch.Tensor]:
-    if ng1d is not None and qb1d is not None:
-        values = _graupel_check_and_update_optional_kernel(rho, qg1d, qgten, ngten, qbten, ng1d, qb1d, _tensor(_const_STATIC_GRAUPEL_AM_G, rho), float(dt), float(odt))
-        names = ('l_qg', 'qg1d', 'ng1d', 'qb1d', 'rg', 'ng', 'rb', 'idx', 'qgten', 'ngten', 'qbten', 'ilamg', 'mvd_g')
-        return dict(zip(names, values, strict=True))
+def graupel_check_and_update(*, rho: torch.Tensor, qg1d: torch.Tensor, qgten: torch.Tensor, ngten: torch.Tensor, qbten: torch.Tensor, dt: float, odt: float) -> dict[str, torch.Tensor]:
     values = _graupel_check_and_update_single_kernel(rho, qg1d, qgten, ngten, qbten, float(dt), float(odt))
     l_qg, qg1d_out, rg, ng, rb, idx, qgten_out, ngten_out, qbten_out, ilamg, mvd_g = values
-    return {'l_qg': l_qg, 'qg1d': qg1d_out, 'ng1d': None, 'qb1d': None, 'rg': rg, 'ng': ng, 'rb': rb, 'idx': idx, 'qgten': qgten_out, 'ngten': ngten_out, 'qbten': qbten_out, 'ilamg': ilamg, 'mvd_g': mvd_g}
+    return {'l_qg': l_qg, 'qg1d': qg1d_out, 'rg': rg, 'ng': ng, 'rb': rb, 'idx': idx, 'qgten': qgten_out, 'ngten': ngten_out, 'qbten': qbten_out, 'ilamg': ilamg, 'mvd_g': mvd_g}
 
 
 def _graupel_check_common_merge(active: torch.Tensor, qg_old: torch.Tensor, qg_active: torch.Tensor, rg_active: torch.Tensor, ng_active: torch.Tensor, rb_active: torch.Tensor, idx: torch.Tensor, qgten: torch.Tensor, ilamg_active: torch.Tensor, mvd_g_active: torch.Tensor, odt: float, _const_segment_g_IDX_BG1=constants.IDX_BG1, _const_segment_e_R1=constants.R1, _const_segment_e_R2=constants.R2, _const_segment_g_METERS3_TO_LITERS=constants.METERS3_TO_LITERS, _const_SCALAR_GRAUPEL_RHO_G_segment_g_IDX_BG1_1=_SCALAR_GRAUPEL_RHO_G[constants.IDX_BG1 - 1], _const_segment_g_D0G=constants.D0G) -> tuple[torch.Tensor, ...]:
     return (active, torch.where(active, qg_active, 0.0), torch.where(active, rg_active, float(_const_segment_e_R1)), torch.where(active, ng_active, float(_const_segment_e_R2)), torch.where(active, rb_active, float(_const_segment_g_METERS3_TO_LITERS * _const_segment_e_R1 / _const_SCALAR_GRAUPEL_RHO_G_segment_g_IDX_BG1_1)), torch.where(active, idx, int(_const_segment_g_IDX_BG1)), torch.where(active, qgten, -qg_old * odt), torch.where(active, ilamg_active, 0.0), torch.where(active, mvd_g_active, float(_const_segment_g_D0G)))
-
-
-def _density_index_no_cache(value: torch.Tensor, _const_segment_g_NRHG=constants.NRHG) -> torch.Tensor:
-    return torch.clamp(torch.floor(value + 0.5).to(torch.int64) + 1, 1, _const_segment_g_NRHG)
-
-
-def _graupel_check_and_update_optional_kernel(rho: torch.Tensor, qg_old: torch.Tensor, qgten: torch.Tensor, ngten: torch.Tensor, qbten: torch.Tensor, ng_old: torch.Tensor, qb_old: torch.Tensor, am_g: torch.Tensor, dt: float, odt: float, _const_segment_e_R1=constants.R1, _const_segment_e_R2=constants.R2, _const_segment_g_METERS3_TO_LITERS=constants.METERS3_TO_LITERS, _const_SCALAR_GRAUPEL_RHO_G_segment_g_NRHG_1=_SCALAR_GRAUPEL_RHO_G[constants.NRHG - 1], _const_SCALAR_GRAUPEL_RHO_G_0=_SCALAR_GRAUPEL_RHO_G[0], _const_segment_g_MU_G=constants.MU_G, _const_SCALAR_GRAUPEL_CGG_1_0=_SCALAR_GRAUPEL_CGG[1][0], _const_segment_g_OGG3=constants.OGG3, _const_SCALAR_GRAUPEL_CGG_2_0=_SCALAR_GRAUPEL_CGG[2][0], _const_segment_g_OGG2=constants.OGG2, _const_segment_g_OBMG=constants.OBMG, _const_segment_e_D0R=constants.D0R) -> tuple[torch.Tensor, ...]:
-    active = qg_old + qgten * dt > float(_const_segment_e_R1)
-    qg_active = qg_old + qgten * dt
-    rg_active = qg_active * rho
-    rg_safe = _clamp_tiny(rg_active)
-    ng0 = torch.clamp_min((ng_old + ngten * dt) * rho, float(_const_segment_e_R2))
-    rb_lower = rg_safe * float(_const_segment_g_METERS3_TO_LITERS / _const_SCALAR_GRAUPEL_RHO_G_segment_g_NRHG_1)
-    rb_upper = rg_safe * float(_const_segment_g_METERS3_TO_LITERS / _const_SCALAR_GRAUPEL_RHO_G_0)
-    rb_active = torch.minimum(torch.maximum((qb_old + qbten * dt) * rho, rb_lower), rb_upper)
-    idx_initial = _density_index_no_cache(10.0 * rg_safe / _clamp_tiny(rb_active))
-    am_initial = am_g[idx_initial - 1]
-    hit0 = ng0 <= float(_const_segment_e_R2)
-    lam_hit0 = float(3.0 + _const_segment_g_MU_G + 0.672) / 0.0015
-    ng_hit0 = float(_const_SCALAR_GRAUPEL_CGG_1_0 * _const_segment_g_OGG3) * rg_safe * lam_hit0 ** 3.0 / am_initial
-    ng1 = torch.where(hit0, ng_hit0, ng0)
-    lam1 = (am_initial * float(_const_SCALAR_GRAUPEL_CGG_2_0 * _const_segment_g_OGG2) * ng1 / rg_safe) ** float(_const_segment_g_OBMG)
-    mvd1 = float(3.0 + _const_segment_g_MU_G + 0.672) / lam1
-    high = mvd1 > 0.0254
-    low = ~high & (mvd1 < float(_const_segment_e_D0R))
-    mvd_limit = torch.clamp(mvd1, min=float(_const_segment_e_D0R), max=0.0254)
-    lam_limit = float(3.0 + _const_segment_g_MU_G + 0.672) / mvd_limit
-    ng_limit = float(_const_SCALAR_GRAUPEL_CGG_1_0 * _const_segment_g_OGG3) * rg_safe * _libm_power(lam_limit, 3.0) / am_initial
-    hit_limit = hit0 | high | low
-    ng_active = torch.where(hit_limit, ng_limit, ng1)
-    lamg = torch.where(hit_limit, lam_limit, lam1)
-    mvd_g_active = torch.where(hit_limit, mvd_limit, mvd1)
-    ngten_active = torch.where(hit_limit, (ng_limit / rho - ng_old) * odt, ngten)
-    ng1d_active = float(_const_SCALAR_GRAUPEL_CGG_1_0 * _const_segment_g_OGG3) * qg_active * _libm_power(lamg, 3.0) / am_initial
-    qb1d_active = torch.minimum(torch.maximum(qb_old + qbten * dt, qg_active * float(_const_segment_g_METERS3_TO_LITERS / _const_SCALAR_GRAUPEL_RHO_G_segment_g_NRHG_1)), qg_active * float(_const_segment_g_METERS3_TO_LITERS / _const_SCALAR_GRAUPEL_RHO_G_0))
-    idx = _density_index_no_cache(10.0 * _clamp_tiny(qg_active) / _clamp_tiny(qb1d_active))
-    ilamg_active = 1.0 / lamg
-    l_qg, qg1d_out, rg, ng, rb, idx_out, qgten_out, ilamg, mvd_g = _graupel_check_common_merge(active, qg_old, qg_active, rg_active, ng_active, rb_active, idx, qgten, ilamg_active, mvd_g_active, odt)
-    return (l_qg, qg1d_out, torch.where(active, ng1d_active, 0.0), torch.where(active, qb1d_active, 0.0), rg, ng, rb, idx_out, qgten_out, torch.where(active, ngten_active, -ng_old * odt), torch.where(active, qbten, -qb_old * odt), ilamg, mvd_g)
 
 
 def _graupel_check_and_update_single_kernel(rho: torch.Tensor, qg_old: torch.Tensor, qgten: torch.Tensor, ngten: torch.Tensor, qbten: torch.Tensor, dt: float, odt: float, _const_segment_e_R1=constants.R1, _const_segment_g_IDX_BG1=constants.IDX_BG1, _const_segment_g_GONV_MIN=constants.GONV_MIN, _const_segment_g_GONV_MAX=constants.GONV_MAX, _const_SCALAR_GRAUPEL_AM_G_segment_g_IDX_BG1_1=_SCALAR_GRAUPEL_AM_G[constants.IDX_BG1 - 1], _const_SCALAR_GRAUPEL_CGG_0_0=_SCALAR_GRAUPEL_CGG[0][0], _const_segment_g_OGE1=constants.OGE1, _const_SCALAR_GRAUPEL_SINGLE_MOMENT_LAMG_SCALE=_SCALAR_GRAUPEL_SINGLE_MOMENT_LAMG_SCALE, _const_SCALAR_GRAUPEL_CGG_1_0=_SCALAR_GRAUPEL_CGG[1][0], _const_segment_g_OGG3=constants.OGG3, _const_segment_g_METERS3_TO_LITERS=constants.METERS3_TO_LITERS, _const_SCALAR_GRAUPEL_RHO_G_segment_g_IDX_BG1_1=_SCALAR_GRAUPEL_RHO_G[constants.IDX_BG1 - 1], _const_segment_g_MU_G=constants.MU_G) -> tuple[torch.Tensor, ...]:
@@ -7174,58 +6021,6 @@ def _graupel_check_and_update_single_kernel(rho: torch.Tensor, qg_old: torch.Ten
     return (l_qg, qg1d_out, rg, ng, rb, idx_out, qgten_out, ngten, qbten, ilamg, mvd_g)
 
 
-def _cloud_graupel_check_and_update_optional_kernel(
-    rho: torch.Tensor,
-    qc1d: torch.Tensor,
-    nc: torch.Tensor,
-    qcten: torch.Tensor,
-    ncten: torch.Tensor,
-    nc1d: torch.Tensor,
-    qg1d: torch.Tensor,
-    qgten: torch.Tensor,
-    ngten: torch.Tensor,
-    qbten: torch.Tensor,
-    ng1d: torch.Tensor,
-    qb1d: torch.Tensor,
-    cce1_table: torch.Tensor,
-    ccg0_table: torch.Tensor,
-    ocg2_table: torch.Tensor,
-    ccg1_table: torch.Tensor,
-    ocg1_table: torch.Tensor,
-    am_g: torch.Tensor,
-    dt: float,
-    odt: float,
-) -> tuple[torch.Tensor, ...]:
-    cloud = _cloud_check_and_update_optional_kernel(
-        rho,
-        qc1d,
-        nc,
-        qcten,
-        ncten,
-        nc1d,
-        cce1_table,
-        ccg0_table,
-        ocg2_table,
-        ccg1_table,
-        ocg1_table,
-        dt,
-        odt,
-    )
-    graupel = _graupel_check_and_update_optional_kernel(
-        rho,
-        qg1d,
-        qgten,
-        ngten,
-        qbten,
-        ng1d,
-        qb1d,
-        am_g,
-        dt,
-        odt,
-    )
-    return (*cloud, *graupel)
-
-
 def cloud_graupel_check_and_update(
     *,
     rho: torch.Tensor,
@@ -7233,49 +6028,34 @@ def cloud_graupel_check_and_update(
     nc: torch.Tensor,
     qcten: torch.Tensor,
     ncten: torch.Tensor,
-    nc1d: torch.Tensor | None,
-    ncsave: torch.Tensor | None,
+    ncsave: torch.Tensor,
     qg1d: torch.Tensor,
     qgten: torch.Tensor,
     ngten: torch.Tensor,
     qbten: torch.Tensor,
-    ng1d: torch.Tensor | None,
-    qb1d: torch.Tensor | None,
     dt: float,
     odt: float,
-) -> tuple[dict[str, torch.Tensor | None], dict[str, torch.Tensor | None]]:
-    if nc1d is None or ng1d is None or qb1d is None:
-        return (
-            cloud_check_and_update(
-                rho=rho,
-                qc1d=qc1d,
-                nc=nc,
-                qcten=qcten,
-                ncten=ncten,
-                nc1d=nc1d,
-                ncsave=ncsave,
-                dt=dt,
-                odt=odt,
-            ),
-            graupel_check_and_update(
-                rho=rho,
-                qg1d=qg1d,
-                qgten=qgten,
-                ngten=ngten,
-                qbten=qbten,
-                ng1d=ng1d,
-                qb1d=qb1d,
-                dt=dt,
-                odt=odt,
-            ),
-        )
-    values = _cloud_graupel_check_and_update_optional_kernel(rho, qc1d, nc, qcten, ncten, nc1d, qg1d, qgten, ngten, qbten, ng1d, qb1d, _tensor(_STATIC_CLOUD_CCE[1], rho), _tensor(_STATIC_CLOUD_CCG[0], rho), _tensor(_STATIC_CLOUD_OCG2, rho), _tensor(_STATIC_CLOUD_CCG[1], rho), _tensor(_STATIC_CLOUD_OCG1, rho), _tensor(_STATIC_GRAUPEL_AM_G, rho), float(dt), float(odt))
-    cloud_names = ("l_qc", "qc1d", "nc1d", "rc", "nc", "qcten", "ncten", "ilamc", "mvd_c")
-    graupel_names = ("l_qg", "qg1d", "ng1d", "qb1d", "rg", "ng", "rb", "idx", "qgten", "ngten", "qbten", "ilamg", "mvd_g")
-    cloud_count = len(cloud_names)
+) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
     return (
-        dict(zip(cloud_names, values[:cloud_count], strict=True)),
-        dict(zip(graupel_names, values[cloud_count:], strict=True)),
+        cloud_check_and_update(
+            rho=rho,
+            qc1d=qc1d,
+            nc=nc,
+            qcten=qcten,
+            ncten=ncten,
+            ncsave=ncsave,
+            dt=dt,
+            odt=odt,
+        ),
+        graupel_check_and_update(
+            rho=rho,
+            qg1d=qg1d,
+            qgten=qgten,
+            ngten=ngten,
+            qbten=qbten,
+            dt=dt,
+            odt=odt,
+        ),
     )
 
 
@@ -7296,22 +6076,18 @@ def cloud_condensation_step_tensor(
     *,
     rho: torch.Tensor,
     temp: torch.Tensor,
-    w1d: torch.Tensor,
     ssatw: torch.Tensor,
     lvap: torch.Tensor,
     tcond: torch.Tensor,
     diffu: torch.Tensor,
     lvt2: torch.Tensor,
-    nwfa1d: torch.Tensor | None,
-    nwfa: torch.Tensor,
-    ncsave: torch.Tensor | None,
+    ncsave: torch.Tensor,
     qv: torch.Tensor,
     qvs: torch.Tensor,
     l_qc: torch.Tensor,
     rc: torch.Tensor,
     nc: torch.Tensor,
     tend: Mapping[str, torch.Tensor],
-    tables: Any,
     dt: float,
     odt: float,
     idx_d: torch.Tensor | None = None,
@@ -7347,16 +6123,7 @@ def cloud_condensation_step_tensor(
         float(dt),
         float(odt),
     )
-    if nwfa1d is not None:
-        xnc = torch.clamp_min(
-            activate_cloud_number_tensor(temp, w1d, nwfa, tables),
-            float(constants.NT_C_MIN),
-        )
-    elif ncsave is not None:
-        xnc = ncsave
-    else:
-        xnc = _scalar(float(constants.NT_C_L), nc)
-    values = _cloud_condensation_step_kernel(*leading_args, xnc, *trailing_args)
+    values = _cloud_condensation_step_kernel(*leading_args, ncsave, *trailing_args)
     prw_vcd, pnc_wcd, idx_d_values, idx_c_values, idx_n_values = values
     updated["prw_vcd"] = prw_vcd
     updated["pnc_wcd"] = pnc_wcd
@@ -7421,57 +6188,6 @@ def _cloud_condensation_step_kernel(rho: torch.Tensor, temp: torch.Tensor, ssatw
     prw_vcd = torch.where(lost_cloud_mass, -rc * orho * odt, prw_vcd)
     pnc_wcd = torch.where(lost_cloud_mass, -nc * orho * odt, pnc_wcd)
     return (prw_vcd, pnc_wcd, idx_d_values, idx_c_values, idx_n_values)
-
-
-def activate_cloud_number_tensor(
-    temp: torch.Tensor,
-    w1d: torch.Tensor,
-    nwfa: torch.Tensor,
-    tables: Any,
-    land: torch.Tensor | None = None,
-) -> torch.Tensor:
-    n_local = nwfa * _scalar(1.0e-6, nwfa)
-    ta_na = _tensor(_STATIC_CLOUD_ACTIVATION_NA_AXIS, nwfa)
-    n_local = torch.where(
-        n_local >= ta_na[-1],
-        ta_na[-1] - _scalar(1.0, nwfa),
-        torch.where(n_local <= ta_na[0], ta_na[0] + _scalar(1.0, nwfa), n_local),
-    )
-    i = _bucketize_right_static_axis_tensor(n_local, ta_na) + 1
-    i = torch.clamp(i.to(torch.int64), 2, int(ta_na.numel()))
-    x1 = torch.log(ta_na[i - 2])
-    x2 = torch.log(ta_na[i - 1])
-
-    w_local = w1d
-    ta_ww = _tensor(_STATIC_CLOUD_ACTIVATION_W_AXIS, nwfa)
-    w_local = torch.where(
-        w_local >= ta_ww[-1],
-        ta_ww[-1] - _scalar(1.0, nwfa),
-        torch.where(w_local <= ta_ww[0], ta_ww[0] + _scalar(0.001, nwfa), w_local),
-    )
-    j = _bucketize_right_static_axis_tensor(w_local, ta_ww) + 1
-    j = torch.clamp(j.to(torch.int64), 2, int(ta_ww.numel()))
-    y1 = torch.log(ta_ww[j - 2])
-    y2 = torch.log(ta_ww[j - 1])
-
-    ta_tk = _tensor(_STATIC_CLOUD_ACTIVATION_T_AXIS, nwfa)
-    k = torch.clamp(_fortran_nint_tensor((temp - ta_tk[0]) * _scalar(0.1, temp)) + 1, 1, int(ta_tk.numel()))
-    l = _int_scalar(3, temp)
-    m = _int_scalar(2, temp)
-    table = _activation_table_array(tables)
-    a = _table_gather_array(table, temp, i - 1, j - 1, k, l, m)
-    b = _table_gather_array(table, temp, i, j - 1, k, l, m)
-    c = _table_gather_array(table, temp, i, j, k, l, m)
-    d = _table_gather_array(table, temp, i - 1, j, k, l, m)
-    nx = torch.log(n_local)
-    wy = torch.log(w_local)
-    tx = (nx - x1) / (x2 - x1)
-    uy = (wy - y1) / (y2 - y1)
-    fraction = (1.0 - tx) * (1.0 - uy) * a + tx * (1.0 - uy) * b + tx * uy * c + (1.0 - tx) * uy * d
-    if land is not None:
-        lower = torch.where(land != 1, _scalar(0.15, fraction), _scalar(0.0, fraction))
-        fraction = torch.maximum(fraction, lower)
-    return nwfa * fraction
 
 
 def rain_evaporation_tensor(
@@ -7672,13 +6388,9 @@ def _rain_fallspeed_zero_tail_kernel(rhof: torch.Tensor, rr: torch.Tensor, ilamr
     return (vt_updated, vtn_updated, substeps, ktop)
 
 
-def graupel_fallspeed_tensor(*, rhof: torch.Tensor, rho: torch.Tensor, visco: torch.Tensor, rg: torch.Tensor, rb: torch.Tensor, qb1d: torch.Tensor | None, idx: torch.Tensor, ilamg: torch.Tensor, dz1d: torch.Tensor, vt: torch.Tensor, vtn: torch.Tensor, dt: float, compute_substeps: bool=True, _const_STATIC_GRAUPEL_CGG=_STATIC_GRAUPEL_CGG, av_g_scale: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+def graupel_fallspeed_tensor(*, rhof: torch.Tensor, rg: torch.Tensor, rb: torch.Tensor, idx: torch.Tensor, ilamg: torch.Tensor, dz1d: torch.Tensor, vt: torch.Tensor, vtn: torch.Tensor, dt: float, compute_substeps: bool=True, _const_STATIC_GRAUPEL_CGG=_STATIC_GRAUPEL_CGG, av_g_scale: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     nz = rg.shape[1]
     common_args = (rhof, rg, rb, idx, ilamg, dz1d, vt, vtn, _tensor(_const_STATIC_GRAUPEL_CGG, rg), _int_arange(0, nz, rg)[None, :], _int_arange(1, nz + 1, rg)[None, :], float(dt), bool(compute_substeps))
-    if qb1d is not None:
-        if av_g_scale is not None:
-            raise ValueError("the av_g scale applies to the hail-unaware graupel fall speed (av_g_old) only")
-        return _graupel_fallspeed_optional_kernel(rho, visco, qb1d, *common_args)
     return _graupel_fallspeed_single_kernel(*common_args, *(() if av_g_scale is None else (av_g_scale,)))
 
 
@@ -7727,28 +6439,10 @@ def _graupel_fallspeed_finish_zero_tail(rhof: torch.Tensor, rg: torch.Tensor, il
     return (vt_updated, vtn_updated, substeps, ktop)
 
 
-def _graupel_fallspeed_optional_kernel(rho: torch.Tensor, visco: torch.Tensor, qb1d: torch.Tensor, rhof: torch.Tensor, rg: torch.Tensor, rb: torch.Tensor, idx: torch.Tensor, ilamg: torch.Tensor, dz1d: torch.Tensor, vt: torch.Tensor, vtn: torch.Tensor, cgg: torch.Tensor, zero_based_levels: torch.Tensor, one_based_levels: torch.Tensor, dt: float, compute_substeps: bool, _const_segment_g_METERS3_TO_LITERS=constants.METERS3_TO_LITERS, _const_segment_g_RHO_G_0=constants.RHO_G[0], _const_segment_g_RHO_G_segment_g_NRHG_1=constants.RHO_G[constants.NRHG - 1], _const_segment_p3_A_COEFF=constants.A_COEFF, _const_segment_p3_EARTH_GRAVITY=constants.EARTH_GRAVITY, _const_segment_p3_B_COEFF=constants.B_COEFF) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    del qb1d
-    dens_g = torch.clamp(float(_const_segment_g_METERS3_TO_LITERS) * rg / _clamp_tiny(rb), min=float(_const_segment_g_RHO_G_0), max=float(_const_segment_g_RHO_G_segment_g_NRHG_1))
-    afall = float(_const_segment_p3_A_COEFF) * (float(4.0 * _const_segment_p3_EARTH_GRAVITY / 3.0) * dens_g / rho) ** float(_const_segment_p3_B_COEFF)
-    afall = afall * visco ** float(1.0 - 2.0 * _const_segment_p3_B_COEFF)
-    bfall = float(3.0 * _const_segment_p3_B_COEFF - 1.0)
-    return _graupel_fallspeed_finish(rhof, rg, ilamg, dz1d, vt, vtn, cgg, idx, afall, bfall, zero_based_levels, one_based_levels, dt, compute_substeps)
-
-
 def _graupel_fallspeed_single_kernel(rhof: torch.Tensor, rg: torch.Tensor, rb: torch.Tensor, idx: torch.Tensor, ilamg: torch.Tensor, dz1d: torch.Tensor, vt: torch.Tensor, vtn: torch.Tensor, cgg: torch.Tensor, zero_based_levels: torch.Tensor, one_based_levels: torch.Tensor, dt: float, compute_substeps: bool, av_g_scale: torch.Tensor | None = None, _const_segment_p3_AV_G_OLD=constants.AV_G_OLD, _const_segment_p3_BV_G_OLD=constants.BV_G_OLD) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     del rb
     afall = float(_const_segment_p3_AV_G_OLD) if av_g_scale is None else float(_const_segment_p3_AV_G_OLD) * av_g_scale
     return _graupel_fallspeed_finish(rhof, rg, ilamg, dz1d, vt, vtn, cgg, idx, afall, float(_const_segment_p3_BV_G_OLD), zero_based_levels, one_based_levels, dt, compute_substeps)
-
-
-def _graupel_fallspeed_optional_zero_tail_kernel(rho: torch.Tensor, visco: torch.Tensor, qb1d: torch.Tensor, rhof: torch.Tensor, rg: torch.Tensor, rb: torch.Tensor, idx: torch.Tensor, ilamg: torch.Tensor, dz1d: torch.Tensor, cgg: torch.Tensor, zero_based_levels: torch.Tensor, one_based_levels: torch.Tensor, dt: float, compute_substeps: bool, _const_segment_g_METERS3_TO_LITERS=constants.METERS3_TO_LITERS, _const_segment_g_RHO_G_0=constants.RHO_G[0], _const_segment_g_RHO_G_segment_g_NRHG_1=constants.RHO_G[constants.NRHG - 1], _const_segment_p3_A_COEFF=constants.A_COEFF, _const_segment_p3_EARTH_GRAVITY=constants.EARTH_GRAVITY, _const_segment_p3_B_COEFF=constants.B_COEFF) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    del qb1d
-    dens_g = torch.clamp(float(_const_segment_g_METERS3_TO_LITERS) * rg / _clamp_tiny(rb), min=float(_const_segment_g_RHO_G_0), max=float(_const_segment_g_RHO_G_segment_g_NRHG_1))
-    afall = float(_const_segment_p3_A_COEFF) * (float(4.0 * _const_segment_p3_EARTH_GRAVITY / 3.0) * dens_g / rho) ** float(_const_segment_p3_B_COEFF)
-    afall = afall * visco ** float(1.0 - 2.0 * _const_segment_p3_B_COEFF)
-    bfall = float(3.0 * _const_segment_p3_B_COEFF - 1.0)
-    return _graupel_fallspeed_finish_zero_tail(rhof, rg, ilamg, dz1d, cgg, idx, afall, bfall, zero_based_levels, one_based_levels, dt, compute_substeps)
 
 
 def _graupel_fallspeed_single_zero_tail_kernel(rhof: torch.Tensor, rg: torch.Tensor, rb: torch.Tensor, idx: torch.Tensor, ilamg: torch.Tensor, dz1d: torch.Tensor, cgg: torch.Tensor, zero_based_levels: torch.Tensor, one_based_levels: torch.Tensor, dt: float, compute_substeps: bool, av_g_scale: torch.Tensor | None = None, _const_segment_p3_AV_G_OLD=constants.AV_G_OLD, _const_segment_p3_BV_G_OLD=constants.BV_G_OLD) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -7800,7 +6494,7 @@ def _snow_fall_speed_values(rhof: torch.Tensor, smob: torch.Tensor, smoc: torch.
     smoc_safe = torch.where(active, smoc, 1.0)
     # Float32 runs evaluate the fall-speed moments in float64 and round vts once (float64 runs: unchanged). With
     # little snow mrat is large: mrat ** MU_S is huge and ils ** cse tiny, and the float32 backward of their product
-    # overflows to NaN. This changes float32 vts at round-off level.
+    # overflows (NaN in a 24 h float32 window adjoint). This changes float32 vts at round-off level.
     work = torch.float64 if smob.dtype == torch.float32 else smob.dtype
     csg_w, cse_w = csg.to(work), cse.to(work)
     mrat = 1.0 / (smoc_safe.to(work) / smob_safe.to(work))
@@ -7874,8 +6568,6 @@ def cloud_fallspeed_tensor(
     vtn: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     nz = rc.shape[1]
-    if nz <= 1:
-        return _cloud_fallspeed_nz1_kernel(rhof, w1d, rc, nc, ilamc, vt, vtn, _tensor(_STATIC_CLOUD_CCG[4], rc), _tensor(_STATIC_CLOUD_OCG2, rc), _tensor(_STATIC_CLOUD_CCG[3], rc), _tensor(_STATIC_CLOUD_OCG1, rc))
     return _cloud_fallspeed_kernel(rhof, w1d, rc, nc, ilamc, dz1d, vt, vtn, _tensor(_STATIC_CLOUD_CCG[4], rc), _tensor(_STATIC_CLOUD_OCG2, rc), _tensor(_STATIC_CLOUD_CCG[3], rc), _tensor(_STATIC_CLOUD_OCG1, rc), _int_arange(1, nz, rc)[None, :], _int_arange(1, nz + 1, rc)[None, :])
 
 
@@ -7904,31 +6596,7 @@ def _cloud_fallspeed_kernel(rhof: torch.Tensor, w1d: torch.Tensor, rc: torch.Ten
     return (vt_updated, vtn_updated, ktop)
 
 
-def _cloud_fallspeed_nz1_kernel(rhof: torch.Tensor, w1d: torch.Tensor, rc: torch.Tensor, nc: torch.Tensor, ilamc: torch.Tensor, vt: torch.Tensor, vtn: torch.Tensor, ccg4_table: torch.Tensor, ocg2_table: torch.Tensor, ccg3_table: torch.Tensor, ocg1_table: torch.Tensor, _const_segment_f_NT_C_MIN=constants.NT_C_MIN, _const_segment_p5_AV_C=constants.AV_C, _const_segment_e_R1=constants.R1) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    ncol, nz = rc.shape
-    ktop = torch.ones((ncol,), dtype=torch.int64, device=rc.device)
-    nu_c = _cloud_nuc_no_cache(torch.clamp_min(nc, float(_const_segment_f_NT_C_MIN)))
-    table_index = nu_c.to(torch.int64) - 1
-    av_c = float(_const_segment_p5_AV_C)
-    ilamc2 = _square(ilamc)
-    vt_formula = rhof * av_c * ccg4_table[table_index] * ocg2_table[table_index] * ilamc2
-    vtn_formula = rhof * av_c * ccg3_table[table_index] * ocg1_table[table_index] * ilamc2
-    level_active = (rc > float(_const_segment_e_R1)) & (w1d < 0.1)
-    vt_body = torch.where(level_active, vt_formula, vt[:, :nz])
-    vtn_body = torch.where(level_active, vtn_formula, vtn[:, :nz])
-    return (_append_column_no_check(vt_body, vt[:, nz]), _append_column_no_check(vtn_body, vtn[:, nz]), ktop)
-
-
 def _species_tensor(*components: torch.Tensor) -> torch.Tensor:
-    if not components:
-        raise ValueError("at least one species component is required")
-    reference = components[0]
-    shape = reference.shape
-    for component in components[1:]:
-        if component.shape != shape:
-            raise ValueError("species components must have matching shapes")
-        if component.dtype != reference.dtype or component.device != reference.device:
-            raise ValueError("species components must have matching dtype and device")
     return torch.stack(components, dim=0)
 
 
@@ -7937,15 +6605,9 @@ def _masked_merge_components(
     current: tuple[torch.Tensor, ...],
     replacement: tuple[torch.Tensor, ...],
 ) -> tuple[torch.Tensor, ...]:
-    if len(current) != len(replacement):
-        raise ValueError("current and replacement component counts must match")
-    if not current:
-        return ()
-    if len(current) == 1:
-        return (torch.where(mask, replacement[0], current[0]),)
     return tuple(
         torch.where(mask, replacement_component, current_component)
-        for current_component, replacement_component in zip(current, replacement)
+        for current_component, replacement_component in zip(current, replacement, strict=True)
     )
 
 
@@ -7964,57 +6626,20 @@ def _masked_update_mapping(
         updated[name] = values
 
 
-def _sedimentation_steps_tensor(steps: torch.Tensor | int, ncol: int, reference: torch.Tensor) -> torch.Tensor:
-    if isinstance(steps, torch.Tensor):
-        return steps.to(dtype=torch.int64, device=reference.device)
-    return torch.full((ncol,), int(steps), dtype=torch.int64, device=reference.device)
+def _sedimentation_steps_tensor(steps: torch.Tensor, reference: torch.Tensor) -> torch.Tensor:
+    """A per-column substep count or top level as int64 on the device of ``reference``."""
+    return steps.to(dtype=torch.int64, device=reference.device)
 
 
-def _sedimentation_ktop_tensor(
-    ktop_sedi: torch.Tensor | int | None,
-    ncol: int,
-    nz: int,
-    reference: torch.Tensor,
-) -> torch.Tensor:
-    if ktop_sedi is None:
-        return torch.full((ncol,), nz - 1, dtype=torch.int64, device=reference.device)
-    if isinstance(ktop_sedi, torch.Tensor):
-        return ktop_sedi.to(dtype=torch.int64, device=reference.device)
-    return torch.full((ncol,), int(ktop_sedi), dtype=torch.int64, device=reference.device)
-
-
-def _species_limit_tensor(limits: torch.Tensor | tuple[float | torch.Tensor, ...], *, reference: torch.Tensor) -> torch.Tensor:
-    species_count, ncol, nz = reference.shape
+def _species_limit_tensor(limits: torch.Tensor | tuple[float, ...], *, reference: torch.Tensor) -> torch.Tensor:
+    """The lower limit of each species of ``reference`` ([species, ncol, nz]): a packed [species, ncol, 1] tensor of
+    limits (the joint rain-graupel recurrence) or one number per species."""
     if isinstance(limits, torch.Tensor):
-        tensor = limits.to(dtype=reference.dtype, device=reference.device)
-        if tensor.shape == reference.shape:
-            return tensor
-        if tensor.shape == (species_count, ncol, 1):
-            return tensor.expand_as(reference)
-        if tensor.ndim == 1 and tensor.shape[0] == species_count:
-            return tensor[:, None, None].expand_as(reference)
-        raise ValueError("packed species limit tensor shape must match [species,ncol,nz], [species,ncol,1], or [species]")
-    if len(limits) != species_count:
-        raise ValueError("limit count must match packed species count")
+        return limits.to(dtype=reference.dtype, device=reference.device).expand_as(reference)
+    species_count, ncol, _ = reference.shape
     packed = torch.empty((species_count, ncol, 1), **_factory(reference))
     for index, limit in enumerate(limits):
-        if isinstance(limit, torch.Tensor):
-            tensor = limit.to(dtype=reference.dtype, device=reference.device)
-            if tensor.ndim == 0:
-                packed[index] = tensor
-            elif tensor.ndim == 1 and tensor.shape[0] == ncol:
-                packed[index] = tensor[:, None]
-            elif tensor.ndim == 2 and tensor.shape == (ncol, 1):
-                packed[index] = tensor
-            elif tensor.ndim == 2 and tensor.shape == (ncol, nz):
-                full = torch.empty_like(reference)
-                for full_index, full_limit in enumerate(limits):
-                    full[full_index] = _limit_like(full_limit, reference[full_index])
-                return full
-            else:
-                raise ValueError("species sedimentation limits must be scalar, [ncol], [ncol,1], or [ncol,nz]")
-        else:
-            packed[index] = float(limit)
+        packed[index] = float(limit)
     return packed
 
 
@@ -8201,11 +6826,6 @@ def _sedimentation_tensor_active_step(
         precip_active = active_step[:precip_rows] & (xr_updated[:precip_rows, 0] > low_limit_mass_for_precip)
         precip_updated = torch.where(precip_active, precip_candidate, precip)
     return xr_updated, xten_updated, precip_updated
-
-
-def _bucketize_right_static_axis_tensor(values: torch.Tensor, axis: torch.Tensor) -> torch.Tensor:
-    axis_shape = (1,) * values.ndim + (axis.shape[0],)
-    return torch.sum((values.unsqueeze(-1) >= axis.reshape(axis_shape)).to(torch.int64), dim=-1)
 
 
 def _gather_lastdim_valid(values: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
@@ -8450,8 +7070,7 @@ def freeze_cloud_melt_ice_tensor(
     tten: torch.Tensor,
     dt: float,
     odt: float,
-    nc1d: torch.Tensor | None = None,
-    ncsave: torch.Tensor | None = None,
+    ncsave: torch.Tensor,
 ) -> dict[str, torch.Tensor]:
     qiten_work = qiten
     niten_work = niten
@@ -8474,12 +7093,7 @@ def freeze_cloud_melt_ice_tensor(
 
     xrc = torch.clamp_min(qc1d + qcten_work * dt_value, _scalar(0.0, temp))
     freeze = (temp < _scalar(_HOMOGENEOUS_FREEZING_TEMPERATURE, temp)) & (xrc > _scalar(constants.R1, temp))
-    if nc1d is not None:
-        xnc = nc1d + ncten_work * dt_value
-    elif ncsave is not None:
-        xnc = ncsave / rho + ncten_work * dt_value
-    else:
-        xnc = _scalar(constants.NT_C_L, temp) / rho + ncten_work * dt_value
+    xnc = ncsave / rho + ncten_work * dt_value
     lfus2 = _scalar(constants.LFUS, temp)
     qiten_work = torch.where(freeze, qiten_work + xrc * odt_value, qiten_work)
     niten_work = torch.where(freeze, niten_work + xnc * odt_value, niten_work)
@@ -8493,46 +7107,6 @@ def freeze_cloud_melt_ice_tensor(
         "ncten": ncten_work,
         "tten": tten_work,
     }
-
-
-def _freeze_cloud_melt_ice_kernel(
-    temp: torch.Tensor,
-    rho: torch.Tensor,
-    ocp: torch.Tensor,
-    qi1d: torch.Tensor,
-    ni1d: torch.Tensor,
-    qiten: torch.Tensor,
-    niten: torch.Tensor,
-    qc1d: torch.Tensor,
-    qcten: torch.Tensor,
-    ncten: torch.Tensor,
-    tten: torch.Tensor,
-    cloud_number_base: torch.Tensor,
-    dt: float,
-    odt: float,
-    _const_segment_e_T0=constants.T0,
-    _const_segment_n_LFUS=constants.LFUS,
-    _const_homogeneous_freezing_temperature=_HOMOGENEOUS_FREEZING_TEMPERATURE,
-    _const_segment_e_R1=constants.R1,
-) -> tuple[torch.Tensor, ...]:
-    xri = torch.clamp_min(qi1d + qiten * dt, 0.0)
-    melt = (temp > float(_const_segment_e_T0)) & (xri > float(_const_segment_e_R1))
-    qcten = torch.where(melt, qcten + xri * odt, qcten)
-    ncten = torch.where(melt, ncten + ni1d * odt, ncten)
-    qiten = torch.where(melt, qiten - xri * odt, qiten)
-    niten = torch.where(melt, -ni1d * odt, niten)
-    tten = torch.where(melt, tten - float(_const_segment_n_LFUS) * ocp * xri * odt, tten)
-
-    xrc = torch.clamp_min(qc1d + qcten * dt, 0.0)
-    freeze = (temp < float(_const_homogeneous_freezing_temperature)) & (xrc > float(_const_segment_e_R1))
-    xnc = cloud_number_base + ncten * dt
-    lfus2 = float(_const_segment_n_LFUS)
-    qiten = torch.where(freeze, qiten + xrc * odt, qiten)
-    niten = torch.where(freeze, niten + xnc * odt, niten)
-    qcten = torch.where(freeze, qcten - xrc * odt, qcten)
-    ncten = torch.where(freeze, ncten - xnc * odt, ncten)
-    tten = torch.where(freeze, tten + lfus2 * ocp * xrc * odt, tten)
-    return qiten, niten, qcten, ncten, tten
 
 
 def freezing_rain_tensor(
@@ -8551,16 +7125,11 @@ def freezing_rain_tensor(
 
 def reflectivity_10cm_tensor(
     *,
-    refl10cm_from_melting_flag: bool,
-    temp: torch.Tensor,
     l_qr: torch.Tensor,
     rr: torch.Tensor,
     nr: torch.Tensor,
     ilamr: torch.Tensor,
     l_qs: torch.Tensor,
-    rs: torch.Tensor,
-    smoc: torch.Tensor,
-    smob: torch.Tensor,
     smoz: torch.Tensor,
     l_qg: torch.Tensor,
     rg: torch.Tensor,
@@ -8568,9 +7137,7 @@ def reflectivity_10cm_tensor(
     idx: torch.Tensor,
     ilamg: torch.Tensor,
 ) -> torch.Tensor:
-    del temp, rs, smoc, smob
-    if refl10cm_from_melting_flag:
-        raise NotImplementedError("melting reflectivity is implemented by run_r2")
+    """The 10 cm radar reflectivity (dBZ, at least -35) of rain, snow and graupel."""
     ze_rain, ze_snow, ze_graupel = reflectivity_10cm_ordinary_components_tensor(
         l_qr=l_qr,
         rr=rr,
@@ -8586,198 +7153,6 @@ def reflectivity_10cm_tensor(
     )
     dbz = _scalar(10.0, rr) * torch.log10((ze_rain + ze_snow + ze_graupel) * _scalar(1.0e18, rr))
     return torch.clamp_min(dbz, _scalar(-35.0, rr))
-
-
-def reflectivity_10cm_components_tensor(
-    *,
-    refl10cm_from_melting_flag: bool | torch.Tensor,
-    temp: torch.Tensor,
-    l_qr: torch.Tensor,
-    rr: torch.Tensor,
-    nr: torch.Tensor,
-    ilamr: torch.Tensor,
-    l_qs: torch.Tensor,
-    rs: torch.Tensor,
-    smoc: torch.Tensor,
-    smob: torch.Tensor,
-    smoz: torch.Tensor,
-    l_qg: torch.Tensor,
-    rg: torch.Tensor,
-    ng: torch.Tensor,
-    idx: torch.Tensor,
-    ilamg: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    ze_rain, ze_snow, ze_graupel = reflectivity_10cm_ordinary_components_tensor(
-        l_qr=l_qr,
-        rr=rr,
-        nr=nr,
-        ilamr=ilamr,
-        l_qs=l_qs,
-        smoz=smoz,
-        l_qg=l_qg,
-        rg=rg,
-        ng=ng,
-        idx=idx,
-        ilamg=ilamg,
-    )
-    if isinstance(refl10cm_from_melting_flag, torch.Tensor):
-        selector = refl10cm_from_melting_flag.to(device=rr.device)
-        if selector.dtype == torch.bool:
-            if selector.ndim != 1 or selector.shape[0] != rr.shape[0]:
-                raise ValueError("refl10cm_from_melting tensor mask must have shape [ncol]")
-            selected_melting_level, selected_ze_snow, selected_ze_graupel = _reflectivity_melting_components_tensor(
-                temp=temp,
-                l_qr=l_qr,
-                l_qs=l_qs,
-                l_qg=l_qg,
-                rr=rr,
-                rs=rs,
-                smob=smob,
-                smoc=smoc,
-                rg=rg,
-                ng=ng,
-                ilamg=ilamg,
-                idx=idx,
-                ze_snow=ze_snow,
-                ze_graupel=ze_graupel,
-            )
-            selector_2d = selector[:, None]
-            melting_level = torch.where(selector, selected_melting_level, 1)
-            ze_snow = torch.where(selector_2d, selected_ze_snow, ze_snow)
-            ze_graupel = torch.where(selector_2d, selected_ze_graupel, ze_graupel)
-        else:
-            column_indices = selector.to(dtype=torch.int64)
-            melting_level, ze_snow, ze_graupel = _reflectivity_melting_components_selected_tensor(
-                column_indices=column_indices,
-                temp=temp,
-                l_qr=l_qr,
-                l_qs=l_qs,
-                l_qg=l_qg,
-                rr=rr,
-                rs=rs,
-                smob=smob,
-                smoc=smoc,
-                rg=rg,
-                ng=ng,
-                ilamg=ilamg,
-                idx=idx,
-                ze_snow=ze_snow,
-                ze_graupel=ze_graupel,
-            )
-    elif refl10cm_from_melting_flag:
-        melting_level, ze_snow, ze_graupel = _reflectivity_melting_components_tensor(
-            temp=temp,
-            l_qr=l_qr,
-            l_qs=l_qs,
-            l_qg=l_qg,
-            rr=rr,
-            rs=rs,
-            smob=smob,
-            smoc=smoc,
-            rg=rg,
-            ng=ng,
-            ilamg=ilamg,
-            idx=idx,
-            ze_snow=ze_snow,
-            ze_graupel=ze_graupel,
-        )
-    else:
-        melting_level = torch.ones((rr.shape[0],), dtype=torch.int64, device=rr.device)
-    dbz = _scalar(10.0, rr) * torch.log10((ze_rain + ze_snow + ze_graupel) * _scalar(1.0e18, rr))
-    return torch.clamp_min(dbz, _scalar(-35.0, rr)), melting_level, ze_snow, ze_graupel
-
-
-def _reflectivity_melting_components_tensor(
-    *,
-    temp: torch.Tensor,
-    l_qr: torch.Tensor,
-    l_qs: torch.Tensor,
-    l_qg: torch.Tensor,
-    rr: torch.Tensor,
-    rs: torch.Tensor,
-    smob: torch.Tensor,
-    smoc: torch.Tensor,
-    rg: torch.Tensor,
-    ng: torch.Tensor,
-    ilamg: torch.Tensor,
-    idx: torch.Tensor,
-    ze_snow: torch.Tensor,
-    ze_graupel: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    melting_level = find_melting_level_tensor(temp=temp, l_qr=l_qr, l_qs=l_qs, l_qg=l_qg)
-    levels = torch.arange(1, rr.shape[1] + 1, dtype=torch.int64, device=rr.device)[None, :]
-    melting_mask = (melting_level[:, None] > 2) & (levels < melting_level[:, None] - 1)
-    snow_melting = l_qs & melting_mask
-    graupel_melting = l_qg & melting_mask
-    ze_snow = torch.where(
-        snow_melting,
-        reflectivity_from_melting_snow_tensor(
-            rs=rs,
-            smob=smob,
-            smoc=smoc,
-            rr=rr,
-            active_mask=snow_melting,
-        ),
-        ze_snow,
-    )
-    ze_graupel = torch.where(
-        graupel_melting,
-        reflectivity_from_melting_graupel_tensor(
-            rg=rg,
-            ng=ng,
-            ilamg=ilamg,
-            idx=idx,
-            rr=rr,
-            active_mask=graupel_melting,
-        ),
-        ze_graupel,
-    )
-    return melting_level, ze_snow, ze_graupel
-
-
-def _reflectivity_melting_components_selected_tensor(
-    *,
-    column_indices: torch.Tensor,
-    temp: torch.Tensor,
-    l_qr: torch.Tensor,
-    l_qs: torch.Tensor,
-    l_qg: torch.Tensor,
-    rr: torch.Tensor,
-    rs: torch.Tensor,
-    smob: torch.Tensor,
-    smoc: torch.Tensor,
-    rg: torch.Tensor,
-    ng: torch.Tensor,
-    ilamg: torch.Tensor,
-    idx: torch.Tensor,
-    ze_snow: torch.Tensor,
-    ze_graupel: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    if column_indices.ndim != 1:
-        raise ValueError("refl10cm_from_melting index tensor must have shape [nselected]")
-    melting_level = torch.ones((rr.shape[0],), dtype=torch.int64, device=rr.device)
-    if column_indices.numel() == 0:
-        return melting_level, ze_snow, ze_graupel
-    selected_melting_level, selected_ze_snow, selected_ze_graupel = _reflectivity_melting_components_tensor(
-        temp=temp.index_select(0, column_indices),
-        l_qr=l_qr.index_select(0, column_indices),
-        l_qs=l_qs.index_select(0, column_indices),
-        l_qg=l_qg.index_select(0, column_indices),
-        rr=rr.index_select(0, column_indices),
-        rs=rs.index_select(0, column_indices),
-        smob=smob.index_select(0, column_indices),
-        smoc=smoc.index_select(0, column_indices),
-        rg=rg.index_select(0, column_indices),
-        ng=ng.index_select(0, column_indices),
-        ilamg=ilamg.index_select(0, column_indices),
-        idx=idx.index_select(0, column_indices),
-        ze_snow=ze_snow.index_select(0, column_indices),
-        ze_graupel=ze_graupel.index_select(0, column_indices),
-    )
-    melting_level = melting_level.index_copy(0, column_indices, selected_melting_level)
-    ze_snow = ze_snow.index_copy(0, column_indices, selected_ze_snow)
-    ze_graupel = ze_graupel.index_copy(0, column_indices, selected_ze_graupel)
-    return melting_level, ze_snow, ze_graupel
 
 
 def reflectivity_10cm_ordinary_components_tensor(
@@ -8825,180 +7200,6 @@ def reflectivity_10cm_ordinary_components_tensor(
     )
     ze_graupel = torch.where(l_qg, ze_graupel_value, _scalar(1.0e-22, rr))
     return ze_rain, ze_snow, ze_graupel
-
-
-def find_melting_level_tensor(
-    *,
-    temp: torch.Tensor,
-    l_qr: torch.Tensor,
-    l_qs: torch.Tensor,
-    l_qg: torch.Tensor,
-) -> torch.Tensor:
-    ncol, nz = temp.shape
-    if nz < 2:
-        return torch.ones((ncol,), dtype=torch.int64, device=temp.device)
-    cond = (
-        (temp[:, : nz - 1] > _scalar(constants.T0, temp))
-        & l_qr[:, : nz - 1]
-        & (l_qs[:, 1:] | l_qg[:, 1:])
-    )
-    levels = torch.arange(2, nz + 1, dtype=torch.int64, device=temp.device)[None, :]
-    return torch.max(torch.where(cond, levels.expand(ncol, nz - 1), _int_scalar(1, temp)), dim=1).values
-
-
-def _reflectivity_melting_graupel_reduction_tensor(rg: torch.Tensor, ng: torch.Tensor, ilamg: torch.Tensor, idx: torch.Tensor, rr: torch.Tensor, graupel_am_g_table: torch.Tensor, bin_values: torch.Tensor, quadrature_weights: torch.Tensor, _const_segment_e_R1=constants.R1, _const_segment_g_OGG2=constants.OGG2, _const_segment_g_NRHG=constants.NRHG, _const_segment_g_OBMG=constants.OBMG, _const_segment_r2_RADAR_BINS=constants.RADAR_BINS, _const_segment_r2_LAMBDA_RADAR=constants.LAMBDA_RADAR, _const_segment_r2_MELT_OUTSIDE=constants.MELT_OUTSIDE, _const_segment_g_MU_G=constants.MU_G) -> torch.Tensor:
-    sr = torch.clamp(1.0 - rg / torch.clamp_min(rg + rr, float(_const_segment_e_R1)), min=0.01, max=0.99)
-    fmelt = sr * sr
-    lamg = 1.0 / torch.where(ilamg > 0.0, ilamg, 1.0)
-    n0_g = ng * float(_const_segment_g_OGG2) * lamg
-    idx_safe = torch.clamp(idx.to(torch.int64), 1, _const_segment_g_NRHG)
-    am_g = graupel_am_g_table[idx_safe - 1]
-    ocmg = torch.pow(1.0 / am_g, float(_const_segment_g_OBMG))
-    eta: torch.Tensor | None = None
-    for bin_index in range(_const_segment_r2_RADAR_BINS):
-        bin_value = bin_values[bin_index]
-        mass = am_g * bin_value * bin_value * bin_value
-        backscatter = _rayleigh_soak_wetgraupel_no_cache(x_g=mass, a_geo=ocmg, b_geo=_const_segment_g_OBMG, fmelt=fmelt, lambda_radar=_const_segment_r2_LAMBDA_RADAR, meltratio_outside=_const_segment_r2_MELT_OUTSIDE, m_w=_RADAR_COMPLEX_WATER_0, m_i=_RADAR_COMPLEX_ICE_0)
-        f_d = n0_g * bin_value ** _const_segment_g_MU_G * torch.exp(-lamg * bin_value)
-        term = f_d * backscatter * quadrature_weights[bin_index]
-        eta = term if eta is None else eta + term
-    if eta is None:
-        eta = rg * 0.0
-    return float(_RADAR_REFLECTIVITY_FACTOR) * eta
-
-
-def _reflectivity_melting_snow_reduction_tensor(rs: torch.Tensor, rr: torch.Tensor, fmelt: torch.Tensor, m0: torch.Tensor, mrat: torch.Tensor, slam1: torch.Tensor, slam2: torch.Tensor, bin_values: torch.Tensor, quadrature_weights: torch.Tensor, _const_segment_r2_RADAR_BINS=constants.RADAR_BINS, _const_segment_e_AM_S=constants.AM_S, _const_segment_r2__OCMS=constants._OCMS, _const_segment_r2__OBMS=constants._OBMS, _const_segment_r2_LAMBDA_RADAR=constants.LAMBDA_RADAR, _const_segment_r2_MELT_OUTSIDE=constants.MELT_OUTSIDE, _const_segment_e_KAP0=constants.KAP0, _const_segment_e_KAP1=constants.KAP1, _const_segment_e_MU_S=constants.MU_S) -> torch.Tensor:
-    eta: torch.Tensor | None = None
-    for bin_index in range(_const_segment_r2_RADAR_BINS):
-        bin_value = bin_values[bin_index]
-        mass = float(_const_segment_e_AM_S) * bin_value * bin_value
-        backscatter = _rayleigh_soak_wetgraupel_no_cache(x_g=mass, a_geo=_const_segment_r2__OCMS, b_geo=_const_segment_r2__OBMS, fmelt=fmelt, lambda_radar=_const_segment_r2_LAMBDA_RADAR, meltratio_outside=_const_segment_r2_MELT_OUTSIDE, m_w=_RADAR_COMPLEX_WATER_0, m_i=_RADAR_COMPLEX_ICE_0)
-        f_d = mrat * (_const_segment_e_KAP0 * torch.exp(-slam1 * bin_value) + _const_segment_e_KAP1 * (m0 * bin_value) ** _const_segment_e_MU_S * torch.exp(-slam2 * bin_value))
-        term = f_d * backscatter * quadrature_weights[bin_index]
-        eta = term if eta is None else eta + term
-    if eta is None:
-        eta = rs * 0.0
-    return float(_RADAR_REFLECTIVITY_FACTOR) * eta
-
-
-def _compact_diagnostic_reduction(
-    function: Any,
-    active_mask: torch.Tensor,
-    spatial_args: tuple[torch.Tensor, ...],
-    static_args: tuple[Any, ...],
-) -> torch.Tensor:
-    """Gather active cells, run science on device, and scatter without a host count."""
-    active_indices = torch.nonzero(active_mask.reshape(-1), as_tuple=False)[:, 0]
-    selected_args = tuple(
-        value.reshape(-1).index_select(0, active_indices) for value in spatial_args
-    )
-    selected = function(*selected_args, *static_args)
-    return (
-        torch.zeros_like(spatial_args[0].reshape(-1))
-        .index_copy(0, active_indices, selected)
-        .reshape(spatial_args[0].shape)
-    )
-
-
-def reflectivity_from_melting_graupel_tensor(
-    *,
-    rg: torch.Tensor,
-    ng: torch.Tensor,
-    ilamg: torch.Tensor,
-    idx: torch.Tensor,
-    rr: torch.Tensor,
-    active_mask: torch.Tensor | None = None,
-) -> torch.Tensor:
-    static_args = (
-        _tensor(_STATIC_GRAUPEL_AM_G, rg),
-        _tensor(_SCALAR_RADAR_GRAUPEL_BINS, rg),
-        _tensor(_SCALAR_RADAR_GRAUPEL_QUADRATURE_WEIGHTS, rg),
-    )
-    if active_mask is not None:
-        return _compact_diagnostic_reduction(
-            _reflectivity_melting_graupel_reduction_tensor,
-            active_mask,
-            (rg, ng, ilamg, idx, rr),
-            static_args,
-        )
-    return _reflectivity_melting_graupel_reduction_tensor(rg, ng, ilamg, idx, rr, *static_args)
-
-
-def reflectivity_from_melting_snow_tensor(
-    *,
-    rs: torch.Tensor,
-    smob: torch.Tensor,
-    smoc: torch.Tensor,
-    rr: torch.Tensor,
-    active_mask: torch.Tensor | None = None,
-) -> torch.Tensor:
-    sr = torch.clamp(
-        1.0 - rs / _safe_denominator_no_cache(rs + rr),
-        min=0.01,
-        max=0.99,
-    )
-    fmelt = sr * sr
-    m0 = smob / _clamp_tiny(smoc)
-    mrat = smob * m0 * m0 * m0
-    slam1 = m0 * float(constants.LAM0)
-    slam2 = m0 * float(constants.LAM1)
-    static_args = (
-        _tensor(_SCALAR_RADAR_SNOW_BINS, rs),
-        _tensor(_SCALAR_RADAR_SNOW_QUADRATURE_WEIGHTS, rs),
-    )
-    if active_mask is not None:
-        return _compact_diagnostic_reduction(
-            _reflectivity_melting_snow_reduction_tensor,
-            active_mask,
-            (rs, rr, fmelt, m0, mrat, slam1, slam2),
-            static_args,
-        )
-    return _reflectivity_melting_snow_reduction_tensor(rs, rr, fmelt, m0, mrat, slam1, slam2, *static_args)
-
-
-def _rayleigh_soak_wetgraupel_no_cache(*, x_g: torch.Tensor | float, a_geo: torch.Tensor | float, b_geo: float, fmelt: torch.Tensor, lambda_radar: float, meltratio_outside: float, m_w: complex, m_i: complex, _const_segment_e_PI=constants.PI, _const_segment_e_R1=constants.R1) -> torch.Tensor:
-    fm = torch.clamp(fmelt, min=0.0, max=1.0)
-    mra = float(min(max(float(meltratio_outside), 0.0), 1.0))
-    mra = mra + (1.0 - mra) * fm
-    x_w = x_g * fm
-    d_g = a_geo * x_g ** float(b_geo)
-    vg_sphere = float(_const_segment_e_PI / 6.0) * d_g * d_g * d_g
-    if isinstance(x_g, torch.Tensor):
-        rhog = torch.clamp(x_g / _clamp_tiny(vg_sphere), min=10.0, max=900.0)
-    else:
-        # Literal snow-bin geometry is immutable. Keep the same scalar order
-        # while allowing the compiler to fold it before tracing live physics.
-        rhog = min(max(x_g / max(vg_sphere, 1e-300), 10.0), 900.0)
-    vg = x_g / rhog
-    outside_limit = 1.0 - rhog / 1000.0
-    fmgrenz = (900.0 - rhog) / _safe_denominator_no_cache(mra * 900.0 - rhog + 0.9 * rhog)
-    volg_core = torch.where(fm <= fmgrenz, (1.0 - mra * fm) * vg, (x_g - x_w) / 900.0 + x_w / 1000.0)
-    volg = torch.where(mra <= outside_limit, vg * (1.0 - mra * fm), volg_core)
-    d_large = (float(6.0 / _const_segment_e_PI) * _clamp_tiny(volg)) ** (1.0 / 3.0)
-    volice = (x_g - x_w) / _clamp_tiny(volg * 900.0)
-    volwater = x_w / _clamp_tiny(1000.0 * volg)
-    volair = 1.0 - volice - volwater
-    volmix1 = volice / torch.clamp_min(volice + volwater, 1e-10)
-    m1t = m_w * m_w
-    m3t = m_i * m_i
-    beta3 = _RADAR_BETA_WATER_ICE if m1t == _RADAR_COMPLEX_WATER_SQ and m3t == _RADAR_COMPLEX_ICE_SQ else _complex_beta_constant_python(m1t, m3t)
-    vol3 = volmix1
-    m_tmp_sq = _complex_div_pair(((1.0 - vol3) * m1t.real + vol3 * beta3.real * m3t.real - vol3 * beta3.imag * m3t.imag, (1.0 - vol3) * m1t.imag + vol3 * beta3.real * m3t.imag + vol3 * beta3.imag * m3t.real), (1.0 - vol3 + vol3 * beta3.real, vol3 * beta3.imag))
-    m_tmp = _complex_sqrt_pair_no_cache(m_tmp_sq)
-    m1t_pair = _complex_mul_pair(m_tmp, m_tmp)
-    m2t = (1.0, 0.0)
-    vol2 = volair
-    beta2 = _complex_beta_pair(m1t_pair, m2t)
-    numerator = ((1.0 - vol2) * m1t_pair[0] + vol2 * beta2[0], (1.0 - vol2) * m1t_pair[1] + vol2 * beta2[1])
-    denominator = (1.0 - vol2 + vol2 * beta2[0], vol2 * beta2[1])
-    m_core = _complex_sqrt_pair_no_cache(_complex_div_pair(numerator, denominator))
-    m_core_sq = _complex_mul_pair(m_core, m_core)
-    ratio = _complex_div_pair((m_core_sq[0] - 1.0, m_core_sq[1]), (m_core_sq[0] + 2.0, m_core_sq[1]))
-    backscatter = _complex_abs_square_pair(ratio)
-    backscatter = backscatter * float(_const_segment_e_PI ** 5 / lambda_radar ** 4) * _pow6(d_large)
-    if isinstance(d_g, torch.Tensor):
-        return torch.where(d_g < float(_const_segment_e_R1), 0.0, backscatter)
-    return torch.zeros_like(backscatter) if d_g < float(_const_segment_e_R1) else backscatter
 
 
 def effective_radius_tensor(
@@ -9060,81 +7261,6 @@ def _effective_radius_kernel(
         torch.where(l_qi, re_qi_value, 0.0),
         torch.where(l_qs, re_qs_value, 0.0),
     )
-
-
-def max_hail_diam_tensor(
-    *,
-    rho: torch.Tensor,
-    rg: torch.Tensor,
-    ng: torch.Tensor,
-    ilamg: torch.Tensor,
-    idx: torch.Tensor,
-) -> torch.Tensor:
-    hbins, dhbins = _hail_bins_tensor(rho)
-    density_table = _tensor(_STATIC_GRAUPEL_RHO_G, rho)
-    return _max_hail_diam_compact_active_tensor(
-        rho=rho,
-        rg=rg,
-        ng=ng,
-        ilamg=ilamg,
-        idx=idx,
-        hbins=hbins,
-        dhbins=dhbins,
-        density_table=density_table,
-    )
-
-
-def _max_hail_diam_compact_active_tensor(
-    *,
-    rho: torch.Tensor,
-    rg: torch.Tensor,
-    ng: torch.Tensor,
-    ilamg: torch.Tensor,
-    idx: torch.Tensor,
-    hbins: torch.Tensor,
-    dhbins: torch.Tensor,
-    density_table: torch.Tensor,
-) -> torch.Tensor:
-    """Apply the Fortran eligibility gate before the ordered 50-bin scan."""
-    active, _, _ = _max_hail_terms(rho, rg, ng, ilamg, idx, density_table)
-    active_indices = torch.nonzero(active.reshape(-1), as_tuple=False)[:, 0]
-    rho_flat = rho.reshape(-1)
-    selected_rho = rho_flat.index_select(0, active_indices)
-    selected = _max_hail_diam_full_kernel(selected_rho, rg.reshape(-1).index_select(0, active_indices), ng.reshape(-1).index_select(0, active_indices), ilamg.reshape(-1).index_select(0, active_indices), idx.reshape(-1).index_select(0, active_indices), hbins, dhbins, density_table)
-    return torch.zeros_like(rho_flat).index_copy(0, active_indices, selected).reshape(rho.shape)
-
-
-def _max_hail_terms(rho: torch.Tensor, rg: torch.Tensor, ng: torch.Tensor, ilamg: torch.Tensor, idx: torch.Tensor, density_table: torch.Tensor, _const_segment_g_NRHG=constants.NRHG, _const_segment_g_OGG2=constants.OGG2) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    idx_safe = torch.clamp(idx.to(torch.int64), 1, _const_segment_g_NRHG)
-    density = density_table[idx_safe - 1]
-    active = (rg / rho >= 1e-06) & (density >= 350.0)
-    lamg = 1.0 / torch.where(ilamg > 0.0, ilamg, 1.0)
-    n0_g = ng * float(_const_segment_g_OGG2) * lamg
-    return (active, lamg, n0_g)
-
-
-def _max_hail_diam_full_kernel(rho: torch.Tensor, rg: torch.Tensor, ng: torch.Tensor, ilamg: torch.Tensor, idx: torch.Tensor, hbins: torch.Tensor, dhbins: torch.Tensor, density_table: torch.Tensor, _const_segment_r1_NHBINS=constants.NHBINS, _const_segment_g_MU_G=constants.MU_G, _const_segment_r1_HAIL_CONC_THRESHOLD=constants.HAIL_CONC_THRESHOLD) -> torch.Tensor:
-    active, lamg, n0_g = _max_hail_terms(rho, rg, ng, ilamg, idx, density_table)
-    bin_shape = (1,) * rho.ndim + (_const_segment_r1_NHBINS,)
-    descending_bins = torch.flip(hbins, dims=(0,))
-    descending_widths = torch.flip(dhbins, dims=(0,))
-    bin_values = descending_bins.reshape(bin_shape)
-    bin_weight = 1.0 if float(_const_segment_g_MU_G) == 0.0 else torch.pow(bin_values, float(_const_segment_g_MU_G))
-    increments = n0_g.unsqueeze(-1) * bin_weight * torch.exp(-lamg.unsqueeze(-1) * bin_values) * descending_widths.reshape(bin_shape)
-    cumulative = level_prefix(increments, -1)
-    crossed = active.unsqueeze(-1) & (cumulative > float(_const_segment_r1_HAIL_CONC_THRESHOLD))
-    has_crossing = torch.any(crossed, dim=-1)
-    first_crossing = torch.argmax(crossed.to(torch.int64), dim=-1)
-    gather_index = first_crossing.unsqueeze(-1)
-    sum_nh = torch.gather(cumulative, dim=-1, index=gather_index).squeeze(-1)
-    previous_index = torch.clamp(first_crossing - 1, 0, _const_segment_r1_NHBINS - 1).unsqueeze(-1)
-    sum_t = torch.where(first_crossing > 0, torch.gather(cumulative, dim=-1, index=previous_index).squeeze(-1), 0.0)
-    bin_value = descending_bins[first_crossing]
-    next_bin_value = descending_bins[torch.clamp(first_crossing - 1, 0, _const_segment_r1_NHBINS - 1)]
-    interpolated = bin_value - (sum_nh - float(_const_segment_r1_HAIL_CONC_THRESHOLD)) / _safe_denominator_no_cache(sum_nh - sum_t) * (bin_value - next_bin_value)
-    candidate_hail = torch.where(first_crossing == 0, descending_bins[0], torch.where(next_bin_value > 0.001, interpolated, rho.new_full((), 0.0001)))
-    hail_max = torch.where(has_crossing, candidate_hail, 0.0)
-    return 1000.0 * hail_max
 
 
 def _refresh_thermo_tensor(
@@ -9332,7 +7458,7 @@ def _table_index_0based(index_1based: torch.Tensor | int | np.integer, reference
 
 
 def prepare_torch_tables(tables: Any, reference: torch.Tensor | Mapping[str, torch.Tensor]) -> Any:
-    """Materialize TEMPO lookup tables as torch tensors before compiled runs."""
+    """Materialize TEMPO lookup tables as torch tensors before compiled/timed runs."""
     arrays = getattr(tables, "arrays", None)
     if not isinstance(arrays, Mapping):
         return tables
@@ -9428,16 +7554,6 @@ def _array_cache_identity(array: Any) -> tuple[str, int] | tuple[str, int, int]:
     return ("object", id(array))
 
 
-def _activation_table_array(tables: Any) -> Any:
-    arrays = getattr(tables, "arrays", None)
-    if isinstance(arrays, Mapping) and "tnccn_act" in arrays:
-        return arrays["tnccn_act"]
-    native_array = getattr(tables, "native_array", None)
-    if native_array is not None:
-        return native_array("tnccn_act")
-    raise KeyError("TEMPO activation table tnccn_act is required for Segment O")
-
-
 def _libm_power(values: torch.Tensor, exponent: float) -> torch.Tensor:
     """The source's real power: a tensor exponent reaches libm pow; a Python 2.0 or 3.0 takes torch's multiplication."""
     return working_power(values, values.new_full((), exponent))  # a device fill: no host copy (CUDA Graph capture)
@@ -9447,7 +7563,8 @@ def _libm_square(values: torch.Tensor) -> torch.Tensor:
     """The correctly rounded FP32 square, the bits of ``_libm_power(values, 2.0)``, with one FP64 multiply in
     place of an FP64 pow. A 24-bit significand squared has at most 48 bits, so the FP64 product is exact and its one
     rounding to FP32 is the correctly rounded square; a correctly rounded FP64 pow returns the same exact value.
-    FP64 keeps the libm power: there the product itself is rounded."""
+    The equality with the pow form holds on CPU, eager and compiled. FP64 keeps
+    the libm power: there the product itself is rounded."""
     if values.dtype == torch.float32:
         wide = values.to(torch.float64)
         return (wide * wide).to(torch.float32)
@@ -9461,11 +7578,6 @@ def _square(values: torch.Tensor) -> torch.Tensor:
 def _pow4(values: torch.Tensor) -> torch.Tensor:
     squared = values * values
     return squared * squared
-
-
-def _pow6(values: torch.Tensor) -> torch.Tensor:
-    squared = values * values
-    return squared * squared * squared
 
 
 def _min_first(first: torch.Tensor, second: torch.Tensor) -> torch.Tensor:
@@ -9504,46 +7616,6 @@ def _cloud_table_indices(rc: torch.Tensor, nc: torch.Tensor) -> tuple[torch.Tens
     return idx_c, torch.clamp(idx_n, 1, constants.NBC)
 
 
-def _demott_nucleation(tempc: torch.Tensor, rho: torch.Tensor, nifa: torch.Tensor) -> torch.Tensor:
-    nifa_cc = _max_first(
-        _scalar(0.5, nifa),
-        nifa * _scalar(constants.RHO_NOT0 * 1.0e-6, nifa) / rho,
-    )
-    cold_magnitude = torch.clamp_min(-tempc, _scalar(0.0, tempc))
-    xni = (
-        _scalar(5.94e-5, tempc)
-        * cold_magnitude ** _scalar(3.33, tempc)
-        * nifa_cc ** ((-_scalar(0.0264, tempc) * tempc) + _scalar(0.0033, tempc))
-    )
-    xni = xni * rho / _scalar(constants.RHO_NOT0, rho) * _scalar(1000.0, rho)
-    return torch.clamp_min(xni, _scalar(0.0, xni))
-
-
-def _koop_nucleation(temp: torch.Tensor, satw: torch.Tensor, naero: torch.Tensor, dt: float) -> torch.Tensor:
-    mu_diff = (
-        _scalar(210368.0, temp)
-        + _scalar(131.438, temp) * temp
-        - _scalar(3.32373e6, temp) / temp
-        - _scalar(41729.1, temp) * torch.log(temp)
-    )
-    a_w_i = torch.exp(mu_diff / (_scalar(constants.R_UNI, temp) * temp))
-    delta_aw = satw - a_w_i
-    log_j_rate = (
-        -_scalar(906.7, temp)
-        + _scalar(8502.0, temp) * delta_aw
-        - _scalar(26924.0, temp) * delta_aw * delta_aw
-        + _scalar(29180.0, temp) * delta_aw * delta_aw * delta_aw
-    )
-    log_j_rate = _min_first(_scalar(20.0, log_j_rate), log_j_rate)
-    j_rate = torch.pow(_scalar(10.0, temp), log_j_rate)
-    prob_h = _min_first(
-        _scalar(1.0, j_rate),
-        1.0 - torch.exp(-j_rate * _scalar(constants.AR_VOLUME * dt, temp)),
-    )
-    xni = torch.where(prob_h > 0.0, _min_first(_scalar(1000.0e3, prob_h), prob_h * naero), 0.0)
-    return torch.clamp_min(xni, _scalar(0.0, xni))
-
-
 def _fortran_nint_tensor(value: torch.Tensor) -> torch.Tensor:
     return torch.where(
         value >= 0.0,
@@ -9573,7 +7645,7 @@ def _tiny_value(reference: torch.Tensor) -> float:
     """The divide/log guard: 1e-300 in float64 (unchanged), the smallest normal number otherwise.
 
     1e-300 rounds to 0 in float32, so the guard vanished and masked lanes computed 0/0, whose backward
-    turned every parameter gradient into NaN.
+    turned every parameter gradient into NaN (modelTuning reverse checks, 2026-10-28).
     """
     return 1.0e-300 if reference.dtype == torch.float64 else float(torch.finfo(reference.dtype).tiny)
 
@@ -9589,59 +7661,6 @@ def _safe_denominator_no_cache(values: torch.Tensor) -> torch.Tensor:
     tiny = _tiny_value(values)
     tiny_with_sign = torch.where(values < 0.0, -tiny, tiny)
     return torch.where(torch.abs(values) > tiny, values, tiny_with_sign)
-
-
-def _complex_mul_pair(
-    first: tuple[Any, Any],
-    second: tuple[Any, Any],
-) -> tuple[Any, Any]:
-    return (
-        first[0] * second[0] - first[1] * second[1],
-        first[0] * second[1] + first[1] * second[0],
-    )
-
-
-def _complex_div_pair(
-    numerator: tuple[Any, Any],
-    denominator: tuple[Any, Any],
-) -> tuple[Any, Any]:
-    denom = denominator[0] * denominator[0] + denominator[1] * denominator[1]
-    return (
-        (numerator[0] * denominator[0] + numerator[1] * denominator[1]) / denom,
-        (numerator[1] * denominator[0] - numerator[0] * denominator[1]) / denom,
-    )
-
-
-def _complex_log_pair(values: tuple[torch.Tensor, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
-    return (
-        0.5 * torch.log(values[0] * values[0] + values[1] * values[1]),
-        torch.atan2(values[1], values[0]),
-    )
-
-
-def _complex_sqrt_pair_no_cache(values: tuple[torch.Tensor, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
-    magnitude = torch.hypot(values[0], values[1])
-    real = torch.sqrt(torch.clamp_min(0.5 * (magnitude + values[0]), 0.0))
-    imag_abs = torch.sqrt(torch.clamp_min(0.5 * (magnitude - values[0]), 0.0))
-    imag = torch.where(values[1] < 0.0, -imag_abs, imag_abs)
-    return real, imag
-
-
-def _complex_abs_square_pair(values: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
-    return values[0] * values[0] + values[1] * values[1]
-
-
-def _complex_beta_pair(
-    m1: tuple[torch.Tensor, torch.Tensor],
-    m2: tuple[Any, Any],
-) -> tuple[torch.Tensor, torch.Tensor]:
-    m2_minus_m1 = (m2[0] - m1[0], m2[1] - m1[1])
-    m2_over_delta = _complex_div_pair(m2, m2_minus_m1)
-    m2_over_m1 = _complex_div_pair(m2, m1)
-    log_term = _complex_log_pair(m2_over_m1)
-    inner = _complex_mul_pair(m2_over_delta, log_term)
-    inner = (inner[0] - 1.0, inner[1])
-    return _complex_mul_pair(_complex_div_pair((2.0 * m1[0], 2.0 * m1[1]), m2_minus_m1), inner)
 
 
 def _column_activity(mask: torch.Tensor) -> torch.Tensor:
@@ -9679,19 +7698,14 @@ def get_nuc(nc: torch.Tensor) -> torch.Tensor:
 def _initial_cloud_number(
     *,
     rho: torch.Tensor,
-    nc1d: torch.Tensor | None,
-    land: torch.Tensor | None,
     shape: tuple[int, int],
     nt_c_scale: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """The single-moment constant cloud number (``ncsave``), times ``nt_c_scale`` when given; with a
-    prognostic ``nc1d``, zeros and no constant (the scale has no use there)."""
-    if nc1d is not None:
-        return torch.zeros(shape, **_factory(rho)), None
-    nc = get_constant_cloud_number(shape=shape, reference=rho, land=land)
+) -> torch.Tensor:
+    """The single-moment constant cloud number (``ncsave``), times ``nt_c_scale`` when given."""
+    nc = get_constant_cloud_number(shape=shape, reference=rho)
     if nt_c_scale is not None:
         nc = nc * nt_c_scale
-    return nc, nc
+    return nc
 
 
 def _segment_c_result(
@@ -9928,31 +7942,6 @@ def _segment_p1_result(
     )
 
 
-def _segment_p2_result(
-    state: Mapping[str, torch.Tensor] | TorchSegmentP2Result,
-    *,
-    dt: float | None,
-    is_first_step: bool | None,
-    tables: Any | None,
-    turn_off_micro: bool,
-    cloud_condensation: bool,
-    semi_sedi_flag: bool,
-    max_sedimentation_substeps: int | None,
-) -> TorchSegmentP2Result:
-    if isinstance(state, TorchSegmentP2Result):
-        return state
-    return run_p2(
-        state,
-        dt=dt,
-        is_first_step=is_first_step,
-        tables=tables,
-        turn_off_micro=turn_off_micro,
-        cloud_condensation=cloud_condensation,
-        semi_sedi_flag=semi_sedi_flag,
-        max_sedimentation_substeps=max_sedimentation_substeps,
-    )
-
-
 def _segment_p3_result(
     state: Mapping[str, torch.Tensor] | TorchSegmentP3Result,
     *,
@@ -9986,19 +7975,17 @@ def _segment_p4_result(
     tables: Any | None,
     turn_off_micro: bool,
     cloud_condensation: bool,
-    semi_sedi_flag: bool,
     max_sedimentation_substeps: int | None,
 ) -> TorchSegmentP4Result:
     if isinstance(state, TorchSegmentP4Result):
         return state
-    return run_p4(
+    return run_p2_p4(
         state,
         dt=dt,
         is_first_step=is_first_step,
         tables=tables,
         turn_off_micro=turn_off_micro,
         cloud_condensation=cloud_condensation,
-        semi_sedi_flag=semi_sedi_flag,
         max_sedimentation_substeps=max_sedimentation_substeps,
     )
 
@@ -10065,7 +8052,6 @@ def _segment_r1_result(
     cloud_condensation: bool,
     semi_sedi_flag: bool,
     max_sedimentation_substeps: int | None,
-    max_hail_diameter_flag: bool = True,
 ) -> TorchSegmentR1Result:
     if isinstance(state, TorchSegmentR1Result):
         return state
@@ -10077,8 +8063,6 @@ def _segment_r1_result(
         turn_off_micro=turn_off_micro,
         cloud_condensation=cloud_condensation,
         semi_sedi_flag=semi_sedi_flag,
-        refl10cm_from_melting=False,
-        max_hail_diameter_flag=max_hail_diameter_flag,
         max_sedimentation_substeps=max_sedimentation_substeps,
     )
 
@@ -10092,9 +8076,7 @@ def _segment_r2_result(
     turn_off_micro: bool,
     cloud_condensation: bool,
     semi_sedi_flag: bool,
-    refl10cm_from_melting: bool | torch.Tensor,
     max_sedimentation_substeps: int | None,
-    max_hail_diameter_flag: bool = True,
 ) -> TorchSegmentR2Result:
     if isinstance(state, TorchSegmentR2Result):
         return state
@@ -10106,8 +8088,6 @@ def _segment_r2_result(
         turn_off_micro=turn_off_micro,
         cloud_condensation=cloud_condensation,
         semi_sedi_flag=semi_sedi_flag,
-        refl10cm_from_melting=refl10cm_from_melting,
-        max_hail_diameter_flag=max_hail_diameter_flag,
         max_sedimentation_substeps=max_sedimentation_substeps,
     )
 
@@ -10118,22 +8098,6 @@ def _segment_o_workspace_from_p5(workspace: TorchSegmentP5Workspace) -> TorchSeg
     if isinstance(workspace.base, TorchSegmentP4Workspace):
         return workspace.base.base.base
     return workspace.base.base.base
-
-
-def _segment_d_workspace_from_o(workspace: TorchSegmentOWorkspace) -> TorchSegmentDWorkspace:
-    n_workspace = workspace.base
-    if n_workspace is None:
-        raise ValueError("Segment O upstream workspace chain has been compacted")
-    m_workspace = n_workspace.base
-    l_workspace = m_workspace.base
-    k_workspace = l_workspace.base
-    j_workspace = k_workspace.base
-    i_workspace = j_workspace.base
-    h_workspace = i_workspace.base
-    g_workspace = h_workspace.base
-    f_workspace = g_workspace.base
-    e_workspace = f_workspace.base
-    return e_workspace.base
 
 
 def _segment_g_workspace_from_p5_workspace(workspace: TorchSegmentP5Workspace) -> TorchSegmentGWorkspace:
@@ -10222,77 +8186,6 @@ def _validate_state(state: Mapping[str, torch.Tensor], fields: tuple[str, ...], 
     return int(shape[0]), int(shape[1])
 
 
-def _optional_profile(
-    segment_id: str,
-    label: str,
-    explicit: torch.Tensor | None,
-    state: Mapping[str, torch.Tensor],
-    aliases: tuple[str, ...],
-    shape: tuple[int, int],
-) -> torch.Tensor | None:
-    values, _ = _optional_profile_with_key(segment_id, label, explicit, state, aliases, shape)
-    return values
-
-
-def _optional_profile_with_key(
-    segment_id: str,
-    label: str,
-    explicit: torch.Tensor | None,
-    state: Mapping[str, torch.Tensor],
-    aliases: tuple[str, ...],
-    shape: tuple[int, int],
-) -> tuple[torch.Tensor | None, str | None]:
-    values = explicit
-    key = None
-    if values is None:
-        for alias in aliases:
-            if alias in state:
-                values = state[alias]
-                key = alias
-                break
-    if values is None:
-        return None, None
-    if values.ndim != 2:
-        raise ValueError(f"Segment {segment_id} {label} must have shape [ncol,nz]")
-    if values.dtype not in WORKING_DTYPES:
-        raise TypeError(f"Segment {segment_id} {label} must be torch.float32 or torch.float64, got {values.dtype}")
-    if tuple(values.shape) != shape:
-        raise ValueError(f"Segment {segment_id} {label} shape {tuple(values.shape)} differs from {shape}")
-    return values, key
-
-
-def _optional_input_profile_tensor(
-    state: Mapping[str, torch.Tensor],
-    aliases: tuple[str, ...],
-    fallback: torch.Tensor | None,
-) -> torch.Tensor | None:
-    for alias in aliases:
-        if alias in state:
-            return state[alias]
-    return fallback
-
-
-def _final_optional_aerosol_tensor(
-    *,
-    state: Mapping[str, torch.Tensor],
-    aliases: tuple[str, ...],
-    base: torch.Tensor | None,
-    tendency: torch.Tensor,
-    default: np.float64,
-    dt: float,
-) -> torch.Tensor | None:
-    values: torch.Tensor | None = None
-    for alias in aliases:
-        if alias in state:
-            values = state[alias]
-            break
-    if values is None:
-        values = base
-    if values is None:
-        return None
-    return torch.clamp(values + tendency * _scalar(dt, tendency), min=float(default), max=float(constants.AERO_MAX))
-
-
 def _final_snow_moments_tensor(
     *,
     rs: torch.Tensor,
@@ -10334,12 +8227,10 @@ def _compute_final_snow_moments_kernel(
     rs = torch.where(l_qs, rs, torch.ones_like(rs))
     tc = torch.minimum(temp.new_full((), -0.1), temp - _t0)
     smob = rs * _oams
-    if abs(_bm_s - 2.0) < 0.001:
-        a_value = working_power(10.0, _snow_poly(snow_a, tc, _bm_s))
-        b_value = _snow_poly(snow_b, tc, _bm_s)
-        smo2 = working_power(smob / a_value, 1.0 / b_value)
-    else:
-        smo2 = smob
+    # bm_s is 2 (a TEMPO parameter): Fortran's snow_moments takes this branch.
+    a_value = working_power(10.0, _snow_poly(snow_a, tc, _bm_s))
+    b_value = _snow_poly(snow_b, tc, _bm_s)
+    smo2 = working_power(smob / a_value, 1.0 / b_value)
     smoc = working_power(10.0, _snow_poly(snow_a, tc, _cse0)) * working_power(
         smo2, _snow_poly(snow_b, tc, _cse0)
     )
@@ -10353,43 +8244,6 @@ def _compute_final_snow_moments_kernel(
         torch.where(l_qs, smoc, zero),
         torch.where(l_qs, smoz, zero),
     )
-
-
-def _init_aerosol_profile(dz: torch.Tensor, *, n0: np.float64, n1: np.float64) -> torch.Tensor:
-    if dz.ndim != 2:
-        raise ValueError("Segment D dz1d must have shape [ncol,nz]")
-    if dz.dtype not in WORKING_DTYPES:
-        raise TypeError(f"Segment D dz1d must be float32 or float64, got {dz.dtype}")
-    if dz.shape[1] < 2:
-        raise ValueError("Segment D aerosol initialization requires at least two vertical levels")
-    n0_value = float(n0)
-    n1_value = float(n1)
-    return _init_aerosol_profile_kernel(dz, n0_value, n1_value, -math.log(n1_value / n0_value))
-
-
-def _init_aerosol_profile_kernel(
-    dz: torch.Tensor,
-    n0: float,
-    n1: float,
-    log_ratio: float,
-) -> torch.Tensor:
-    hgt = _prepend_zero_column_no_check(level_prefix(dz[:, 1:], 1))
-    h_01 = torch.where(
-        hgt[:, 0] <= 1000.0,
-        0.8,
-        torch.where(
-            hgt[:, 0] >= 2500.0,
-            0.01,
-            0.8 * torch.cos(hgt[:, 0] * 0.001 - 1.0),
-        ),
-    )
-    decay = log_ratio / h_01
-    profile = n1 + n0 * torch.exp(-((hgt - hgt[:, :1]) / 1000.0) * decay[:, None])
-    first = n1 + n0 * torch.exp(-((hgt[:, 1] - hgt[:, 0]) / 1000.0) * decay)
-    result = profile.new_empty(profile.shape)
-    result[:, 0] = first
-    result[:, 1:] = profile[:, 1:]
-    return result
 
 
 def _snow_poly(coefficients: torch.Tensor, tc: torch.Tensor, shape: torch.Tensor) -> torch.Tensor:
@@ -10416,11 +8270,6 @@ def _take(values: np.ndarray, index_1based: torch.Tensor, reference: torch.Tenso
     return table[index_1based.to(torch.int64) - 1]
 
 
-def _hail_bins_tensor(reference: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    bins, widths = _STATIC_HAIL_BINS
-    return _tensor(bins, reference), _tensor(widths, reference)
-
-
 def _driver_diagnostic_copyback_tensor(
     workspace: TorchSegmentR2Workspace,
     re_cloud: torch.Tensor | None,
@@ -10443,19 +8292,7 @@ def _driver_diagnostic_copyback_tensor(
         "graupel_med_vol_diam": r1_workspace.graupel_med_vol_diam,
         **({} if re_cloud is None else {"re_cloud": re_cloud, "re_ice": re_ice, "re_snow": re_snow}),
         **({} if workspace.refl10cm is None else {"refl10cm": workspace.refl10cm}),
-        "max_hail_diameter_sfc": r1_workspace.max_hail_diameter[:, 0],
-        "max_hail_diameter_column": torch.max(r1_workspace.max_hail_diameter, dim=1).values,
     }
-
-
-def _copy_tensor(values: torch.Tensor) -> torch.Tensor:
-    return values.clone()
-
-
-def _tensor_mapping(values: Mapping[str, torch.Tensor], *, copy: bool) -> dict[str, torch.Tensor]:
-    if copy:
-        return {name: _copy_tensor(tensor) for name, tensor in values.items()}
-    return dict(values)
 
 
 def _factory(reference: torch.Tensor) -> dict[str, Any]:
@@ -10653,9 +8490,7 @@ __all__ = [
     "run_n",
     "run_o",
     "run_p1",
-    "run_p2",
     "run_p3",
-    "run_p4",
     "run_p5",
     "run_q",
     "run_r1",

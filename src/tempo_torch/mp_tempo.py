@@ -28,7 +28,7 @@ Per call (``mp_tempo.F90:430-575``):
 The TEMPO import-time configuration must be what ``mp_tempo_init`` sets up: the
 CCPP host constants (``TEMPO_TORCH_HOST_CONSTANTS=ufs_physcons``) and
 ``tempo_init(hailaware_flag=.false.)`` (``TEMPO_TORCH_HAIL_AWARE_INIT=0``), see
-``host_constants.py``; the entry raises otherwise. Semi-Lagrangian
+``segments/_host_constants.py``; the entry raises otherwise. Semi-Lagrangian
 sedimentation follows the Fortran operation order.
 
 The sedimentation loops use the static substep bound from ``min_layer_depth``,
@@ -163,7 +163,7 @@ def mp_tempo_init(*, spechum: torch.Tensor, tables: torch_native.TorchFrozenTabl
     """``mp_tempo_init`` without aerosols, using prepared frozen coefficients.
 
     Host constants and their derived coefficients use the existing import-time
-    UFS profile. Load and check tables outside numerics, then pass their
+    UFS profile. Load and authenticate tables outside numerics, then pass their
     device tensors here. The non-aerosol source only changes specific humidity;
     its local density/height scratch has no copyback. MPAS reprojects Statein
     after physics_init, so this transient result must not modify native tracers.
@@ -409,13 +409,8 @@ def _mp_tempo_run(
             state,
             dt=dt,
             is_first_step=itimestep == 1,
-            use_temperature=True,
             tables=prepared_tables,
             semi_sedi_flag=bool(semi_sedi),
-            refl10cm_from_melting=False,
-            # MpTempoResult carries no hail field; skipping the unread diagnostic
-            # removes its torch.nonzero host sync and graph-capture break.
-            max_hail_diameter_flag=False,
             min_layer_depth=float(min_layer_depth),
             max_sedimentation_fall_speed=float(max_sedimentation_fall_speed),
             max_snow_sedimentation_fall_speed=(None if max_snow_sedimentation_fall_speed is None
@@ -444,7 +439,7 @@ def _mp_tempo_run(
             + torch.clamp_min(rain_p, 0.0)
         ) / 1000.0
         frozen_fraction = diags["frozen_fraction"].reshape(-1)
-        # Plain lookups, not dict.get: compile-reachable code keeps no .get calls.
+        # Plain lookups, not dict.get: compile-reachable code keeps no .get calls (structural ratchet).
         refl_core = diags["refl10cm"] if "refl10cm" in diags else None
         step_diagnostics = result.workspace.diagnostics
         if torch_native.SEDIMENTATION_SUBSTEP_OVERFLOW in step_diagnostics:
