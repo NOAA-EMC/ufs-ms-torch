@@ -76,6 +76,35 @@ the folder:
 
 The GFS v17 target configuration sets all five.
 
+### Supported physics options
+
+The model implements one option set, the GFS v17 target configuration in the
+`input.nml` of the cases in [`cases/`](cases/). Setup refuses other values with an
+error that names the option, before any step runs. Start a new run folder from those
+namelists. The options that most often differ in other run folders:
+
+| Option (`gfs_physics_nml`) | Accepted |
+|---|---|
+| `imp_physics`, `satmedmf`, `imfdeepcnv`, `imfshalcnv` | 88 (TEMPO), `.true.`, 2, 2 |
+| `lsm` | 2 (Noah-MP) |
+| Noah-MP: `iopt_dveg`, `iopt_crs`, `iopt_btr`, `iopt_run`, `iopt_sfc`, `iopt_frz`, `iopt_inf`, `iopt_rad`, `iopt_alb`, `iopt_snf`, `iopt_tbot`, `iopt_stc`, `iopt_trs`, `iopt_diag` | 4, 2, 1, 1, 3 or 4, 1, 1, 3, 1, 4, 2, 3, 2, 2 |
+| `ialb`, `iems` | 2, 2 |
+| `nstf_name` | 2, 1, 0, 0, 0 |
+| `rrtmgp_sw_phys_blksz`, `rrtmgp_lw_phys_blksz` | 1, 1 |
+| `sw_file_clouds` | `rrtmgp-cloud-optics-coeffs-reordered-sw.nc` or `rrtmgp-cloud-optics-coeffs-sw.nc` (the reordered table under either name) |
+| Gravity-wave drag | `gwd_opt` = 2 or 22 with `do_gwd_opt_psl = .true.`, and either UGWP v1 with the GSL drag suite (`do_ugwp_v1`, any of `do_gsl_drag_ls_bl/ss/tofd`) or UGWP v0 with PSL small-scale and form drag (`do_ugwp_v0`, `do_gsl_drag_ls_bl = .false.`). `gwd_opt = 3` is not implemented. |
+| `ldiag_ugwp` | `.false.` |
+| `fhzero_array`, `fhzero` | one bucket length for the whole forecast: `fhzero_array` when its first entry is positive, else `fhzero` |
+
+In `namelist.atmosphere`, `config_len_disp` may be left unset: the model then uses
+the `nominalMinDc` of the initial conditions, as MPAS does.
+
+The initial conditions must hold the surface and orographic drag fields that
+[mpas-init](https://github.com/IC-Weather/mpas-init) writes (`ufs_sfc_*`, `gwd_*`, and the
+small-scale `var2dss`, `oa*ss`, `ol*ss`), and no tracer may be negative beyond roundoff.
+A plain `init_atmosphere` file lacks those fields, and its water vapour can hold small
+negative values.
+
 The forecast writes `history.<time>.nc` with the prognostic fields and
 `diag.<time>.nc` with surface diagnostics at each output time, with the cells
 and edges in MPAS mesh order. Options: `--device cuda`, `--dtype f32`,

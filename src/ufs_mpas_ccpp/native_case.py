@@ -34,6 +34,7 @@ import torch
 from gfs_surface_layer_torch.driver import fpvs_table_like
 from mpas_pytorch import atmosphere_model
 from mpas_pytorch.ic_loader import load_config_from_namelist, load_initial_state
+from mpas_pytorch.initialization import resolve_len_disp
 from mpas_pytorch.state import mark_complete_step_boundary
 from netCDF4 import Dataset
 from noahmp_land_surface_torch.tables import (
@@ -144,6 +145,26 @@ def load_active_config(
     config["physical_constants_profile"] = "ufs"
     (output / "active-config.json").write_text(json.dumps(config, indent=2) + "\n")
     return config
+
+
+def bucket_hours(physics_nml) -> float:
+    """The hours between bucket resets, as ``set_fhzero_loop`` of the UFS atmosphere sets ``fhzero``.
+
+    A positive first ``fhzero_array`` entry selects the array, and f90nml gives a single value as a scalar.
+    Otherwise ``fhzero`` holds. Positive entries that differ would change the bucket during the forecast.
+    """
+    array = physics_nml.get("fhzero_array", ())
+    array = [v for v in (array if isinstance(array, (list, tuple)) else [array]) if v is not None]
+    if array and float(array[0]) > 0.0:
+        lengths = {float(v) for v in array if float(v) > 0.0}
+        if len(lengths) > 1:
+            raise NotImplementedError("fhzero_array: a bucket length that changes during the forecast is not ported")
+        hours = lengths.pop()
+    else:
+        hours = float(physics_nml.get("fhzero", 0.0))
+    if not hours > 0.0:
+        raise ValueError("input.nml must set a positive fhzero or fhzero_array")
+    return hours
 
 
 def load_soil_parameters(table: Path) -> SoilParameters:
@@ -423,6 +444,12 @@ def build_native_case(
     config = load_active_config(run_dir, output, require_dt=None)
     with Dataset(ic) as d:
         start = datetime.strptime(d.config_start_time, "%Y-%m-%d_%H:%M:%S")
+        if config["config_len_disp"] <= 0.0:
+            # MPAS then uses the input's nominalMinDc. Resolve it here once, so the step reads a number.
+            length = resolve_len_disp(
+                config_len_disp=float(config["config_len_disp"]),
+                nominal_min_dc=float(d["nominalMinDc"][...]) if "nominalMinDc" in d.variables else None)
+            config.update({name: length for name in ("config_len_disp", "len_disp") if name in config})
     if start != datetime.strptime(config["config_start_time"], "%Y-%m-%d_%H:%M:%S"):
         raise ValueError("initial-condition valid time differs from the configured start time")
     identity = {}
@@ -539,7 +566,7 @@ def build_native_case(
         diagnostic_indices.ndtend,
         physics_controls.nphy_f2d,
     )
-    fhzero = physics_nml["fhzero_array"][0]
+    fhzero = bucket_hours(physics_nml)
     radiation_reset = dict(
         fhzero=fhzero,
         fhswr=radiation_config.fhswr,

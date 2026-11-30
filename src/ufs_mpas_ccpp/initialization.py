@@ -546,17 +546,19 @@ def prepare_radiation_config(physics_namelist: Mapping[str, Any], *,
         raise TypeError("radiation setup requires static active_gases")
     if value("ngases",-999) != 6 or gases != "h2o_co2_o3_n2o_ch4_o2":
         raise NotImplementedError("radiation setup requires the selected six gases")
+    # The tables are read from TABLE_FILES and checked by SHA256; these names only select them. The shortwave
+    # cloud table is the reordered file, which UFS run folders name either way.
     for name, selected in {
-        "lw_file_gas":"rrtmgp-data-lw-g128-210809.nc",
-        "sw_file_gas":"rrtmgp-data-sw-g112-210809.nc",
-        "lw_file_clouds":"rrtmgp-cloud-optics-coeffs-lw.nc",
-        "sw_file_clouds":"rrtmgp-cloud-optics-coeffs-sw.nc",
+        "lw_file_gas":("rrtmgp-data-lw-g128-210809.nc",),
+        "sw_file_gas":("rrtmgp-data-sw-g112-210809.nc",),
+        "lw_file_clouds":("rrtmgp-cloud-optics-coeffs-lw.nc",),
+        "sw_file_clouds":("rrtmgp-cloud-optics-coeffs-reordered-sw.nc", "rrtmgp-cloud-optics-coeffs-sw.nc"),
     }.items():
         filename = physics_namelist.get(name,"")
         if type(filename) is not str:
             raise TypeError(f"radiation setup requires static {name}")
-        if filename != selected:
-            raise NotImplementedError(f"radiation setup requires selected {name}")
+        if filename not in selected:
+            raise NotImplementedError(f"radiation setup requires selected {name}: {' or '.join(selected)}")
     r1, slag, sdec, cdec = _solar_state(jdat,con_pi=UFS_CONSTANTS.PI,device=jdat.device)
     config = RadiationConfig(
         imp_physics=88,ntcw=2,ntiw=4,ntrw=3,ntsw=5,ntgl=6,ntinc=7,ntoz=10,ntrac=10,
@@ -666,6 +668,8 @@ def prepare_gwd_controls(physics_namelist: Mapping[str, Any],
             "do_ugwp_v1", "do_ugwp_v1_orog_only", "do_ugwp_v1_w_gsldrag", "do_ngw_ec"))
         or value("spp_gwd",0) != 0):
         raise NotImplementedError("GWD setup requires deterministic UGWP-v0 and PSL SS/TOFD")
+    if flags["ldiag_ugwp"]:
+        raise NotImplementedError("GWD setup: the ldiag_ugwp diagnostics are not ported; set ldiag_ugwp = .false.")
     for name, default, selected in (
         ("knob_ugwp_solver",1,2), ("knob_ugwp_doaxyz",1,1), ("knob_ugwp_doheat",1,1),
         ("knob_ugwp_dokdis",0,1), ("knob_ugwp_ndx4lh",2,1),

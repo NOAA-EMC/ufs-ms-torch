@@ -69,3 +69,24 @@ def test_rrtmgp_tables_come_from_rrtmgp_then_the_folder_then_the_environment(tmp
     assert native_case.rrtmgp_table_dir(tmp_path) == tmp_path
     (tmp_path / "rrtmgp").mkdir()
     assert native_case.rrtmgp_table_dir(tmp_path) == tmp_path / "rrtmgp"
+
+
+@pytest.mark.parametrize("entries, hours", [
+    ({"fhzero": 1.0, "fhzero_array": [1.0, 0.0]}, 1.0),
+    ({"fhzero": 6.0, "fhzero_array": [3.0, 3.0]}, 3.0),
+    ({"fhzero": 6.0, "fhzero_array": 3.0}, 3.0),  # f90nml reads one value as a scalar
+    ({"fhzero": 6.0}, 6.0),
+    ({"fhzero": 6.0, "fhzero_array": [0.0, 0.0]}, 6.0),
+])
+def test_bucket_length_follows_the_ufs_atmosphere(entries, hours):
+    assert native_case.bucket_hours(entries) == hours
+
+
+@pytest.mark.parametrize("entries, error", [
+    ({"fhzero": 6.0, "fhzero_array": [3.0, 6.0]}, NotImplementedError),
+    ({"fhzero_array": [0.0, 0.0]}, ValueError),
+    ({}, ValueError),
+])
+def test_unsupported_bucket_length_is_refused(entries, error):
+    with pytest.raises(error, match="fhzero"):
+        native_case.bucket_hours(entries)
