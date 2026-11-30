@@ -49,7 +49,7 @@ role = "freeze_water_data_tempo_v3"
 url = "https://noaa-ufs-regtests-pds.s3.amazonaws.com/input-data-20260621/FV3_input_data_TEMPO/freeze_water_data_tempo_v3"
 
 [[file]]
-path = "gfs.20240521.00Z.x1.1024002.full-tracer.surface-v8-gwd.runtime.nc"
+path = "gfs.20240521.00Z.x1.1024002.init.nc"
 bytes = 4523398524
 sha256 = "caa3e2ddc6066fcfbcbc160e6451b1640f2aa9ce9c8b6f28752e95e732754047"
 role = "initial conditions"
@@ -70,8 +70,8 @@ url = "https://noaa-nws-global-pds.s3.amazonaws.com/fix/am/20220805/ozprdlos_201
 
 [[file]]
 path = "input.nml"
-bytes = 5434
-sha256 = "f18fe04b166f6cf06590767a2b60ab40a844191a8de79b52c2ab7798f18603dc"
+bytes = 5348
+sha256 = "2ee209445188bc2587d2ba20c664735d1827d50e7a60ffbc6f5b1399c2656b2c"
 role = "input.nml"
 local = "x1.1024002-2024052100/input.nml"
 

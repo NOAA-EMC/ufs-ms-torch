@@ -203,26 +203,14 @@ def _checkpoint_context_for_policy(
     Numerical expressions and checkpoint boundaries are identical in both cases.
     """
     from .compile_utils import compile_enabled
-    from .dyn_tend import (
-        _DYNAMICS_TENDENCY_AD_COMPILE_PLAN,
-        use_dynamics_tendency_ad_compile_plan,
-    )
     from .stencil_ops import (
         _STENCIL_COMPILE_POLICY,
         use_prepared_stencil_compile_policy,
     )
 
-    ad_mode = str(config.get("config_dynamics_tendency_ad_compile_plan", "auto"))
-    ad_mode = ad_mode.strip().lower().replace("-", "_")
-    compiled = compile_enabled(dict(config)) or ad_mode in {
-        "compiled_adjoint",
-        "compiled_islands",
-    }
-    plan = _DYNAMICS_TENDENCY_AD_COMPILE_PLAN.get()
+    compiled = compile_enabled(dict(config))
     stencil_policy = _STENCIL_COMPILE_POLICY.get()
     exchanger = config.get("_halo_exchanger")
-    if plan is None and exchanger is None:
-        return None if compiled else _SAVE_NOTHING_CONTEXT
 
     class _WithPlan:
         """Policy scope around a checkpoint context; it can be entered again.
@@ -240,8 +228,7 @@ def _checkpoint_context_for_policy(
         def __enter__(self) -> None:
             stack = ExitStack()
             try:
-                if plan is not None:
-                    stack.enter_context(use_dynamics_tendency_ad_compile_plan(plan))
+                if stencil_policy is not None:
                     stack.enter_context(
                         use_prepared_stencil_compile_policy(stencil_policy)
                     )
@@ -640,7 +627,7 @@ def _runner_owned_large_step_recovery_recovery_plan(
     store: DycoreStaticPayloads,
     **plan_kwargs: Any,
 ) -> Any:
-    """Build or reuse the exact large-step-recovery recovery plan at the runner boundary."""
+    """Build or reuse the exact large-step recovery plan at the runner boundary."""
     from mpas_pytorch.dynamics.recover_large_step import (
         build_large_step_recovery_recovery_plan,
         large_step_recovery_recovery_plan_owner_key,
@@ -735,49 +722,6 @@ MESH_AUTHORITATIVE_KEYS = frozenset(
     }
 )
 
-# Mesh keys whose values are tied to connectivity edge ordering. When the state
-# connectivity is stale/inconsistent, these must come from the same ordering
-# source as cellsOnEdge/edgesOnCell.
-MESH_EDGE_ORDER_KEYS = frozenset(
-    {
-        "cellsOnEdge",
-        "edgesOnCell",
-        "verticesOnCell",
-        "cellsOnCell",
-        "verticesOnEdge",
-        "edgesOnVertex",
-        "cellsOnVertex",
-        "edgesOnEdge",
-        "nEdgesOnCell",
-        "nEdgesOnEdge",
-        "advCellsForEdge",
-        "nAdvCellsForEdge",
-        "dvEdge",
-        "dcEdge",
-        "invDcEdge",
-        "invDvEdge",
-        "fEdge",
-        "latEdge",
-        "angleEdge",
-        "weightsOnEdge",
-        "kiteAreasOnVertex",
-        "meshScalingDel2",
-        "meshScalingDel4",
-        "zxu",
-        "zb",
-        "zb3",
-        "zb_cell",
-        "zb3_cell",
-        "deriv_two",
-        "defc_a",
-        "defc_b",
-        "adv_coefs",
-        "adv_coefs_3rd",
-        "edgesOnCell_sign",
-        "edgesOnVertex_sign",
-    }
-)
-
 
 def _is_edge_sized_tensor(value: Any, nEdges: int) -> bool:
     """Return True when value is an edge-indexed tensor under MPAS conventions."""
@@ -846,89 +790,6 @@ def _detect_edge_ordering_mismatch(
             return True
 
     return False
-
-
-def _ru_connectivity_residual(
-    state_dict: dict[str, Any],
-    cells_on_edge: torch.Tensor,
-) -> float | None:
-    """Mean absolute residual for ru ~= 0.5*(rho_zz(c1)+rho_zz(c2))*u.
-
-    This is used to infer which connectivity ordering is consistent with the
-    prognostic fields loaded in state_dict.
-    """
-    required = ("u", "ru", "rho_zz", "nCells", "nEdges")
-    if any(k not in state_dict for k in required):
-        return None
-
-    u = state_dict["u"]
-    ru = state_dict["ru"]
-    rho_zz = state_dict["rho_zz"]
-    if not all(isinstance(v, torch.Tensor) for v in (u, ru, rho_zz, cells_on_edge)):
-        return None
-    if u.ndim != 2 or ru.ndim != 2 or rho_zz.ndim != 2:
-        return None
-    if cells_on_edge.ndim != 2 or cells_on_edge.shape[1] < 2:
-        return None
-
-    nCells = _get_int_from_dict(state_dict, "nCells", 0)
-    nEdges = _get_int_from_dict(state_dict, "nEdges", 0)
-    if nCells <= 0 or nEdges <= 0:
-        return None
-
-    edge_count = min(nEdges, u.shape[0], ru.shape[0], cells_on_edge.shape[0])
-    if edge_count <= 0:
-        return None
-    level_count = min(u.shape[1], ru.shape[1], rho_zz.shape[1])
-    if level_count <= 0:
-        return None
-
-    coe = cells_on_edge[:edge_count, :2]
-    c1 = coe[:, 0] - 1
-    c2 = coe[:, 1] - 1
-    interior_mask = (c1 >= 0) & (c1 < nCells) & (c2 >= 0) & (c2 < nCells)
-    valid_count = int(torch.count_nonzero(interior_mask).detach().cpu())
-    if valid_count == 0:
-        return None
-
-    max_cell_idx = max(0, nCells - 1)
-    c1_safe, c2_safe = c1.clamp(0, max_cell_idx), c2.clamp(0, max_cell_idx)
-    u_sel = u[:edge_count, :level_count]
-    ru_sel = ru[:edge_count, :level_count]
-    rho_sel = rho_zz[:nCells, :level_count]
-    rho_sum = rho_sel[c1_safe] + rho_sel[c2_safe]
-    ru_pred = 0.5 * rho_sum * u_sel
-    residual_sum = torch.sum(
-        torch.abs(ru_pred - ru_sel) * interior_mask[:, None].to(dtype=ru.dtype)
-    )
-    return float((residual_sum / float(valid_count * level_count)).item())
-
-
-def _should_prefer_mesh_connectivity(
-    state_dict: dict[str, Any],
-    mesh_dict: dict[str, Any],
-) -> bool:
-    """Return True when mesh connectivity is far more self-consistent than state."""
-    if "cellsOnEdge" not in state_dict or "cellsOnEdge" not in mesh_dict:
-        return False
-
-    if floating_dtype(state_dict) == torch.float32:
-        # Rounded momentum cannot identify the topology. Cold-start validation binds
-        # integer connectivity before rounding; never infer a different mesh from
-        # an FP32 residual with FP64 cutoffs.
-        if not torch.equal(state_dict["cellsOnEdge"], mesh_dict["cellsOnEdge"]):
-            raise ValueError("contradictory float32 state/mesh connectivity")
-        return False
-
-    state_score = _ru_connectivity_residual(state_dict, state_dict["cellsOnEdge"])
-    mesh_score = _ru_connectivity_residual(state_dict, mesh_dict["cellsOnEdge"])
-    if state_score is None or mesh_score is None:
-        return False
-
-    # Prefer mesh only when there is a decisive consistency gap.
-    if mesh_score <= 1.0e-12 and state_score >= 1.0e-8:
-        return True
-    return mesh_score * 1000.0 < state_score
 
 
 def _zero_padding_row(base: torch.Tensor, row_idx: int) -> torch.Tensor:
@@ -1072,20 +933,7 @@ def _merge_mesh_into_state(
         edge_ordering_mismatch = _detect_edge_ordering_mismatch(merged, mesh_dict)
         if not edge_ordering_mismatch:
             _remember_edge_ordering_consistent(merged, mesh_dict)
-    mesh_connectivity_preferred = False
-    if edge_ordering_mismatch:
-        mesh_connectivity_preferred = _should_prefer_mesh_connectivity(
-            merged, mesh_dict
-        )
-        if mesh_connectivity_preferred:
-            for key in MESH_EDGE_ORDER_KEYS:
-                if key in mesh_dict:
-                    merged[key] = mesh_dict[key]
-            # Once static connectivity-dependent fields are aligned to mesh,
-            # subsequent fallback decisions should not treat this as mismatch.
-            edge_ordering_mismatch = False
     merged["_edge_ordering_mismatch"] = edge_ordering_mismatch
-    merged["_mesh_connectivity_preferred"] = mesh_connectivity_preferred
 
     nEdges = _get_int_from_dict(
         merged, "nEdges", _get_int_from_dict(mesh_dict, "nEdges", 0)
@@ -1233,9 +1081,8 @@ def _validate_sentinel_placement(
     should have valid data in columns 0..nEdgesOnCell[i]-1 and sentinels (0)
     in columns nEdgesOnCell[i]..maxEdges-1.
 
-    This function catches a critical bug where a 0 sentinel in a valid data slot
-    would cause the kernel to subtract 1 (for 1-based to 0-based conversion)
-    and index into position -1, silently accessing the last element in Python.
+    A 0 sentinel in a valid data slot would make the kernel subtract 1 (1-based
+    to 0-based conversion) and index position -1, which reads the last element.
 
     Args:
         arr: 2D connectivity array to validate
@@ -2178,7 +2025,6 @@ def _resolve_dynamics_split(config: dict[str, Any]) -> int:
 def _resolve_len_disp(
     config: dict[str, Any],
     state_dict: dict[str, Any],
-    strict: bool = True,
 ) -> float:
     """Resolve config_len_disp with Fortran fallback semantics.
 
@@ -2192,52 +2038,12 @@ def _resolve_len_disp(
     )
     if config_len_disp > 0.0:
         return config_len_disp
-    try:
-        return resolve_len_disp(
-            config_len_disp=config_len_disp,
-            nominal_min_dc=_get_float_from_dict(state_dict, "nominalMinDc")
-            if "nominalMinDc" in state_dict
-            else None,
-        )
-    except ValueError:
-        pass
-
-    # Secondary fallback: derive a representative minimum edge spacing
-    # from dcEdge when nominalMinDc is not available in checkpoint data.
-    if "dcEdge" in state_dict and isinstance(state_dict["dcEdge"], torch.Tensor):
-        dc_edge = state_dict["dcEdge"]
-        if dc_edge.numel() > 0:
-            # dcEdge in kernel convention is typically padded with an unused slot.
-            n_edges = None
-            if "nEdges" in state_dict:
-                try:
-                    n_edges = _get_int_from_dict(state_dict, "nEdges")
-                except Exception:  # noqa: BLE001
-                    n_edges = None
-            if n_edges is not None and dc_edge.shape[0] >= n_edges + 1:
-                dc_slice = dc_edge[1 : n_edges + 1]
-            else:
-                dc_slice = dc_edge
-            positive = dc_slice[dc_slice > 0.0]
-            if positive.numel() > 0:
-                fallback = float(positive.min().item())
-                warnings.warn(
-                    f"config_len_disp<=0; using dcEdge-derived fallback {fallback:.6f} "
-                    "because nominalMinDc is unavailable.",
-                    RuntimeWarning,
-                    stacklevel=2,
-                )
-                return fallback
-
-    message = (
-        "config_len_disp <= 0 but no nominalMinDc/dcEdge fallback is available. "
-        "Fortran uses nominalMinDc in this case; provide config_len_disp>0 or "
-        "include nominalMinDc in checkpoint/mesh inputs."
+    return resolve_len_disp(
+        config_len_disp=config_len_disp,
+        nominal_min_dc=_get_float_from_dict(state_dict, "nominalMinDc")
+        if "nominalMinDc" in state_dict
+        else None,
     )
-    if strict:
-        raise ValueError(message)
-    warnings.warn(message + " Proceeding with 0.0.", RuntimeWarning, stacklevel=2)
-    return 0.0
 
 
 def _reject_unsupported_advection_orders(config: dict[str, Any]) -> None:
@@ -2252,10 +2058,6 @@ def _reject_unsupported_advection_orders(config: dict[str, Any]) -> None:
 
 def _get_int_from_dict(d: dict[str, Any], key: str, default: Any = None) -> int:
     """Extract integer from dict, handling both tensor and Python int/float.
-
-    This helper addresses the validation vulnerability where _validate_state_dict()
-    accepts Python ints for dimensions, but unconditional .item() calls crash with
-    AttributeError: 'int' object has no attribute 'item'.
 
     Args:
         d: Dictionary containing the value
@@ -2310,10 +2112,6 @@ def _get_int_from_dict(d: dict[str, Any], key: str, default: Any = None) -> int:
 
 def _get_float_from_dict(d: dict[str, Any], key: str, default: Any = None) -> float:
     """Extract float from dict, handling both tensor and Python int/float.
-
-    This helper addresses the validation vulnerability where _validate_state_dict()
-    accepts Python floats for values, but unconditional .item() calls crash with
-    AttributeError: 'float' object has no attribute 'item'.
 
     Args:
         d: Dictionary containing the value
@@ -2385,9 +2183,6 @@ def _check_edge_data_requires_nEdges(state_dict: dict[str, Any]) -> list[str]:
     If any of these keys are present, nEdges must be explicitly provided
     and cannot be approximated from nCells * 3. The approximation would
     cause shape mismatches for actual edge-sized tensors.
-
-    Comprehensive edge data detection
-    replacing the incomplete 4-key acoustic check.
 
     Args:
         state_dict: Dictionary of state/mesh tensors
@@ -2501,7 +2296,7 @@ def _validate_mesh_state_compatibility(
 
 
 def _get_shape_checks(state_dict: dict[str, Any]) -> dict[str, tuple]:
-    """Build comprehensive shape checks for all known arrays.
+    """Build shape checks for all known arrays.
 
     Returns dict mapping array_name -> (description, expected_shape).
     Only includes checks for arrays that are present in state_dict.
@@ -2514,9 +2309,6 @@ def _get_shape_checks(state_dict: dict[str, Any]) -> dict[str, tuple]:
     initialization arrays, tendency arrays, mesh geometry, and reconstruction
     arrays. This catches malformed dicts early rather than failing deep in
     kernels with cryptic errors.
-
-    Extend shape validation to cover connectivity and geometry arrays.
-    Extend to cover 50+ arrays for explicit-scalar-transport/monotonic-scalar-transport/dynamics-tendency kernels.
     """
     # Use the helper functions for safe dimension extraction
     nCells = _get_int_from_dict(state_dict, "nCells")
@@ -2858,7 +2650,7 @@ def atm_rk_integration_setup(
             nCells + 1, nVertLevels + 1, dtype=compute_dtype, device=device
         )
 
-    # GAP-H1: Preserve checkpoint-provided physics tendency fields when present.
+    # Preserve checkpoint-provided physics tendency fields when present.
     # Dycore-only execution leaves the optional dynamics-tendency additive physics tendencies
     # absent so dynamics-tendency can skip zero-valued tensor traffic.
     nCells_plus_1 = nCells + 1
@@ -2912,7 +2704,7 @@ def atm_rk_integration_setup(
         # both forward- and reverse-mode derivatives.
         result["rho_zz_old_split"] = _time_level_copy(state_dict["rho_zz"])
 
-    # GAP-C2: Initialize rho_zz time levels for scalar advection
+    # Initialize rho_zz time levels for scalar advection
     # Upstream time levels map to rho_zz_old and rho_zz_new.
     # At setup, both start as initial rho_zz
     if "rho_zz" in state_dict:
@@ -2920,7 +2712,7 @@ def atm_rk_integration_setup(
         result["rho_zz_new"] = _time_level_copy(state_dict["rho_zz"])
 
     # =========================================================================
-    # Split dynamics-transport accumulators (GAP-4)
+    # Split dynamics-transport accumulators
     # When config_split_dynamics_transport > 1, ruAvg and wwAvg from each
     # dynamics substep are accumulated and then averaged for the transport step.
     # Initialize ruAvg_split and wwAvg_split to zero here.
@@ -2939,13 +2731,13 @@ def atm_rk_integration_setup(
         result["scalars_init"] = _time_level_copy(state_dict["scalars"])
 
         # Initialize time-level fields for scalar advection
-        # explicit-scalar-transport/monotonic-scalar-transport scalar advection kernels require:
+        # Explicit and monotonic scalar advection kernels require:
         # - scalars_old: Scalars at beginning of advection step
         # - scalars_new: Scalars being updated during advection
         result["scalars_old"] = _time_level_copy(state_dict["scalars"])
         result["scalars_new"] = _time_level_copy(state_dict["scalars"])
 
-        # For monotonic/positive-definite advection (monotonic-scalar-transport), initialize single-scalar arrays
+        # For monotonic/positive-definite advection, initialize single-scalar arrays
         # These are used when config_monotonic=True or config_positive_definite=True
         # Shape: (nCells+1, nVertLevels) - extract first scalar (typically water vapor qv)
         if state_dict["scalars"].shape[2] > 0:
@@ -2978,7 +2770,7 @@ def atm_rk_integration_setup(
     # =========================================================================
     # Create kernel-internal aliases for Fortran field names.
     # The IC checkpoint uses standard MPAS names (pressure_p, rho_p, etc.)
-    # while dynamics-tendency dyn_tend uses Fortran-internal abbreviations (pp, rr, rb, etc.)
+    # while dyn_tend uses Fortran-internal abbreviations (pp, rr, rb, etc.)
 
     # ALWAYS overwrite aliases from canonical sources. The IC checkpoint may
     # contain stale Fortran-internal arrays (pp, rr, t_init, etc.) captured
@@ -3196,8 +2988,8 @@ _COMPILED_STEP_PLAN_INTERNAL_CONFIG_KEYS = frozenset(
 )
 
 # These controls choose how/where an already-defined numeric graph executes. They
-# must not participate in the numeric specialization key: production preflight
-# deliberately compiles one helper at a time, while the warmed run enables the
+# must not participate in the numeric specialization key: a warmup may
+# compile one helper at a time, while the warmed run enables the
 # cumulative target set. Backend/mode remain part of maybe_compile_kernel's own
 # cache key, so excluding them here cannot reuse a wrapper across compiler modes.
 _COMPILED_STEP_PLAN_EXECUTION_CONFIG_KEYS = frozenset(
@@ -3528,7 +3320,7 @@ def build_compiled_step_plan(
 
     base_config = dict(normalized_config)
     # ``build_compiled_step_plan`` is only used by the full SRK timestep. Keep
-    # vertical-implicit-coefficients coefficients and diagnostic-solve diagnostics active-row compact across stages,
+    # vertical implicit coefficients and solve diagnostics active-row compact across stages,
     # then publish padded compatibility fields once at timestep return.
     base_config["_defer_vertical_implicit_coefficients_public_pack"] = True
     base_config["_defer_diagnostic_solve_public_pack"] = True
@@ -3710,15 +3502,15 @@ def _atm_srk3_core(
             - dts: Acoustic substep size (derived from dt/nAcousticSteps)
             - epssm: Off-centering parameter for acoustic solver
         dt: Large timestep in seconds
-        strict: If True (default), raise ValueError when required kernels cannot
-                run due to missing inputs. If False, skip kernels with warning.
+        strict: If True (default), state/mesh validation problems raise; if False,
+                some of them only warn. Missing kernel inputs always raise.
 
     Returns:
         Updated state dictionary after one full timestep
 
     Raises:
-        ValueError: If strict=True and required kernel inputs are missing,
-                    or state/mesh validation fails, or dynamics split settings are invalid.
+        ValueError: If required kernel inputs are missing, or state/mesh
+                    validation fails, or dynamics split settings are invalid.
     """
     compute_dtype = floating_dtype(state)
 
@@ -4068,7 +3860,7 @@ def _atm_srk3_core(
                 # -------------------------------------------------------------
                 # Refresh mutable aliases after rebuilding current_state.
 
-                # large-step-recovery recovery updates canonical fields but the short-name
+                # large-step recovery updates canonical fields but the short-name
                 # aliases created in atm_rk_integration_setup are stale copies
                 # from the initial condition. Refresh them every RK step.
                 # -------------------------------------------------------------
@@ -4086,7 +3878,7 @@ def _atm_srk3_core(
                     current_state["rt"] = current_state["rtheta_p"]
 
         # =====================================================================
-        # GAP-4: Dynamics substep finish (atm_rk_dynamics_substep_finish)
+        # Dynamics substep finish (atm_rk_dynamics_substep_finish)
 
         # Part B: Accumulate ruAvg_split / wwAvg_split from each substep
         # =====================================================================
@@ -4217,7 +4009,7 @@ def _atm_srk3_core(
                         )
 
     # =========================================================================
-    # GAP-4: Split transport RK3 loop
+    # Split transport RK3 loop
     # When config_split_dynamics_transport > 1, scalar advection is performed
     # in a separate RK3 loop AFTER all dynamics substeps complete, using the
     # time-averaged ruAvg/wwAvg and the full timestep dt (not dt_dynamics).
@@ -4286,7 +4078,7 @@ def _atm_srk3_core(
                 dt_scalar_t = _coerce_float(transport_config["dt"], "transport_dt")
 
                 if use_limiters:
-                    # monotonic-scalar-transport monotonic advection (final RK step with limiters)
+                    # Monotonic advection (final RK step with limiters)
                     monotonic_scalar_transport_required = [
                         "scalars_old",
                         "scalars_new",
@@ -4670,18 +4462,18 @@ def _atm_srk3_core(
                             current_state["rho_zz"] = _clone_for_grad(
                                 current_state["rho_zz_new"]
                             )
-                    elif strict:
+                    else:
                         missing = [
                             k
                             for k in monotonic_scalar_transport_required
                             if k not in current_state
                         ]
                         raise ValueError(
-                            f"Split transport: cannot run monotonic-scalar-transport monotonic advection, missing: {missing}"
+                            f"Split transport: cannot run monotonic advection, missing: {missing}"
                         )
 
                 else:
-                    # explicit-scalar-transport explicit advection
+                    # Explicit advection
                     explicit_scalar_transport_required = [
                         "scalar_old",
                         "scalar_new",
@@ -4974,14 +4766,14 @@ def _atm_srk3_core(
                             current_state["rho_zz"] = _clone_for_grad(
                                 current_state["rho_zz_new"]
                             )
-                    elif strict:
+                    else:
                         missing = [
                             k
                             for k in explicit_scalar_transport_required
                             if k not in current_state
                         ]
                         raise ValueError(
-                            f"Split transport: cannot run explicit-scalar-transport explicit advection, missing: {missing}"
+                            f"Split transport: cannot run explicit advection, missing: {missing}"
                         )
 
                 if rk_step_t < 3:
@@ -5149,7 +4941,7 @@ def _atm_srk3_core(
             if key != "cofrz":
                 current_state.pop(key, None)
 
-    # dynamics-tendency consumes active topology rows only.  Keep diagnostic-solve diagnostics compact
+    # dynamics-tendency consumes active topology rows only.  Keep solve diagnostics compact
     # throughout RK orchestration and restore MPAS sentinel rows at the true
     # public/checkpoint boundary.
     from mpas_pytorch.dynamics.solve_diagnostics import (
@@ -5211,15 +5003,11 @@ def atm_srk3(
     # This remains explicitly experimental, like distributed dynamics itself.
     if differentiable:
         from mpas_pytorch.dynamics.compile_utils import (
-            compile_backend,
             compile_enabled,
-            compile_mode,
             validate_differentiable_compile_request,
         )
         from mpas_pytorch.dynamics.dyn_tend import (
-            build_dynamics_tendency_ad_compile_plan,
             resolve_dynamics_tendency_ad_compile_mode,
-            use_dynamics_tendency_ad_compile_plan,
         )
 
         local_config = dict(config or {})
@@ -5238,21 +5026,9 @@ def atm_srk3(
                 device=tensor_device,
                 values=state,
             )
-        effective_ad_mode = resolve_dynamics_tendency_ad_compile_mode(
-            local_config,
-            device=tensor_device,
-            experimental=experimental,
-        )
-        ad_plan = build_dynamics_tendency_ad_compile_plan(
-            mode=effective_ad_mode,
-            device=tensor_device,
-            compile_mode=compile_mode(local_config),
-            compile_backend=compile_backend(local_config),
-            experimental_cuda=bool(experimental and tensor_device.type == "cuda"),
-        )
+        resolve_dynamics_tendency_ad_compile_mode(local_config)
         with (
             differentiable_mode(),
-            use_dynamics_tendency_ad_compile_plan(ad_plan),
             use_stencil_compile_policy(local_config, device=tensor_device),
         ):
             return _atm_srk3_impl(state, mesh, local_config, dt, strict=strict)
@@ -5268,32 +5044,6 @@ def atm_srk3(
     # differentiable window, and boundary stamps need version counters.
     with torch.no_grad():
         return _atm_srk3_impl(state, mesh, config, dt, strict=strict)
-
-
-def _dynamics_tendency_ordered_ad_transpose_required(
-    config: Mapping[str, Any],
-    *dynamic_tensors: torch.Tensor,
-) -> bool:
-    """Return whether the production dynamics-tendency call needs ordered transpose maps."""
-    ad_mode = str(config.get("config_dynamics_tendency_ad_compile_plan", "auto"))
-    ad_mode = ad_mode.strip().lower().replace("-", "_")
-    return (
-        ad_mode != "native_autograd"
-        and any(_tensor_carries_autodiff(tensor) for tensor in dynamic_tensors)
-    )
-
-
-def _dynamics_tendency_edge_advective_ad_transpose_required(
-    config: Mapping[str, Any],
-    *dynamic_tensors: torch.Tensor,
-) -> bool:
-    """Return whether vertical-velocity-horizontal-advection/theta-horizontal-advection need their output-owned transpose maps."""
-    ad_mode = str(config.get("config_dynamics_tendency_ad_compile_plan", "auto"))
-    ad_mode = ad_mode.strip().lower().replace("-", "_")
-    return (
-        ad_mode != "native_autograd"
-        and any(_tensor_carries_autodiff(tensor) for tensor in dynamic_tensors)
-    )
 
 
 def _resolve_pre_dynamics_tendency_diagnostic_sources(
@@ -5345,7 +5095,7 @@ def execute_rk_step(
        Note: small-step-perturbation (set_smlstep_pert_variables) goes here but is not yet implemented
     3. Loop over acoustic substeps (acoustic-step) - uses tend_* from dynamics-tendency
     4. Recover large step variables (large-step-recovery)
-    5. Compute solve diagnostics (diagnostic-solve) - computes diagnostics for next RK step
+    5. Compute solve diagnostics for the next RK step
     6. Scalar advection (explicit-scalar-transport/monotonic-scalar-transport)
 
     Note: dynamics-tendency uses diagnostics (divergence, vorticity, ke, pv_edge) computed
@@ -5359,14 +5109,8 @@ def execute_rk_step(
         - rk_step == 2: Only for RK3 (time_integration_order == 3)
         - rk_step == 3: Reuses cached from step 2 (dts unchanged)
 
-        When recomputation is required but inputs are missing:
-        - strict=True (default): Raises ValueError because using cached
-          coefficients when dts has changed violates the accuracy contract.
-          The coefficients encode dts-dependent physics; stale values cause
-          numerical divergence from upstream MPAS.
-        - strict=False: Warns and uses cached coefficients. This is acceptable
-          ONLY for testing individual kernels in isolation where we provide
-          pre-computed coefficients and don't need vertical-implicit-coefficients recomputation.
+        When recomputation is required but inputs are missing, a ValueError is
+        raised: cached coefficients from another dts would be wrong.
 
     Args:
         rk_step: RK substep number (1, 2, or 3)
@@ -5374,18 +5118,16 @@ def execute_rk_step(
         mesh_dict: Dictionary of mesh tensors from checkpoint
         config: Configuration parameters (dts, epssm, time_integration_order, etc.)
         nAcousticSteps: Number of acoustic substeps
-        strict: If True (default), raise ValueError when required kernels cannot
-                run due to missing inputs. If False, skip kernels with warning
-                and continue with incomplete results. Set strict=False only for
-                testing individual kernels in isolation.
+        strict: If True (default), state/mesh validation problems raise; if False,
+                some of them only warn. Missing kernel inputs always raise.
 
     Returns:
         Updated state dictionary with vertical coefficients, acoustic outputs,
         and recovered state variables (from large-step-recovery)
 
     Raises:
-        ValueError: If strict=True and required kernel inputs are missing.
-                    This includes vertical-implicit-coefficients coefficient recomputation when inputs
+        ValueError: If required kernel inputs are missing. This includes the
+                    recomputation of the vertical implicit coefficients when inputs
                     are missing at rk_step==1 or rk_step==2 (for RK3).
     """
     compute_dtype = floating_dtype(state_dict)
@@ -5786,49 +5528,11 @@ def execute_rk_step(
         result["cqu"] = moist_result["cqu"]
         if "qtot" in moist_result:
             result["qtot"] = moist_result["qtot"]
-    elif not moist_can_compute:
-        # Strict-mode guard: if moisture species are present but we cannot compute
-        # moist coefficients (cellsOnEdge missing), that is a data integrity error.
-        # Default is False to allow kernel-level checkpoint testing (where scalars
-        # may be present but cellsOnEdge intentionally omitted). Set strict_moist=True
-        # in config for integration runs where moisture correctness is required.
-        strict_moist = (
-            config.get("strict_moist", False) if isinstance(config, dict) else False
+    elif missing_moist:
+        missing_inputs = [k for k in ("scalars", "cellsOnEdge") if k not in state_dict]
+        raise ValueError(
+            f"Cannot compute the moist coefficients cqw, cqu and qtot: missing inputs {missing_inputs}."
         )
-        if strict_moist and "scalars" in state_dict:
-            moist_end_check = _scalar_int(state_dict, "moist_end", 0)
-            if moist_end_check > 0:
-                raise ValueError(
-                    f"strict_moist=True: Moist coefficients required (moist_end={moist_end_check}) but "
-                    "cannot be computed (cellsOnEdge missing from state_dict). "
-                    "Either provide cellsOnEdge or set config['strict_moist']=False "
-                    "for dry fallback."
-                )
-
-        # Cannot compute moist coefficients - use dry-atmosphere identity fallback
-        # For dry atmosphere (no moisture tracers), cqw=1 and cqu=1 are physically
-        # correct because there's no moisture correction needed. This allows kernel-level
-        # checkpoints (vertical-implicit-coefficients, acoustic-step, large-step-recovery, diagnostic-solve) to run without moisture data.
-        warnings.warn(
-            "Moist coefficients (cqw/cqu) not provided and cannot be computed "
-            "(missing scalars or cellsOnEdge). Using dry-atmosphere identity fallback "
-            "(cqw=1, cqu=1, qtot=0). This is correct for dry simulations but will "
-            "produce incorrect results if moisture tracers are present.",
-            RuntimeWarning,
-            stacklevel=2,
-        )
-        if "cqw" not in result:
-            result["cqw"] = torch.ones(
-                nCells + 1, nVertLevels + 1, dtype=compute_dtype, device=device
-            )
-        if "cqu" not in result:
-            result["cqu"] = torch.ones(
-                nEdges + 1, nVertLevels, dtype=compute_dtype, device=device
-            )
-        if "qtot" not in result:
-            result["qtot"] = torch.zeros(
-                nCells + 1, nVertLevels, dtype=compute_dtype, device=device
-            )
 
     # =========================================================================
     # Step 1: Compute vertical implicit coefficients (vertical-implicit-coefficients)
@@ -5947,34 +5651,17 @@ def execute_rk_step(
         # Reuse cached coefficients from previous step
         vert_coefs = _cached_vert_coefs()
     elif has_vert_coefs and should_recompute and not can_compute_vert_coefs:
-        # Need to recompute but missing inputs
-        # Respect strict mode - in strict mode this is an error
-        # because using cached coefficients when dts has changed violates accuracy.
-        if strict:
-            # In strict mode, this is an error - cannot guarantee accuracy
-            missing_inputs = [
-                k
-                for k in vertical_implicit_coefficients_required
-                if k not in state_dict and k not in result
-            ]
-            raise ValueError(
-                f"Strict mode: vertical-implicit-coefficients should recompute coefficients at rk_step={rk_step} "
-                f"(time_integration_order={time_integration_order}) but missing required inputs: "
-                f"{missing_inputs[:5]}{'...' if len(missing_inputs) > 5 else ''}. "
-                f"Coefficients depend on dts, so using cached values violates accuracy contract. "
-                f"Either provide complete checkpoint data or use strict=False for testing."
-            )
-        else:
-            # Non-strict mode: use cached with warning (testing only)
-            warnings.warn(
-                f"vertical-implicit-coefficients: Should recompute coefficients at rk_step={rk_step} "
-                f"(time_integration_order={time_integration_order}) but missing required inputs. "
-                f"Using cached coefficients. This may cause numerical discrepancies. "
-                f"This is acceptable ONLY for testing.",
-                RuntimeWarning,
-                stacklevel=2,
-            )
-            vert_coefs = _cached_vert_coefs()
+        # Coefficients depend on dts: cached values from another step are wrong.
+        missing_inputs = [
+            k
+            for k in vertical_implicit_coefficients_required
+            if k not in state_dict and k not in result
+        ]
+        raise ValueError(
+            f"Vertical implicit coefficients must be recomputed at rk_step={rk_step} "
+            f"(time_integration_order={time_integration_order}) but required inputs are missing: "
+            f"{missing_inputs[:5]}{'...' if len(missing_inputs) > 5 else ''}."
+        )
     elif has_vert_coefs:
         # Coefficients present (fallback for any other case)
         vert_coefs = _cached_vert_coefs()
@@ -6310,7 +5997,7 @@ def execute_rk_step(
             if name in result:
                 state_dict[name] = result[name]
 
-    # Chain tap: state entering dynamics-tendency (after optional diagnostic refresh).
+    # State entering dynamics-tendency (after optional diagnostic refresh).
     sync_chain_tendency_aliases()
 
     # dynamics-tendency required inputs - mesh geometry, state variables, and diagnostic outputs
@@ -6407,18 +6094,11 @@ def execute_rk_step(
             for k in dynamics_tendency_required
             if k not in state_dict and k not in result
         ]
-        if strict:
-            raise ValueError(
-                f"Cannot execute dynamic tendencies (dynamics-tendency): missing required inputs: {missing_keys}. "
-                f"config['compute_tendencies']=True but required data is missing. "
-                f"Ensure checkpoint contains all dynamics-tendency data or set strict=False to skip."
-            )
-        else:
-            warnings.warn(
-                f"Skipping dynamic tendencies (dynamics-tendency): missing inputs: {missing_keys}. "
-                f"Tendency arrays (tend_ru, tend_rho, tend_rt, tend_rw) will not be computed.",
-                RuntimeWarning,
-            )
+        raise ValueError(
+            f"Cannot execute dynamic tendencies (dynamics-tendency): missing required inputs: {missing_keys}. "
+            f"config['compute_tendencies']=True but required data is missing. "
+            f"Ensure checkpoint contains all dynamics-tendency data."
+        )
 
     if can_run_dynamics_tendency:
         from mpas_pytorch.dynamics.dyn_tend import (
@@ -6500,23 +6180,18 @@ def execute_rk_step(
         config_visc4_2dsmag_dynamics_tendency = get_config_value_safe(
             config, "config_visc4_2dsmag", 0.05
         )
-        config_len_disp_dynamics_tendency = _resolve_len_disp(
-            config, state_dict, strict=strict
-        )
+        config_len_disp_dynamics_tendency = _resolve_len_disp(config, state_dict)
 
-        # cf1/cf2/cf3 are legitimate state (vertical interpolation coefficients)
-        # These MUST come from state_dict - validate presence in strict mode
-        if strict:
-            cf_missing = [k for k in ["cf1", "cf2", "cf3"] if k not in state_dict]
-            if cf_missing:
-                raise ValueError(
-                    f"dynamics-tendency: Missing required vertical interpolation coefficients: {cf_missing}. "
-                    f"These coefficients must be computed from mesh geometry (zgrid) and cannot use defaults. "
-                    f"Ensure checkpoint contains cf1, cf2, cf3 or set strict=False to use fallback values."
-                )
-        cf1_dynamics_tendency = _scalar_float(state_dict, "cf1", 0.0)
-        cf2_dynamics_tendency = _scalar_float(state_dict, "cf2", 1.0)
-        cf3_dynamics_tendency = _scalar_float(state_dict, "cf3", 0.0)
+        # cf1/cf2/cf3: vertical interpolation coefficients computed from zgrid.
+        cf_missing = [k for k in ["cf1", "cf2", "cf3"] if k not in state_dict]
+        if cf_missing:
+            raise ValueError(
+                f"Dynamics tendency: missing vertical interpolation coefficients {cf_missing}. "
+                f"Compute them from the mesh geometry (zgrid) or provide them in the state."
+            )
+        cf1_dynamics_tendency = _scalar_float(state_dict, "cf1")
+        cf2_dynamics_tendency = _scalar_float(state_dict, "cf2")
+        cf3_dynamics_tendency = _scalar_float(state_dict, "cf3")
 
         # r_earth is a physical constant, not configurable
         r_earth_dynamics_tendency = constants.EARTH_RADIUS
@@ -6645,24 +6320,6 @@ def execute_rk_step(
         # Metric products remain in the canonical Fortran operand order; substituting
         # reassociated precomputed products is a separate proven-drift optimization.
         build_cached_metric_products_dynamics_tendency = False
-        build_ordered_ad_transpose_dynamics_tendency = (
-            _dynamics_tendency_ordered_ad_transpose_required(
-                config,
-                *(
-                    get_tensor_dynamics_tendency(name)
-                    for name in ("u", "rw", "pv_edge")
-                ),
-            )
-        )
-        build_edge_advective_ordered_ad_transpose_dynamics_tendency = (
-            _dynamics_tendency_edge_advective_ad_transpose_required(
-                config,
-                *(
-                    get_tensor_dynamics_tendency(name)
-                    for name in ("w", "ru", "theta_m")
-                ),
-            )
-        )
         dynamics_tendency_payload_kwargs = {
             "device": device,
             "nCells": nCells,
@@ -6717,10 +6374,6 @@ def execute_rk_step(
                 state_dict["meshScalingDel4"]
                 if build_cached_metric_products_dynamics_tendency
                 else None
-            ),
-            "build_ordered_ad_transpose": build_ordered_ad_transpose_dynamics_tendency,
-            "build_edge_advective_ordered_ad_transpose": (
-                build_edge_advective_ordered_ad_transpose_dynamics_tendency
             ),
             # Fortran computes each owned cell's incident edge flux locally.
             # Provision exactly edge layer one, using the ordinary ordered
@@ -7045,7 +6698,7 @@ def execute_rk_step(
         exchange_halo_group(config, "tend_u", result)
         if config.get("_halo_exchanger") is not None:
             result["tend_ru"] = result["tend_u"]
-    # Chain tap: dynamics-tendency outputs (tendencies) are now available in result.
+    # Dynamics-tendency outputs (tendencies) are now available in result.
     sync_chain_tendency_aliases()
 
     # =========================================================================
@@ -7088,18 +6741,11 @@ def execute_rk_step(
             for k in small_step_perturbation_required
             if k not in state_dict and k not in result
         ]
-        if strict:
-            raise ValueError(
-                f"Cannot execute perturbation variables (small-step-perturbation): missing required inputs: {missing_keys}. "
-                f"small-step-perturbation is required after dynamics-tendency to prepare tend_rw for acoustic step. "
-                f"Ensure checkpoint contains all small-step-perturbation data or set strict=False to skip."
-            )
-        else:
-            warnings.warn(
-                f"Skipping perturbation variables (small-step-perturbation): missing inputs: {missing_keys}. "
-                f"tend_rw will be used unmodified in acoustic step.",
-                RuntimeWarning,
-            )
+        raise ValueError(
+            f"Cannot execute perturbation variables (small-step-perturbation): missing required inputs: {missing_keys}. "
+            f"small-step-perturbation is required after dynamics-tendency to prepare tend_rw for acoustic step. "
+            f"Ensure checkpoint contains all small-step-perturbation data."
+        )
 
     if has_tend_inputs and can_run_small_step_perturbation:
         # Get dimensions
@@ -7206,7 +6852,7 @@ def execute_rk_step(
         result["tend_rw"] = small_step_perturbation_result["w_tend"]
         result["tend_w"] = small_step_perturbation_result["w_tend"]  # Keep in sync
 
-    # Chain tap: small-step-perturbation-adjusted tendencies entering acoustic loop.
+    # Small-step-perturbation-adjusted tendencies entering acoustic loop.
     sync_chain_tendency_aliases()
 
     # =========================================================================
@@ -7246,17 +6892,10 @@ def execute_rk_step(
         missing_keys = [
             k for k in acoustic_required_keys if k not in state_dict and k not in result
         ]
-        if strict:
-            raise ValueError(
-                f"Cannot execute acoustic step (acoustic-step): missing required inputs: {missing_keys}. "
-                f"Ensure checkpoint contains all acoustic step data or set strict=False to skip."
-            )
-        else:
-            warnings.warn(
-                f"Skipping acoustic step (acoustic-step): missing inputs: {missing_keys}. "
-                f"Results will be incomplete.",
-                RuntimeWarning,
-            )
+        raise ValueError(
+            f"Cannot execute acoustic step (acoustic-step): missing required inputs: {missing_keys}. "
+            f"Ensure checkpoint contains all acoustic step data."
+        )
 
     if has_acoustic_data and nAcousticSteps > 0 and not vert_coefs:
         missing_coefs = [k for k in vert_coef_keys if k not in state_dict]
@@ -7265,10 +6904,7 @@ def execute_rk_step(
             f"Missing: {missing_coefs}. "
             "Provide vertical-implicit-coefficients inputs so coefficients can be computed, or preload them in state_dict."
         )
-        if strict:
-            raise ValueError(msg)
-        warnings.warn(msg + " Skipping acoustic step.", RuntimeWarning)
-        has_acoustic_data = False
+        raise ValueError(msg)
 
     if has_acoustic_data and nAcousticSteps > 0:
         # Get additional dimensions needed for acoustic step
@@ -7516,9 +7152,7 @@ def execute_rk_step(
                 )
 
         config_smdiv_divergence = get_config_value_safe(config, "config_smdiv", 0.1)
-        config_len_disp_divergence = _resolve_len_disp(
-            config, state_dict, strict=strict
-        )
+        config_len_disp_divergence = _resolve_len_disp(config, state_dict)
         divergence_compile_region_names: tuple[str, ...] = ()
         if compile_on:
             divergence_compile_region_names = tuple(
@@ -7954,7 +7588,7 @@ def execute_rk_step(
     if all(key in result for key in ("ru_p", "rw_p", "rho_pp", "rtheta_pp")):
         exchange_halo_group(config, "rw_p,ru_p,rho_pp,rtheta_pp", result)
 
-    # Chain tap: acoustic loop outputs (with final perturbations/averages).
+    # Acoustic loop outputs (with final perturbations/averages).
     sync_chain_tendency_aliases()
 
     # =========================================================================
@@ -8005,18 +7639,11 @@ def execute_rk_step(
             for k in large_step_recovery_required
             if k not in state_dict and k not in result
         ]
-        if strict:
-            raise ValueError(
-                f"Cannot execute large step recovery (large-step-recovery): missing required inputs: {missing_keys}. "
-                f"large-step-recovery is required after acoustic step to recover full state variables. "
-                f"Ensure checkpoint contains all large-step-recovery data or set strict=False to skip."
-            )
-        else:
-            warnings.warn(
-                f"Skipping large step recovery (large-step-recovery): missing inputs: {missing_keys}. "
-                f"Results will be incomplete - state variables not recovered from perturbations.",
-                RuntimeWarning,
-            )
+        raise ValueError(
+            f"Cannot execute large step recovery (large-step-recovery): missing required inputs: {missing_keys}. "
+            f"large-step-recovery is required after acoustic step to recover full state variables. "
+            f"Ensure checkpoint contains all large-step-recovery data."
+        )
 
     if can_run_large_step_recovery:
         # Get dimensions
@@ -8252,7 +7879,7 @@ def execute_rk_step(
 
         # Keep recovery outputs MPAS-consistent: valid data in rows 0..N-1,
         # garbage row at index N untouched (except rho_zz[nCells]=1 set inside large-step-recovery).
-        # GAP-C2: Update rho_zz_new from large-step-recovery recovery output
+        # Update rho_zz_new from the large-step recovery output
         # Fortran: large-step-recovery writes into rho_zz(:,:,2), which scalar advection reads as rho_zz_new
         if "rho_zz" in result:
             result["rho_zz_new"] = _clone_for_grad(result["rho_zz"])
@@ -8266,11 +7893,11 @@ def execute_rk_step(
     if "u" in result:
         exchange_halo_group(config, "u_3", result)
 
-    # Chain tap: recovered prognostic state after large-step-recovery.
+    # Recovered prognostic state after large-step-recovery.
     sync_chain_tendency_aliases()
 
     # =========================================================================
-    # Step 5: Scalar Advection (explicit-scalar-transport explicit or monotonic-scalar-transport monotonic)
+    # Step 5: Scalar Advection (explicit or monotonic)
     # In coupled mode with split transport disabled,
     # scalar advection runs BEFORE solve diagnostics within each RK step.
 
@@ -8279,7 +7906,7 @@ def execute_rk_step(
     # - Monotonic/positive-definite advection (monotonic-scalar-transport) ONLY on final RK step (rk_step == 3)
     #   and only if config_monotonic or config_positive_definite is enabled
 
-    # GAP-4: When split dynamics-transport is enabled, scalar advection is
+    # When split dynamics-transport is enabled, scalar advection is
     # SKIPPED inside the dynamics RK loop and done in a separate transport
     # RK3 loop after all dynamics substeps complete.
     # =========================================================================
@@ -8302,8 +7929,8 @@ def execute_rk_step(
     )
 
     # Check if explicit-scalar-transport/monotonic-scalar-transport required inputs are available
-    # explicit-scalar-transport (explicit) requires: scalar_old, scalar_new, uhAvg, wwAvg, etc.
-    # monotonic-scalar-transport (monotonic) requires: scalars_old, scalars_new, uhAvg, wwAvg, etc.
+    # Explicit advection requires: scalar_old, scalar_new, uhAvg, wwAvg, etc.
+    # Monotonic advection requires: scalars_old, scalars_new, uhAvg, wwAvg, etc.
     # Use centralized Fortran-compatible defaults for limiter flags
     config_monotonic = get_config_value_safe(config, "monotonic", False)
     config_positive_definite = get_config_value_safe(config, "positive_definite", False)
@@ -8331,7 +7958,7 @@ def execute_rk_step(
     # must be skipped in the coupled RK loop.
     if not advect_scalars_requested:
         pass
-    # GAP-4: When split dynamics-transport is enabled, scalar advection
+    # When split dynamics-transport is enabled, scalar advection
     # is deferred to a separate transport RK3 loop after all dynamics
     # substeps complete. Skip it here inside the dynamics RK loop.
     elif config_split_dynamics_transport:
@@ -8341,7 +7968,7 @@ def execute_rk_step(
     elif use_limiters:
         # Monotonic/positive-definite advection for final RK step only (rk_step == 3)
         # This branch is reached only when: rk_step == 3 AND (config_monotonic OR config_positive_definite)
-        # Check for monotonic-scalar-transport monotonic advection required inputs
+        # Check for monotonic advection required inputs
         monotonic_scalar_transport_required = [
             "scalars_old",
             "scalars_new",
@@ -8380,18 +8007,11 @@ def execute_rk_step(
                 for k in monotonic_scalar_transport_required
                 if k not in state_dict and k not in result
             ]
-            if strict:
-                raise ValueError(
-                    f"Cannot execute monotonic scalar advection (monotonic-scalar-transport): missing required inputs: {missing_keys}. "
-                    f"config['advect_scalars']=True and config['monotonic']=True but required data is missing. "
-                    f"Ensure checkpoint contains all monotonic-scalar-transport data or set strict=False to skip."
-                )
-            else:
-                warnings.warn(
-                    f"Skipping monotonic scalar advection (monotonic-scalar-transport): missing inputs: {missing_keys}. "
-                    f"Scalar fields will not be advected.",
-                    RuntimeWarning,
-                )
+            raise ValueError(
+                f"Cannot execute monotonic scalar advection (monotonic-scalar-transport): missing required inputs: {missing_keys}. "
+                f"config['advect_scalars']=True and config['monotonic']=True but required data is missing. "
+                f"Ensure checkpoint contains all monotonic-scalar-transport data."
+            )
 
         if can_run_monotonic_scalar_transport:
             from mpas_pytorch.dynamics.advance_scalars_mono import (
@@ -8427,7 +8047,7 @@ def execute_rk_step(
                 return state_dict[key]
 
             # Get working arrays - clone to avoid modifying inputs
-            # GAP-C3: Read from result (populated in setup) so live integration sees evolving state
+            # Read from result (populated in setup) so live integration sees evolving state
             scalars_old = _clone_for_grad(
                 get_tensor_monotonic_scalar_transport("scalars_old")
             )
@@ -8719,7 +8339,7 @@ def execute_rk_step(
     else:
         # Simple advection for rk_step < 3, or if no limiters configured (config_monotonic=False AND config_positive_definite=False)
         # This matches Upstream MPAS behavior: atm_advance_scalars() for steps 1-2, or if limiters disabled
-        # Check for explicit-scalar-transport explicit advection required inputs
+        # Check for explicit advection required inputs
         explicit_scalar_transport_required = [
             "scalar_old",
             "scalar_new",
@@ -8757,18 +8377,11 @@ def execute_rk_step(
                 for k in explicit_scalar_transport_required
                 if k not in state_dict and k not in result
             ]
-            if strict:
-                raise ValueError(
-                    f"Cannot execute explicit scalar advection (explicit-scalar-transport): missing required inputs: {missing_keys}. "
-                    f"config['advect_scalars']=True but required advection inputs are missing. "
-                    f"Ensure checkpoint contains all explicit-scalar-transport data or set strict=False to skip."
-                )
-            else:
-                warnings.warn(
-                    f"Skipping explicit scalar advection (explicit-scalar-transport): missing inputs: {missing_keys}. "
-                    f"Scalar fields will not be advected.",
-                    RuntimeWarning,
-                )
+            raise ValueError(
+                f"Cannot execute explicit scalar advection (explicit-scalar-transport): missing required inputs: {missing_keys}. "
+                f"config['advect_scalars']=True but required advection inputs are missing. "
+                f"Ensure checkpoint contains all explicit-scalar-transport data."
+            )
 
         if can_run_explicit_scalar_transport:
             from mpas_pytorch.dynamics.advance_scalars import (
@@ -8960,7 +8573,7 @@ def execute_rk_step(
                 return state_dict[key]
 
             # Get working arrays - clone to avoid modifying inputs
-            # GAP-C3: Read from result (populated in setup) so live integration sees evolving state
+            # Read from result (populated in setup) so live integration sees evolving state
             if "scalars_old" in result:
                 scalar_old_source = result["scalars_old"]
             elif "scalars_old" in state_dict:
@@ -9138,18 +8751,11 @@ def execute_rk_step(
             for k in diagnostic_solve_required
             if k not in state_dict and k not in result
         ]
-        if strict:
-            raise ValueError(
-                f"Cannot execute solve diagnostics (diagnostic-solve): missing required inputs: {missing_keys}. "
-                f"config['compute_diagnostics']=True but required data is missing. "
-                f"Ensure checkpoint contains all diagnostic-solve data or set strict=False to skip."
-            )
-        else:
-            warnings.warn(
-                f"Skipping solve diagnostics (diagnostic-solve): missing inputs: {missing_keys}. "
-                f"Diagnostic fields (divergence, vorticity, ke, etc.) will not be computed.",
-                RuntimeWarning,
-            )
+        raise ValueError(
+            f"Cannot execute solve diagnostics (diagnostic-solve): missing required inputs: {missing_keys}. "
+            f"config['compute_diagnostics']=True but required data is missing. "
+            f"Ensure checkpoint contains all diagnostic-solve data."
+        )
 
     defer_final_solve = bool(
         config.get("_native_boundary_output", False)
@@ -9367,7 +8973,7 @@ def execute_rk_step(
             nEdgesOnCell=state_dict["nEdgesOnCell"],
             nEdgesOnEdge=state_dict["nEdgesOnEdge"],
             edgesOnEdge=state_dict["edgesOnEdge"],
-            # State variables (may come from large-step-recovery recovery)
+            # State variables (may come from large-step recovery)
             u=get_tensor_diagnostic_solve("u"),
             h=get_tensor_diagnostic_solve("h"),
             rk_step=rk_step_diagnostic_solve,
@@ -9421,7 +9027,7 @@ def execute_rk_step(
             # The next RK stage must consume the just-exchanged vintage.
             result["scalars_new"] = result["scalars"]
 
-    # Chain tap: diagnostics ready for the next RK stage's dynamics-tendency.
+    # Diagnostics ready for the next RK stage's dynamics-tendency.
     sync_chain_tendency_aliases()
 
     return result

@@ -110,10 +110,9 @@ def merge_by_gather(original: torch.Tensor, update: torch.Tensor, axis: int, pos
                     take: torch.Tensor) -> torch.Tensor:
     """``original`` with the columns where ``take`` holds replaced by their buffer rows of ``update``.
 
-    A gather and a select, never a scatter into a buffer: Inductor (torch 2.8) fused a later reader
-    of an ``index_copy`` result with the pre-scatter values (TEMPO's rain-number tendency in the
-    compiled sedimentation tiers, round-4 log entry 3). ``position`` is ``buffer_positions(need)``;
-    the values are copied unchanged.
+    A gather and a select rather than a scatter: Inductor (torch 2.8) fused a later reader of an ``index_copy``
+    result with the pre-scatter values (TEMPO's rain-number tendency in the compiled sedimentation tiers).
+    ``position`` is ``buffer_positions(need)``; the values are copied unchanged.
     """
     shape = [1] * original.ndim
     shape[axis] = position.shape[0]

@@ -314,7 +314,7 @@ def forecast_processes(device: str, *, timeout_seconds: int = 300):
     """Bind torchrun ranks to exclusive GPUs, with Gloo only for CPU setup/control.
 
     NCCL carries numerical CUDA communication. CPU uses the same spatial path
-    with Gloo for Studio checks. Only groups created here are destroyed here.
+    with Gloo. Only groups created here are destroyed here.
     A rank that fails prints its error and leaves at once with exit code 1, so
     torchrun stops every rank: the other ranks may wait for it in a collective,
     and destroying the groups can wait for them until the timeout.

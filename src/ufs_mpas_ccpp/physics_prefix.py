@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Selected UFS physics prefix through interstitial2 and one surface-layer call."""
+"""Selected physics prefix through interstitial2 and one surface-layer call."""
 
 from __future__ import annotations
 
@@ -77,7 +77,7 @@ class PhysicsPrefixControl:
         ):
             raise ValueError("inconsistent physics prefix surface controls")
         if self.surface_layer.sfc_z0_type not in (-1, 0):
-            raise NotImplementedError("R4 Wang roughness coefficients are not rebased")
+            raise NotImplementedError("Wang roughness coefficients are not rebased")
 
 
 @dataclass(frozen=True)
@@ -246,7 +246,7 @@ def allocate_physics_prefix_scratch(
     scratch["dqdt"] = _zero_like(statein.qgrs)
     layout = mpas_tempo_layout()
     if statein.qgrs.shape != (ncol, nlev, layout.ntrac):
-        raise ValueError("physics scratch requires the R4 ten-tracer layout")
+        raise ValueError("physics scratch requires the ten-tracer layout")
     scratch["otsptflag"] = static_tensor(layout.otsptflag, dtype=torch.bool, device=device)
     for name in ("vdftra", "dvdftra", "ten_q"):
         scratch[name] = _zero_like(statein.qgrs)
@@ -406,7 +406,7 @@ def _interstitial_2(
             # Area-weighted over land, ice and open water (flag_cice is false: uncoupled).
             frland = scratch["frland"]
             ice_fraction = (1.0 - frland) * surface.fice
-            # A1: a huge placeholder (no open water) has zero weight; it enters as the ice value so
+            # A huge placeholder (no open water) has zero weight; it enters as the ice value so
             # that the derivative with respect to fice stays finite. The forward value is unchanged.
             water = scratch["adjsfculw_water"]
             water = torch.where(water == control.composites.huge, scratch["adjsfculw_ice"], water)
@@ -451,7 +451,7 @@ def prepare_physics_prefix(
 ) -> PhysicsPrefixResult:
     """Execute the source's seven calls once; no Stateout reseed or second pass."""
     if statein.qgrs.shape[2] != 10:
-        raise ValueError("physics prefix requires the selected R4 ten-tracer layout")
+        raise ValueError("physics prefix requires the selected ten-tracer layout")
     for value in (control.dxmin, control.dxinv):
         if isinstance(value, torch.Tensor) and value.device != statein.tgrs.device:
             raise ValueError("physics prefix area scaling must share the state device")

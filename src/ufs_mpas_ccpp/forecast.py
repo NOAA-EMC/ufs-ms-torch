@@ -29,8 +29,8 @@ Values retain the state's working dtype (float64 or float32). The fields are sta
 (pinned on CUDA, stream-ordered copies) and one background thread writes the files, so the next
 interval runs while the previous one is written; the driver waits for the writer at the end and
 re-raises its error (at the next output time, at the end, or attached to the driver's own error).
-Files become visible only after a complete write. Existing output names are never overwritten;
-the driver checks planned names before cold initialization, on every distributed rank.
+Files become visible only after a complete write. The driver refuses to overwrite an existing output
+name and checks the planned names before cold initialization, on every distributed rank.
 When the command ends, each rank writes ``run-<start UTC>.json`` into its output folder: the command, options,
 package versions, device, rank, status, wall time and peak host (and CUDA) memory, and for each output time the
 wall time since the start of the forecast call (after a device synchronization) and the CUDA peak so far. Rank 0
@@ -39,7 +39,7 @@ also prints one line per output time.
 ``operational_profile`` sets the runtime switches of a forecast: observers off, the shortwave
 daylit bound of the run, step graphs on (CUDA graphs on GPU, the eager emulator on CPU; one
 ``StepGraphRunner`` for the whole forecast, so each step variant records once), no column chunk (every
-scheme full batch over the owned columns, radiation included), and the qualified compile policy
+scheme full batch over the owned columns, radiation included), and the exact compile policy
 (whole-scheme compile off by default; on CPU float64 compiled equals eager bitwise). Overflowed compaction buffers rerun one rung up (``on_overflow="rerun"``).
 With step graphs disabled, global and CPU-partitioned forecasts retain native-five phases across output times.
 """
@@ -253,7 +253,7 @@ def _screen_level_metadata(name):
 
 
 def surface_snow_fields(state: CoupledCycleState) -> dict[str, torch.Tensor]:
-    """Read source grid composites, not a second sum of land/ice/layer snow.
+    """Read the source grid composites of snow (no second sum over land, ice and layers).
 
     weasd is mm liquid water (numerically kg m-2); snowd is mm physical depth.
     The surface composite already includes tile fractions and excludes canopy.
@@ -275,7 +275,7 @@ def _surface_snow_metadata(name):
 
 
 def _surface_flux_interval(arguments, interval):
-    """Admit aligned one-hour source integrals, never incomplete radiation buckets."""
+    """Admit aligned one-hour source integrals; an incomplete radiation bucket is refused."""
     dt = arguments["config"]["config_dt"]
     seconds = SURFACE_FLUX_SECONDS
     reset, clock, radiation = (arguments[name] for name in ("radiation_reset", "clock_control", "radiation_config"))
@@ -1101,7 +1101,7 @@ def _peak_memory(device: torch.device) -> dict[str, int]:
 
 
 def write_run_record(folder: Path, record: Mapping[str, Any]) -> Path | None:
-    """``run-<start>.json`` in ``folder`` (the rank's output folder), if the folder exists; never replaces a file."""
+    """``run-<start>.json`` in ``folder`` (the rank's output folder), if the folder exists; an existing file raises."""
     if not folder.is_dir():
         return None
     path = folder / f"run-{record['started'].replace(':', '').replace('-', '')}.json"
@@ -1110,7 +1110,7 @@ def write_run_record(folder: Path, record: Mapping[str, Any]) -> Path | None:
     return path
 
 
-def main(argv: list[str] | None = None) -> None:
+def command_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("case")
     parser.add_argument("output_dir")
@@ -1131,11 +1131,13 @@ def main(argv: list[str] | None = None) -> None:
                         help="run ordinary intervals without CUDA graph capture")
     parser.add_argument("--no-history", dest="history", action="store_false",
                         help="write diagnostics without the full-state history stream")
-    parser.add_argument("--checkpoint-hours", type=float, help="save a full coupled checkpoint; retain the latest two")
-    parser.add_argument("--resume", type=Path, help="resume a full coupled checkpoint to the absolute --hours lead time")
-    parser.add_argument("--resume-latest", action="store_true", help="admit the latest usable checkpoint in this output directory")
-    parser.add_argument("--complete-cycle", action="store_true", help="publish COMPLETE.json after native diagnostic checks")
-    options = parser.parse_args(argv)
+    return parser
+
+
+def main(argv: list[str] | None = None, *, parser: argparse.ArgumentParser | None = None,
+         run_options: tuple[str, ...] = ()) -> None:
+    """Run the forecast command; ``run_options`` names options of ``parser`` passed on to ``run_forecast``."""
+    options = (parser or command_parser()).parse_args(argv)
     if torch.get_num_interop_threads() != 1:
         torch.set_num_interop_threads(1)
     if options.threads:
@@ -1175,9 +1177,7 @@ def main(argv: list[str] | None = None) -> None:
                          scheme_compile=options.scheme_compile or options.compile,
                          dycore_compile=options.dycore_compile or options.compile, step_graphs=options.step_graphs,
                          partition_path=options.partition, owned_order=options.owned_order, history=options.history,
-                         checkpoint_hours=options.checkpoint_hours, resume=options.resume,
-                         resume_latest=options.resume_latest, complete_cycle=options.complete_cycle,
-                         on_output=progress)
+                         on_output=progress, **{name: getattr(options, name) for name in run_options})
             record["status"] = "complete"
         except BaseException as error:
             record["status"] = f"failed: {type(error).__name__}: {error}"

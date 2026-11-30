@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Native bridge to the existing UFS radiation group and its persistent writes.
+"""Native bridge to the existing radiation group and its persistent writes.
 
 The selected MPAS driver creates/resets/destroys Interstitial for every group.
 Only Radtend, radiation Coupling/Intdiag members, Cldprop and Tbd persist here.
@@ -81,9 +81,8 @@ compile_policy._compiled[_sw_daylit_columns] = _sw_column_regions
 
 # The McICA layer steps read their layer's words as slices of the tempered twist block, in place. The LW and SW
 # sweep blocks and the SW band layer chunks read layer slices and band rows of whole-column or whole-spectrum arrays:
-# normalization copied 9,155 of them per 60 km radiation step (85 ms of RTX PRO 6000 kernels). The LW band
-# transport reads each band's g-point rows of the level-major inference gas optics (strided views, which
-# normalization would copy).
+# normalization copied 9,155 of them per 60 km radiation step (85 ms of GPU kernels). The LW band transport reads
+# each band's g-point rows of the level-major inference gas optics (strided views, which normalization would copy).
 _BORROWED_INPUTS = (_longwave_absorption_v17, _longwave_sources_tensor, _sw_daylit_optics, _mcica_layer_maxrand,
                     _mcica_layer_dcorr, _lw_down_levels, _lw_up_levels, _lw_scatter_up_levels, _lw_scatter_down_levels,
                     _lw_finish_levels, _sw_layer_levels, _sw_adding_levels, _sw_flux_levels, _sw_band_layer_levels,
@@ -93,7 +92,7 @@ _BORROWED_INPUTS = (_longwave_absorption_v17, _longwave_sources_tensor, _sw_dayl
 def _radiation_tensor_region(fn):
     # Avoid repeated forward copies of call-local preparation: the interpolation plan and band Planck tables
     # are views into buffers their compiled producer shares, and layout normalization copied them at every
-    # call while the originals stayed live (6.2 GiB at the 60 km LW absorption peak, round-4 G4a). These
+    # call while the originals stayed live (6.2 GiB at the 60 km LW absorption peak). These
     # islands only read their inputs. AD keeps the canonical layouts: strided reductions need a separate
     # adjoint envelope.
     borrowed = not torch.is_grad_enabled() and fn in _BORROWED_INPUTS
@@ -163,7 +162,7 @@ _SURFACE_INPUTS = (
 
 @dataclass(frozen=True)
 class RadiationCarry:
-    """Column-first persistent radiation members of the selected UFS containers."""
+    """Column-first persistent radiation members of the selected containers."""
 
     radtend: Mapping[str, torch.Tensor]
     coupling: Mapping[str, torch.Tensor]
@@ -172,7 +171,7 @@ class RadiationCarry:
     phy_f3d: torch.Tensor
 
     @classmethod
-    def allocate_r4(cls, *, ncol: int, nlev: int, device, ndtend: int | None = None,
+    def allocate(cls, *, ncol: int, nlev: int, device, ndtend: int | None = None,
                     h2o_diagnostics: bool = False, dtype: torch.dtype = torch.float64) -> RadiationCarry:
         if any(type(n) is not int or n < 1 for n in (ncol, nlev)):
             raise ValueError("radiation allocation requires positive static dimensions")
@@ -354,7 +353,7 @@ def reset_radiation_diagnostics(
     reset: bool | None = None,
     region=None,
 ) -> RadiationCarry:
-    """CCPP_driver timestep bucket reset; never clears held heating or cloud carries.
+    """CCPP_driver timestep bucket reset; held heating and cloud carries stay.
 
     With the static ``step_index`` the reset step is decided on the host (the device asserts
     ``kdt == step_index``, or with step graphs that ``kdt`` makes the same decision): other steps
@@ -416,7 +415,7 @@ def reset_physics_diagnostics(
     step_index: int | None = None, h2o_phys: bool = False, reset: bool | None = None,
     region=None,
 ) -> RadiationCarry:
-    """CCPP_driver/diag_phys_zero for represented selected UFS diagnostics.
+    """CCPP_driver/diag_phys_zero for represented selected diagnostics.
 
     This scope has Noah-MP, no IAU, MYNN or optional UGWP diagnostics; H2O physics with h2o_phys.
     Forecast-total precipitation survives a normal bucket reset. Held radiation,
@@ -524,7 +523,7 @@ def radiation_group_inputs(
         or seeds.icsdlw.shape != (ncol,)
     ):
         raise ValueError(
-            "native radiation requires the R4 ten-tracer/four-phy-field layout"
+            "native radiation requires the ten-tracer/four-phy-field layout"
         )
     state = {name: getattr(sfcprop, name) for name in _SURFACE_INPUTS}
     state.update(
@@ -535,12 +534,10 @@ def radiation_group_inputs(
     )
     # Radiation works level-major ([nlev, ncol], columns contiguous). The views its computation reads are copied
     # once into that layout: every array radiation derives from them (interpolation plans, the g-point arrays)
-    # then shares one layout, and no fused kernel mixes column-strided and column-contiguous operands.
-    # Inputs already in that layout (state in Fortran order) are not copied. Fields
+    # then shares one layout, and no fused kernel mixes column-strided and column-contiguous operands. Inputs already in that layout (state in Fortran order) are not copied. Fields
     # radiation only passes on (winds, the previous heating rates, fluxr, phy_f3d) stay views. Values unchanged.
     # With the radiation compiled and no gradient, the copies are one compiled region: Inductor tiles each transpose
-    # (an eager transposing copy reads with a column stride; gq0's took 6 ms per 60 km radiation step on the RTX PRO
-    # 6000).
+    # (an eager transposing copy reads with a column stride; gq0's took 6 ms per 60 km radiation step on a GPU).
     copies = (compiled(_level_major_copies)
               if scheme_compile_selected("run_native_radiation") and not torch.is_grad_enabled()
               else _level_major_copies)
@@ -563,7 +560,7 @@ def radiation_group_inputs(
     if columns is not None:  # the level-major copies are on the aligned columns already (their extent differs)
         state = take(state, columns, axis=-1, ncol=ncol)
     state["si"] = torch.ones(nlev + 1, dtype=statein.prsl.dtype, device=statein.prsl.device)
-    # MPAS creates and destroys Interstitial around EACH group, including radiation.
+    # MPAS creates and destroys Interstitial around each group, including radiation.
     zero_layer = torch.zeros_like(state["prsl"])
     state["clouds_prev"] = zero_layer.unsqueeze(0).expand(9, *zero_layer.shape)
     for name in (
@@ -617,7 +614,7 @@ def _aligned_index(ncol: int, device: torch.device) -> torch.Tensor:
     device, so CPU and GPU run one form and the CPU checks cover the code the GPU runs. Calls with gradients keep
     their columns: their whole-column forms read no slices in place. The padding is 1 to 4 columns (4 for a count
     already a multiple of four), so every count takes the same gathers and copies and the work per column does not
-    depend on the count.
+    depend on the count (checks/test_efficiency.py).
     """
     pad = COLUMN_ALIGNMENT - ncol % COLUMN_ALIGNMENT
     return torch.cat((torch.arange(ncol, device=device), torch.full((pad,), ncol - 1, device=device)))
@@ -731,7 +728,7 @@ def run_native_radiation(
         (clock.lsswr == config.lsswr) & (clock.lslwr == config.lslwr),
         "static radiation selection disagrees with the device clock",
     )
-    # atmos_model seeds Stateout before the gate, but calls no cap on skipped steps.
+    # atmos_model seeds Stateout before the radiation test, but calls no cap on skipped steps.
     if not (config.lsswr or config.lslwr):
         return NativeRadiationResult(Stateout.from_statein(statein), sfcprop, carry, {})
     config.require_supported()
@@ -751,7 +748,7 @@ def run_native_radiation(
     )
     if indices != (88, 2, 3, 4, 5, 6, 7, 10, 10, 1, 2, 3):
         raise ValueError(
-            "native radiation requires the selected R4 tracer/radius indices"
+            "native radiation requires the selected tracer/radius indices"
         )
     if tables is None or tables.device != statein.prsl.device:
         raise ValueError("native radiation coefficients must share the state device")

@@ -7,7 +7,7 @@ The coupled model runs in the floating dtype of its case. Float64 is the default
 dtype (cases are prepared in float64 and stay bitwise to the Fortran-derived references); float32
 is separately qualified. Runtime code takes its working dtype from a state tensor it already
 holds (``x.dtype``). FP32 uses FP64 evaluation at selected powers, then rounds once, on CPU and
-CUDA alike; PyTorch 2.8 scalar/SIMD power differences otherwise change results with spatial ownership.
+CUDA alike; scalar/SIMD power differences otherwise change results with spatial ownership.
 ``ufs_physics_common.precision.working_power`` defines this
 on-device, differentiable precision policy. It does not change FP64 arithmetic.
 
@@ -23,7 +23,7 @@ interpolation). McICA uses the same integer Mersenne-Twister words in both preci
 FP64 uniforms divide by ``2**32 - 1``, while FP32 uses exact integer threshold predicates.
 Host tables (fpvs, CO2) are built in float64 and held in the working dtype.
 
-Where float32 loses meaning (recorded 2026-10-21, not tuned; revisit before float32 science runs):
+Where float32 loses meaning (these thresholds are not tuned for float32):
 - ``eps_scaled`` guards keep the float64 count of rounding steps: ``reverse.py`` mass check (1e-10 is
   4.5e5 ulp, 5.4e-2 relative in float32: the check no longer catches a vapour-basis error) and the
   SAMF water/energy reconciliation (``samf_interstitials.py`` 5e-13, 2.7e-4 in float32).
@@ -42,7 +42,7 @@ Where float32 loses meaning (recorded 2026-10-21, not tuned; revisit before floa
   ~n*eps relative error over 10,242 columns in float32.
 - TEMPO collection and freezing tables (``real(table_dp)`` in module_mp_tempo_params.F90) and its
   ``real(dp)`` diagnostics are float32 here.
-- The dycore's compiled normal-mode AD is qualified for float64 only (``compile_utils.py`` 3863);
+- The dycore's compiled normal-mode AD is qualified for float64 only (``compile_utils.py``);
   float32 runs the no-grad and eager differentiable paths.
 """
 
@@ -143,7 +143,7 @@ def prepare_case(case: Mapping[str, Any], *, dtype: torch.dtype | str | None = N
 
     Inspect every leaf, even when the primary state already has the requested
     dtype. A single memo keeps aliases shared across native, mesh and arguments.
-    The input case is never modified.
+    The input case is not modified.
     """
     from mpas_pytorch.state import (
         _BOUNDARY_MARKER, _live_boundary_snapshot, has_complete_step_boundary,

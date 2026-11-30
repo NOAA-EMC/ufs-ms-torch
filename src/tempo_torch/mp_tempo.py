@@ -3,10 +3,9 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """CCPP ``mp_tempo`` / ``mp_tempo_post`` wrapper semantics over the torch-native TEMPO runtime.
 
-This follows ``MP/TEMPO/mp_tempo.F90:mp_tempo_run`` and
-``mp_tempo_post.F90:mp_tempo_post_run``
-around the unchanged TEMPO v3 core, for the configuration the GFS v17
-suite uses: no aerosol-aware and no hail-aware fields (the optional
+This mirrors ``MP/TEMPO/mp_tempo.F90:mp_tempo_run`` and
+``mp_tempo_post.F90:mp_tempo_post_run`` of the GFS v17 TEMPO+RRTMGP suite
+around the unchanged TEMPO v3 core, for the configuration that suite uses: no aerosol-aware and no hail-aware fields (the optional
 ``nc/nwfa/nifa/ng/volg`` arrays are absent) and no ``land_input``.
 
 Per call (``mp_tempo.F90:430-575``):
@@ -65,7 +64,7 @@ from tempo_torch.parameters import TABLE_SPECS
 
 
 CON_G = 9.80665  # physcons.F90 con_g
-# MPAS tracer table of the GFS v17 TEMPO configuration: qv qc qr qi qs qg ni nr sgs_tke o3mr.
+# MPAS tracer table of the GFS v17 TEMPO suite: qv qc qr qi qs qg ni nr sgs_tke o3mr.
 MPAS_NTRAC = 10
 MPAS_TRACER_INDEX: Mapping[str, int] = {
     "ntqv": 1,
@@ -160,7 +159,7 @@ class MpTempoInitialization:
 def mp_tempo_init(*, spechum: torch.Tensor, tables: torch_native.TorchFrozenTables,
     semi_sedi: bool, convert_dry_rho: bool = True, restart: bool = False,
     is_initialized: bool = False, do_sat_adj: bool = False) -> MpTempoInitialization:
-    """``mp_tempo_init`` without aerosols, using prepared frozen coefficients.
+    """Non-aerosol TEMPO initialization from the prepared coefficient tables.
 
     Host constants and their derived coefficients use the existing import-time
     UFS profile. Load and authenticate tables outside numerics, then pass their

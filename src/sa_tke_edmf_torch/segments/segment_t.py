@@ -15,7 +15,7 @@ from sa_tke_edmf_torch.diagnostics import diagnostic_slots, set_diagnostic_
 def run(state: SaTkeEdmfState) -> SaTkeEdmfState:
     """``GFS_PBL_generic_post_run`` tendency handling.
 
-    ``config["tend_opt_pbl"]`` (default 1) selects the Fortran ``case_PBL_ten`` branch:
+    ``config["tend_opt_pbl"]`` (default 1) selects the ``case_PBL_ten`` branch of the Fortran:
     1 apply now, 2 add to the dtdt/dudt/dvdt/dqdt sums, 3 add to the sums and apply
     them, 4 leave state and sums unchanged. With ``ldiag3d`` the PBL slices of dtend
     are overwritten using source dtidx and globally unpacked tracers. Profiles

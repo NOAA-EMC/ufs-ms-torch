@@ -409,8 +409,8 @@ def proven_index_backend(options: dict[str, Any]) -> Callable[..., Any]:
 
     Dynamo keys cached graphs by backend identity. compile_utils creates one
     wrapper per specialization key, and per-wrapper backends filled each
-    region's cache until Dynamo hit recompile_limit and ran it eager (GPU
-    session nccl-r3b: 7194 instead of 1888 kernels per step).
+    region's cache until Dynamo hit recompile_limit and ran it eager (7194
+    instead of 1888 GPU kernels per step).
     """
     checked_options = {**options, "assert_indirect_indexing": True}
     unchecked_options = {**options, "assert_indirect_indexing": False}

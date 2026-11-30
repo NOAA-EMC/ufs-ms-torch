@@ -16,7 +16,7 @@ from sa_sas_deep_convection_torch.thermo import _fpvs_table_for_device
 
 
 def run(state: SaSasDeepConvectionState) -> SaSasDeepConvectionState:
-    """Run lines 2573-2776 of ``samfdeepcnv_run`` for the approved active case."""
+    """Run lines 2573-2776 of ``samfdeepcnv_run``."""
     _, KM, NN, NTR, NTC = runtime_dimensions(state)
 
     cnvflg = state.require("cnvflg")
@@ -194,8 +194,6 @@ def _asqec_environment_updraft_block(
     c1: torch.Tensor,
     progsigma: bool,
     ncloud: int,
-    *,
-    heat_microblock: int = 0,
 ) -> tuple[torch.Tensor, ...]:
     KM = q1.shape[1]
     dxcrtas = 500.0e3 if progsigma else 8.0e3
@@ -274,24 +272,13 @@ def _asqec_environment_updraft_block(
     hlayer = asqec[:, None] & (lv > kb[:, None]) & (lv <= ktcon[:, None])
     hkeep, hsource = rows(1.0 - tem1), rows(tem * 0.5 * (heo[:, cur] + heo[:, prev]))
     hden, hlayer_rows = rows(torch.where(hlayer, 1.0 + tem - tem1, 1.0)), rows(hlayer)
-    if heat_microblock:
-        # Keep the heat anomaly through the buoyancy consumer, not only the scan.
-        anchor = heo[:, :1]
-        source = rows(tem * 0.5 * ((heo[:, cur] - anchor) + (heo[:, prev] - anchor)))
-        anomaly = chunks._blocked_affine_recurrence(
-            hkeep, (source,), hden, hlayer_rows, rows(hcko[:, cur] - anchor),
-            hcko[:, 0] - anchor[:, 0], microblock=heat_microblock).movedim(0, 1)
-        updated = torch.where(hlayer, anomaly + anchor, hcko[:, cur])
-        hcko = chunks.place_levels(hcko, updated, 1)
-        xdby = torch.where(hlayer, anomaly + (anchor - heso[:, cur]), hcko[:, cur] - heso[:, cur])
-    else:
-        carry, cells = hcko[:, 0], []
-        for index in range(KM - 2):
-            candidate = (hkeep[index] * carry + hsource[index]) / hden[index]
-            carry = torch.where(hlayer_rows[index], candidate, hcko[:, index + 1])
-            cells.append(carry)
-        hcko = chunks.place_cells(hcko, cells, 1)
-        xdby = hcko[:, cur] - heso[:, cur]
+    carry, cells = hcko[:, 0], []
+    for index in range(KM - 2):
+        candidate = (hkeep[index] * carry + hsource[index]) / hden[index]
+        carry = torch.where(hlayer_rows[index], candidate, hcko[:, index + 1])
+        cells.append(carry)
+    hcko = chunks.place_cells(hcko, cells, 1)
+    xdby = hcko[:, cur] - heso[:, cur]
 
     in_updraft = asqec[:, None] & (lv > kb[:, None]) & (lv < ktcon[:, None])
     buoy = asqec[:, None] & (lv >= kbcon[:, None]) & (lv < ktcon1[:, None])

@@ -208,7 +208,7 @@ def warm_slice(warm: Callable[[Any], Any], columns: Any, *, count: int, axis: in
 
     The eager first call only fills caches; on WARM_COLUMNS columns it does not set the memory peak, as a
     whole eager chunk or batch did. A slice may overflow a compaction buffer the whole batch fits: its
-    overflow bits are discarded (the flag is put back), so it never forces a rerun.
+    overflow bits are discarded (the flag is put back), so it does not force a rerun.
     """
     device = next(t for t in _tensors(columns) if t.ndim and t.shape[axis] == ncol).device
     flag = overflow_flag(device)

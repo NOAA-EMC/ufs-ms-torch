@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Coupled steps replayed as CUDA graphs, one graph per step variant (``cycle.step_variant``).
 
-An execution policy around ``run_coupled_cycle``, not a second numerical path: each graph records
+An execution policy around ``run_coupled_cycle`` with the same numerics: each graph records
 one ordinary step and copies its boundary back into the recorded inputs
 (``mpas_pytorch.cuda_graph_timestep.TimestepGraph``), so every replay advances the same tensors.
 The boundary is the coupled state flattened to path -> leaf, without the static step index, which
@@ -19,7 +19,7 @@ pass through unchanged.
 
 A replay records no autograd graph and no forward-mode tangents. Under a derivative request (grad
 mode or an active dual level) the driver therefore advances with ordinary steps
-(``run_coupled_interval``), the qualified differentiable path.
+(``run_coupled_interval``).
 
 Replays accumulate the compaction overflow flag; the driver reads it every
 ``runtime_policy.overflow_check_steps()`` replays (one host sync per window). On overflow it restores

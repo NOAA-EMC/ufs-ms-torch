@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Exact-numerics policy for ``torch.compile`` over whole physics schemes.
 
-Measured on torch 2.8.0 with captured coupled inputs (2026-10-15):
+Measured with captured coupled inputs:
 
 * Inductor lowers ``x / c`` for a Python constant ``c`` to ``x * (1 / c)``, and
   ``x ** n`` for scalar ``n`` to multiplication chains (|n| >= 4, n <= -2) or to
@@ -33,7 +33,7 @@ Measured on torch 2.8.0 with captured coupled inputs (2026-10-15):
 * Metal permits 31 separately bound buffers. A four-node fusion of recurrence assembly can
   still require 76 buffers. Bound MPS fusion by external reads plus all produced buffers,
   not only node count; this conservative estimate includes stores that codegen may remove.
-  Static-shape regions can then retain useful fusion without a global four-node cap (G225).
+  Static-shape regions can then retain useful fusion without a global four-node cap.
   Scalar backward addition chains can already exceed this limit before scheduling. Realize
   their existing operands before combining more than 30 distinct reads; addition order stays fixed.
 * Torch 2.8's ``pointless_convert`` removes CPU FP64 -> FP32 -> FP64 chains,
@@ -52,15 +52,14 @@ Measured on torch 2.8.0 with captured coupled inputs (2026-10-15):
   activation that other saved views (``unbind`` of one buffer) still read. Compiled VJPs were off
   by up to 7 % on random inputs and by 1e7 relative in the coupled radiation entry, while the
   forward, the FX graphs run eagerly and each compiled graph on cloned inputs were exact
-  (2026-10-18, torch 2.8.0, CPU). Off in this policy; it changes where results are stored, not
-  their values.
+  (torch 2.8.0, CPU). Off in this policy; it changes where results are stored, not their values.
 * Inductor decomposes ``aten._assert_async`` to nothing (torch 2.8 ``_inductor/decomposition.py``),
   and AOT tracing drops the one-argument form as dead code, so every finiteness, error-flag and
-  bound check inside a compiled region is off: a NaN raises in eager, not compiled (2026-10-21).
+  bound check inside a compiled region is off: a NaN raises in eager but not in compiled code.
   The coupled interval driver checks the cycle state's finiteness outside compiled code instead
   (``cycle.run_coupled_interval``). Torch 2.15 lowers ``_assert_async.msg`` to a device assertion
-  and realizes its predicate: at 60 km (RTX PRO 6000, FP32, CUDA step graphs) the predicates added
-  20,600 reductions and 302 ms to the 10-step graph period (arm t215h against r79). The policy keeps
+  and realizes its predicate: at 60 km (FP32, CUDA step graphs) the predicates added
+  20,600 reductions and 302 ms to the 10-step graph period. The policy keeps
   torch 2.8's decomposition (``_policy_decompositions``), so the contract above holds on both.
 * Torch 2.15 lowers a one-dimension right pad on a non-CPU device as ``cat([x, fill])``
   (``lowering._pad_as_cat``). When ``x`` has another consumer the cat becomes a ``ConcatKernel``: ``x``
@@ -69,8 +68,7 @@ Measured on torch 2.8.0 with captured coupled inputs (2026-10-15):
   (``_keep_pad_lowering``); both store the same values.
 
 CPU backward reductions use ATen's tensor sum so parameter gradients keep eager's
-accumulation order and operand layout. Full backward reductions use it on CUDA too. Functional VJP regions
-use the same backward compilation policy. Accumulating index puts and scatter adds use
+accumulation order and operand layout. Full backward reductions use it on CUDA too. Accumulating index puts and scatter adds use
 functional ATen outputs: repeated-index gradients keep the native accumulation order,
 and consumers depend on the completed accumulation rather than a mutable zero buffer.
 CPU loop reshaping preserves manually installed allocation and mutation-order dependencies.
@@ -84,8 +82,8 @@ differences surviving in subnormal ice-number tracers. In FP64 Inductor's scalar
 ``torch.sum`` over a dimension in index order, while eager ATen adds the vector lanes first (four
 float64 values on arm64: ``(x0 + x2) + (x1 + x3)``); a recompiled variant can switch to the scalar
 code. The SA-TKE negative-energy borrowing sum then gave 1 ulp of TKE in one x1.10242 column at
-cycle 15 and a different 25-cycle state (2026-10-27); Noah-MP soilwater ``rsat`` gave 1 ulp of
-``runoff`` in one x1.163842 column (2026-10-21).
+cycle 15 and a different 25-cycle state; Noah-MP soilwater ``rsat`` gave 1 ulp of
+``runoff`` in one x1.163842 column.
 CPU floating minimum/maximum also keep ATen and its operand layouts. On arm64 their vector bodies
 and scalar tails choose different signed-zero operands. Scalar Inductor code otherwise changes
 one carried Noah-MP canopy-evaporation zero at +354 h, despite matching every published field.
@@ -159,7 +157,7 @@ def eager_regions_active() -> bool:
 
 
 # True while an orchestration region (``compiled(..., orchestration=True)``) runs or traces, outside its islands.
-# A module global, not a context variable: Dynamo reads it while tracing and guards on it (G257).
+# A module global, not a context variable: Dynamo reads it while tracing and guards on it.
 _orchestrating = False
 
 
@@ -197,7 +195,7 @@ def island(fn: Callable[..., Result], args: tuple, kwargs: dict | None = None, *
 
     While a region traces, ``fn`` is inlined into it (``compiled``). Inside an orchestration region (tracing or
     running) the island runs outside it, through its own region: a graph break while the orchestration traces, so
-    each island stays one region that its repeated calls reuse (G127) and only the code between islands joins the
+    each island stays one region that its repeated calls reuse and only the code between islands joins the
     orchestration graphs.
     """
     kwargs = {} if kwargs is None else kwargs
@@ -415,8 +413,8 @@ def eager_cpu_math_is_libm() -> bool:
 
     torch's macOS arm64 wheels build ATen with SLEEF (``AT_BUILD_ARM_VEC256_WITH_SLEEF``); from torch 2.15 its
     FP64 NEON kernels then evaluate exp, log and pow in vector lanes with SLEEF (within 1 ulp) and pow's last
-    ``n mod 4`` elements with libm, so results depend on position. The Fortran code calls libm. This
-    repository's validation build omits that define (README "Environment"); this probe tells the two apart.
+    ``n mod 4`` elements with libm, so results depend on position. The Fortran reference calls libm. The
+    validation build omits that define; this probe tells the two apart.
     """
     import math
 
@@ -497,7 +495,7 @@ def _make_cuda_reduction_fusion(original):
 
     Inductor fuses such nodes into the reduction loop when the sizes match, so a long pointwise computation that
     only shares the iteration space runs inside a per-row reduction kernel: TEMPO's microphysics rates beside the
-    column ``any`` of their supersaturation ran at 77-94 GB/s, 25 ms per 60 km step on an RTX PRO 6000,
+    column ``any`` of their supersaturation ran at 77-94 GB/s, 25 ms per 60 km step on one GPU,
     where the same rates as pointwise kernels run at 0.7-1.5 TB/s. The reduction reads the buffers it needs. Values
     do not change: Triton contracts no multiply-adds under this policy (``_no_fp_fusion``).
     """
@@ -611,7 +609,7 @@ def _tensor_constant_triton_index() -> None:
 
     Inductor 2.8 tests only ``sympy.Integer`` for constant indices. A gather whose
     indirect index folds to a literal prints as e.g. ``1800 + 18*(9)`` and is passed
-    to ``tl.broadcast_to``, which Triton rejects (whole-scheme SATMEDMF on an A100).
+    to ``tl.broadcast_to``, which Triton rejects (whole-scheme SATMEDMF on CUDA).
     Only purely numeric index strings change; arithmetic on data is untouched.
     """
     import dataclasses
@@ -653,7 +651,7 @@ def _normalize_tiling_solutions() -> None:
     Normalize before solving too: FloorDiv/ModularIndexing validation substitutes
     the solution back into the index expression. Keep all coalescing heuristics.
     A zero solution is no tile: the analyzer would divide the variable's range by it
-    (ZeroDivisionError compiling the UGWP v1 ``ngw_solv2`` training graph on CUDA, 2026-10-28).
+    (ZeroDivisionError compiling the UGWP v1 ``ngw_solv2`` training graph on CUDA).
     """
     from torch._inductor import tiling_utils
     from torch.utils._sympy.functions import Identity
@@ -719,7 +717,7 @@ def _keep_cpu_narrowing_casts() -> None:
             entry.extra_check = safe
             found = True
     if not found:
-        raise RuntimeError("exact-numerics policy requires the Torch 2.8 conversion-chain pattern")
+        raise RuntimeError("exact-numerics policy requires Inductor's conversion-chain pattern")
 
 
 def _widen_reduction_configs(configs, size_hints, max_warps=32):
@@ -816,7 +814,7 @@ def _reclaim_driver_autotune_oom(original):
     (autotune benchmarks and kernel launches).
 
     A spilling kernel's locals live in driver local memory, sized at its first launch for every
-    resident thread (13.6 KB per thread measured at 60 km, about 3 GB on an A100). The caching
+    resident thread (13.6 KB per thread measured at 60 km, about 3 GB on a large GPU). The caching
     allocator does not count it: after a radiation step it may hold most of the device as unused
     cache, and the launch (or an autotune benchmark) then fails with a driver out-of-memory error.
     A failed launch has not run, so one retry after the cache is released repeats nothing. Both launchers
@@ -933,7 +931,8 @@ def _policy_worker_compile_triton(load_kernel, extra_env, extra_config):
 def install_exact_numerics() -> None:
     """Make Inductor keep eager's arithmetic for the measured cases; idempotent.
 
-    The patches replace torch 2.8.0's own Inductor bodies, so any other release raises ``RuntimeError``."""
+    The patches replace Inductor bodies of the supported torch release, so any other release raises
+    ``RuntimeError`` (``torch_compat.require_supported_torch``)."""
     torch_compat.require_supported_torch()
     global _installed
     if _installed:
@@ -982,14 +981,14 @@ def install_exact_numerics() -> None:
         _make_cpu_clamp(lowering.minimum, lambda x, m: lowering.ops.gt(x, m), aten.clamp_max.default))
     config.cpp.simdlen = 1
     config.inplace_buffers = False  # in-place reuse overwrote aliased saved views (module docstring)
-    # Triton launch shapes by coordinate descent (GPU kernels only; CPU code has no Triton launch). RTX PRO 6000,
-    # 60 km FP32: the 10-step graph period fell 4.690 -> 4.526 s with equal digests; without it,
-    # in a later build, it rose 3.236 -> 3.434 s. TORCHINDUCTOR_COORDINATE_DESCENT_TUNING=0 turns it off.
+    # Triton launch shapes by coordinate descent (GPU kernels only; CPU code has no Triton launch). At 60 km FP32
+    # the 10-step graph period fell 4.690 -> 4.526 s with equal digests. TORCHINDUCTOR_COORDINATE_DESCENT_TUNING=0
+    # turns it off.
     if "TORCHINDUCTOR_COORDINATE_DESCENT_TUNING" not in os.environ:
         config.coordinate_descent_tuning = True
     # Loop reordering when two kernels fuse; Inductor reorders GPU nodes only (Scheduler.shared_data_after_reordering_loop
-    # returns 0 for CPU nodes). RTX PRO 6000, 60 km FP32: the 10-step graph period fell 3.279 -> 3.238 s (radiation
-    # step kernels -35 ms) with equal digests. TORCHINDUCTOR_LOOP_ORDERING_AFTER_FUSION=0 turns it off.
+    # returns 0 for CPU nodes). At 60 km FP32 the 10-step graph period fell 3.279 -> 3.238 s with equal digests.
+    # TORCHINDUCTOR_LOOP_ORDERING_AFTER_FUSION=0 turns it off.
     if "TORCHINDUCTOR_LOOP_ORDERING_AFTER_FUSION" not in os.environ:
         config.loop_ordering_after_fusion = True
     _tensor_constant_triton_index()
@@ -1065,11 +1064,11 @@ def _global_tables_as_device_constants(gm: torch.fx.GraphModule, example_inputs,
 _BACKWARD_CONFIG = {"triton.autotune_pointwise": False}
 
 
-def _policy_inner_compile(gm, example_inputs, *, functional_vjp=False, **kwargs):
+def _policy_inner_compile(gm, example_inputs, **kwargs):
     from torch._inductor import config
     from torch._inductor.compile_fx import compile_fx_inner
 
-    if kwargs.get("is_backward") or functional_vjp:
+    if kwargs.get("is_backward"):
         _backward_codegen[0] = True
         try:
             with config.patch(_BACKWARD_CONFIG):
@@ -1084,16 +1083,6 @@ def _inductor_backend(gm, example_inputs):
 
     _global_tables_as_device_constants(gm, example_inputs)
     return compile_fx(gm, example_inputs, inner_compile=_policy_inner_compile,
-                      decompositions=_policy_decompositions(example_inputs))
-
-
-def _inductor_vjp_backend(gm, example_inputs):
-    """A functional VJP is a forward FX graph containing backward arithmetic."""
-    from torch._inductor.compile_fx import compile_fx
-
-    _global_tables_as_device_constants(gm, example_inputs)
-    return compile_fx(gm, example_inputs,
-                      inner_compile=functools.partial(_policy_inner_compile, functional_vjp=True),
                       decompositions=_policy_decompositions(example_inputs))
 
 

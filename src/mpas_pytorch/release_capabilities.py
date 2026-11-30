@@ -1,11 +1,10 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Frozen release-preview capability contract.
+"""Devices, dtypes and model scope that the dycore entry points accept.
 
-This module is deliberately data-only.  The CLI, package metadata, release-scope
-documentation test, and configuration rejection tests all consume this one
-definition so that advertised support cannot drift between surfaces.
+The default is CPU float64. ``experimental=True`` also admits CUDA in float32 or float64 and MPS in float32; the
+coupled forecast sets it for GPU, float32 and partitioned runs. The dycore entry points accept no physics suite.
 """
 
 from __future__ import annotations
@@ -75,7 +74,7 @@ _GLOBAL_DYCORE_REGISTRY_DEFAULTS: dict[str, Any] = {
 
 _CAPABILITIES: dict[str, Any] = {
     "schema_version": 1,
-    "product": "MPAS-Atmosphere PyTorch dycore release preview",
+    "product": "MPAS-Atmosphere PyTorch dycore",
     "model": "MPAS-Atmosphere dynamics core",
     "upstream": {"tag": UPSTREAM_TAG, "peeled_commit": UPSTREAM_COMMIT},
     "support": {
@@ -100,7 +99,7 @@ _CAPABILITIES: dict[str, Any] = {
         "qualified_release_support": False,
         "devices": ["cpu", "cuda", "mps"],
         "dtypes": ["float32", "float64"],
-        "constraints": ["MPS float32 only", "single process", "dycore only"],
+        "constraints": ["MPS float32 only", "dycore only", "partitioned runs through the Python API only"],
     },
     "core_surface": {
         "meshes": ["x1.10242", "x1.40962", "x1.163842"],
@@ -142,8 +141,13 @@ _CAPABILITIES: dict[str, Any] = {
 }
 
 
+_EXPERIMENTAL_HINT = (
+    "the default is cpu float64; experimental=True also admits cuda (float32, float64) and mps (float32)."
+)
+
+
 def get_release_capabilities() -> dict[str, Any]:
-    """Return a caller-owned copy of the frozen capability contract."""
+    """Return a copy of the capability table."""
 
     return copy.deepcopy(_CAPABILITIES)
 
@@ -151,7 +155,7 @@ def get_release_capabilities() -> dict[str, Any]:
 def validate_runtime_request(
     *, device: str, dtype: str, physics_mode: str, experimental: bool = False
 ) -> None:
-    """Reject runtime requests outside the release-preview support contract."""
+    """Raise ``MpasUnsupportedCapabilityError`` for a device, dtype or scope outside the table."""
 
     experimental_request = experimental and (
         (device in {"cpu", "cuda"} and dtype in {"float32", "float64"})
@@ -159,19 +163,19 @@ def validate_runtime_request(
     )
     if device != "cpu" and not experimental_request:
         raise MpasUnsupportedCapabilityError(
-            f"Unsupported device {device!r}; this release preview supports only 'cpu'.",
+            f"Unsupported device {device!r} with dtype {dtype!r}; {_EXPERIMENTAL_HINT}",
             capability="device",
             requested=device,
         )
     if dtype != "float64" and not experimental_request:
         raise MpasUnsupportedCapabilityError(
-            f"Unsupported dtype {dtype!r}; this release preview supports only 'float64'.",
+            f"Unsupported dtype {dtype!r} on device {device!r}; {_EXPERIMENTAL_HINT}",
             capability="dtype",
             requested=dtype,
         )
     if physics_mode != "dycore":
         raise MpasUnsupportedCapabilityError(
-            f"Unsupported model scope {physics_mode!r}; this release preview is dycore-only.",
+            f"Unsupported model scope {physics_mode!r}; this entry point runs the dycore only.",
             capability="model_scope",
             requested=physics_mode,
         )

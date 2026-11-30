@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Selected UFS hourly diagnostics and ordered end-of-physics diagnostics."""
+"""Selected hourly diagnostics and ordered end-of-physics diagnostics."""
 
 from dataclasses import dataclass, replace
 from typing import Mapping
@@ -46,7 +46,7 @@ def maximum_hourly_diagnostics(fields, *, reset, control):
         if type(control[name]) is not bool:
             raise TypeError(f"hourly diagnostics requires static {name}")
         if control[name]:
-            raise NotImplementedError("selected R4 hourly diagnostics has radar/lightning off")
+            raise NotImplementedError("selected hourly diagnostics has radar/lightning off")
     f, reference = fields, fields["gt0"]
     if reference.ndim != 2 or min(reference.shape) < 1 or reference.dtype not in WORKING_DTYPES:
         raise ValueError("hourly diagnostics requires a nonempty float32/float64 column/layer state")
@@ -102,7 +102,7 @@ def stochastics_off(fields, *, control, initialize=False):
     active = control["do_ca"] and control["ca_global"] if initialize else (
         control["do_sppt"] or control["do_ca"] or control["do_shum"] or control["do_skeb"])
     if active:
-        raise NotImplementedError("active stochastic physics is outside selected R4")
+        raise NotImplementedError("active stochastic physics is not ported")
     return StochasticsResult(fields)
 
 
@@ -189,7 +189,7 @@ def finish_microphysics(statein,prefix,*,dtp,kdt,avg_max_length,dtidx,is_photoch
          "t2m":prefix.sfcprop.t2m,"q2m":prefix.sfcprop.q2m,"dtp":dtp}
     hourly = glue(maximum_hourly_diagnostics)(f,reset=reset,control=control)
     stochastics_off({},control=control)
-    # The generated UFS cap passes null water-chemistry pointers when h2o_phys is off.
+    # The generated cap passes null water-chemistry pointers when h2o_phys is off.
     for flag in ("ldiag3d", "oz_phys_2015", "h2o_phys"):
         if type(control[flag]) is not bool:
             raise TypeError(f"physics post requires static {flag}")

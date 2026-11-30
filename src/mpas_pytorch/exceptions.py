@@ -131,12 +131,12 @@ class MpasDeviceError(MpasConfigError):
 class MpasStrictModeError(MpasConfigError):
     """Raised when strict validation rejects unsupported runtime configuration.
 
-    Example: ``--strict-namelist`` encountering an unknown key in a user namelist.
+    Example: an unknown key in a namelist read with ``strict=True``.
     """
 
 
 class MpasUnsupportedCapabilityError(MpasConfigError):
-    """Raised when a request is outside the frozen release capability contract."""
+    """Raised for a device, dtype, scope or setting that the dycore does not support."""
 
     def __init__(
         self,

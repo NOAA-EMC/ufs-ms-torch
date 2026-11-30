@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Selected UFS surface composites (nonfractional and frac_grid), diagnostics and generic post."""
+"""Selected surface composites (nonfractional and frac_grid), diagnostics and generic post."""
 
 from __future__ import annotations
 
@@ -77,7 +77,7 @@ class SurfacePostControl:
             )
         ):
             raise NotImplementedError(
-                "only the selected R4 uncoupled surface post is ported (frac_grid either way)"
+                "only the selected uncoupled surface post is ported (frac_grid either way)"
             )
         if any(
             type(getattr(self, n)) is not int
@@ -193,13 +193,13 @@ def surface_composites_post(f, *, huge: float):
     out["tisfc"] = torch.where(ice, f["tisfc"], out["tsfc"])
     out["hice"] = torch.where(ice, f["hice"], 0.0)
     out["cice"] = torch.where(ice, f["cice"], 0.0)
-    # A1: huge inactive roughness is an omitted logarithm, not log(huge).
+    # Huge inactive roughness is an omitted logarithm, not log(huge).
     ln_ice = torch.log(torch.where(ice & (f["zorli"] != huge), f["zorli"], 1.0))
     ln_water = torch.log(torch.where(ice & (f["zorlo"] != huge), f["zorlo"], 1.0))
     txi, txo = f["cice"], 1.0 - f["cice"]
 
     def water(value, ice_value):
-        # A1: a huge placeholder (no open water) enters as the ice value; txo * huge would give a
+        # A huge placeholder (no open water) enters as the ice value; txo * huge would give a
         # ~huge derivative with respect to cice. The forward value is unchanged where txo == 0.
         return torch.where(value == huge, ice_value, value)
 
@@ -238,7 +238,7 @@ def surface_composites_post_fractional(f, *, huge: float, thsfc_loc: bool, lheat
     weights = {"lnd": txl, "ice": txi, "wat": txo}
 
     def term(kind, *values):
-        # A1: a surface with zero area contributes zero; its placeholder (huge) values do not
+        # A surface with zero area contributes zero; its placeholder (huge) values do not
         # enter, so no huge derivative reaches cice. Forward: 0 * finite = 0, as in the source.
         weight = weights[kind]
         result = weight
@@ -613,7 +613,7 @@ def run_surface_sequence(
     charnock_scale=None,
     noahmp_scales=None,
 ):
-    """Exactly two live passes, followed by the four selected UFS post calls.
+    """Exactly two live passes, followed by the four selected post calls.
 
     The surface layer, NSST and sea ice compile (``scheme``) as regions that return only the fields
     they write (``surface_layer_writes``, ``nsst_writes``, ``sea_ice_writes``). ``charnock_scale``: the

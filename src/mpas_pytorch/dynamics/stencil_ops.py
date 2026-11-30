@@ -12,13 +12,12 @@ from __future__ import annotations
 from collections.abc import Iterable
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Any, cast
+from typing import Any
 import weakref
 
 import torch
 from mpas_pytorch import _torch_compat as torch_compat
 
-from mpas_pytorch.dynamics.ordered_sum_plans import OrderedSumPlan, build_ordered_sum_plan
 
 _STENCIL_SLOT_GATHER_BATCH = 4
 _AUDIT_ALLOW_STATIC_METADATA_UNDER_COMPILE = False
@@ -177,7 +176,7 @@ def _slot_batches(slot_count: int, batch_size: int = _STENCIL_SLOT_GATHER_BATCH)
 def _slot_gather_batch(field: torch.Tensor, slot_count: int) -> int:
     # One slot per gather on every device. Wider batches give the same bytes
     # but make Inductor materialize [rows, width, levels] gathers on CUDA:
-    # A100 60 km split 482 -> 419 ms/step at width 1 (kernel-efficiency ke3).
+    # A100 60 km split 482 -> 419 ms/step at width 1.
     return 1
 
 
@@ -324,63 +323,6 @@ def _tensor_version_or_none(tensor: torch.Tensor) -> int | None:
         return None
 
 
-class _IndexCopyRows(torch.autograd.Function):
-    """Memory-efficient row replacement for autograd.
-
-    Standard ``torch.index_copy`` saves the full output tensor in the
-    backward graph (~5 MB per call on the coarse mesh). This custom Function saves
-    only ``row_idx`` (tiny) and propagates gradients sparsely: the backward
-    for ``base`` scatters the output gradient at non-replaced rows, and
-    the backward for ``values`` gathers from the replaced rows.
-    """
-
-    @staticmethod
-    def forward(
-        ctx, base: torch.Tensor, row_idx: torch.Tensor, values: torch.Tensor
-    ) -> torch.Tensor:
-        ctx.save_for_backward(row_idx)
-        ctx.save_for_forward(row_idx)
-        ctx.base_shape = base.shape
-        return torch.index_copy(base, 0, row_idx, values)
-
-    @staticmethod
-    def backward(ctx, grad_output: torch.Tensor):
-        (row_idx,) = ctx.saved_tensors
-        grad_base = None
-        if ctx.needs_input_grad[0]:
-            grad_base = grad_output.clone()
-            grad_base[row_idx] = 0
-        grad_values = None
-        if ctx.needs_input_grad[2]:
-            grad_values = grad_output.index_select(0, row_idx)
-        return grad_base, None, grad_values
-
-    @staticmethod
-    def jvp(
-        ctx: Any,
-        grad_base: torch.Tensor | None,
-        grad_row_idx: torch.Tensor | None,
-        grad_values: torch.Tensor | None,
-    ) -> torch.Tensor:
-        (row_idx,) = ctx.saved_tensors
-        del grad_row_idx
-        if grad_base is None:
-            if grad_values is None:
-                raise RuntimeError(
-                    "index-copy JVP requires one differentiable tensor input"
-                )
-            out = torch.zeros(
-                ctx.base_shape, dtype=grad_values.dtype, device=grad_values.device
-            )
-            return torch.index_copy(out, 0, row_idx, grad_values)
-        out = grad_base.clone()
-        if grad_values is not None:
-            out = torch.index_copy(out, 0, row_idx, grad_values)
-        else:
-            out[row_idx] = 0
-        return out
-
-
 def _functional_replace_rows(
     base: torch.Tensor,
     row_idx: torch.Tensor,
@@ -417,7 +359,7 @@ def _replace_rows(
         values = _clone_if_storage_overlap(base, values)
         base[row_idx] = values
         return base
-    return cast(torch.Tensor, _IndexCopyRows.apply(base, row_idx, values))
+    return _functional_replace_rows(base, row_idx, values)
 
 
 def _replace_all_rows(base: torch.Tensor, values: torch.Tensor) -> torch.Tensor:
@@ -551,87 +493,6 @@ def _replace_row_slice_cols(
     return torch.cat(tuple(output_rows), dim=0)
 
 
-def _functional_replace_rows_cols(
-    base: torch.Tensor,
-    row_idx: torch.Tensor,
-    col_start: int,
-    col_end: int,
-    values: torch.Tensor,
-) -> torch.Tensor:
-    """Functional dim-0 + dim-1 slice replacement without materializing cats."""
-    if col_start == 0 and col_end == base.shape[1]:
-        updated = values
-    else:
-        updated = base.index_select(0, row_idx).clone()
-        updated[:, col_start:col_end, ...] = values
-    return torch.index_copy(base, 0, row_idx, updated)
-
-
-class _IndexCopyRowsCols(torch.autograd.Function):
-    """Memory-efficient row+col slice replacement for autograd."""
-
-    @staticmethod
-    def forward(
-        ctx,
-        base: torch.Tensor,
-        row_idx: torch.Tensor,
-        col_start: int,
-        col_end: int,
-        values: torch.Tensor,
-    ) -> torch.Tensor:
-        ctx.save_for_backward(row_idx)
-        ctx.save_for_forward(row_idx)
-        ctx.col_start = col_start
-        ctx.col_end = col_end
-        ctx.base_shape = base.shape
-        return _functional_replace_rows_cols(base, row_idx, col_start, col_end, values)
-
-    @staticmethod
-    def backward(ctx, grad_output: torch.Tensor):
-        (row_idx,) = ctx.saved_tensors
-        col_start, col_end = ctx.col_start, ctx.col_end
-        grad_base = None
-        if ctx.needs_input_grad[0]:
-            grad_base = grad_output.clone()
-            grad_base[row_idx, col_start:col_end, ...] = 0
-        grad_values = None
-        if ctx.needs_input_grad[4]:
-            grad_values = grad_output.index_select(0, row_idx)[
-                :, col_start:col_end, ...
-            ]
-        return grad_base, None, None, None, grad_values
-
-    @staticmethod
-    def jvp(
-        ctx: Any,
-        grad_base: torch.Tensor | None,
-        grad_row_idx: torch.Tensor | None,
-        grad_col_start: int | None,
-        grad_col_end: int | None,
-        grad_values: torch.Tensor | None,
-    ) -> torch.Tensor:
-        (row_idx,) = ctx.saved_tensors
-        del grad_row_idx, grad_col_start, grad_col_end
-        col_start, col_end = ctx.col_start, ctx.col_end
-        if grad_base is None:
-            if grad_values is None:
-                raise RuntimeError(
-                    "IndexCopyRowsCols.jvp requires a tangent for base or values"
-                )
-            out = torch.zeros(
-                ctx.base_shape, dtype=grad_values.dtype, device=grad_values.device
-            )
-        else:
-            out = grad_base.clone()
-        if grad_values is not None:
-            out = _functional_replace_rows_cols(
-                out, row_idx, col_start, col_end, grad_values
-            )
-        else:
-            out[row_idx, col_start:col_end, ...] = 0
-        return out
-
-
 def _replace_all_rows_cols(
     base: torch.Tensor,
     col_start: int,
@@ -693,7 +554,10 @@ def _checked_gather_index(row_idx: torch.Tensor, rows: int) -> torch.Tensor:
     """``row_idx`` as int64 with negative entries mapped to a rejected row (``rows`` when traced)."""
     eager = not torch.compiler.is_compiling() and not torch_compat.is_fake(row_idx)
     checked = _gather_index_entry(row_idx) if eager else None
-    view = (tuple(row_idx.shape), tuple(row_idx.stride()), int(row_idx.storage_offset()))
+    # An index made in an inference forecast is an inference tensor, which a later differentiable gather could not
+    # save (index_select's backward keeps its index): each mode keeps its own cached index.
+    view = (tuple(row_idx.shape), tuple(row_idx.stride()), int(row_idx.storage_offset()),
+            torch.is_inference_mode_enabled() if eager else False)
     if checked is not None and view in checked:
         return checked[view]
     index = row_idx if row_idx.dtype == torch.int64 else row_idx.to(dtype=torch.int64)
@@ -715,204 +579,9 @@ def _gather_rows_numeric(field: torch.Tensor, row_idx: torch.Tensor) -> torch.Te
     return gathered.reshape(*row_idx.shape, *field.shape[1:])
 
 
-# Least recently used last. One x1.40962 adjoint step uses about 180 plans of stable index sets; the
-# limit keeps them while index sets of one call age out.
-_ORDERED_SUM_PLANS: dict[tuple[object, ...], OrderedSumPlan] = {}
-_ORDERED_SUM_PLAN_LIMIT = 512
-
-
-def _static_index_plan_key(
-    tag: str, device: torch.device, *tensors: torch.Tensor
-) -> tuple[object, ...] | None:
-    """Plan-cache name of an index set that a caller rebuilds per call from static index tensors.
-
-    Only plan-cached devices (no ``segment_reduce``) outside tracing use plans; elsewhere None.
-    """
-    if device.type in ("cpu", "cuda") or torch.compiler.is_compiling():
-        return None
-    keys = tuple(_tensor_version_cache_key(tensor) for tensor in tensors)
-    return None if any(key is None for key in keys) else (tag, *keys)
-
-
-def _ordered_sum_plan(
-    indices: torch.Tensor, n_source_rows: int, plan_key: tuple[object, ...] | None
-) -> OrderedSumPlan:
-    """The cached plan of an index set (keyed by its mutation-sensitive identity)."""
-    if plan_key is None:
-        tensor_key = _tensor_version_cache_key(indices)
-        plan_key = None if tensor_key is None else ("indices", tensor_key)
-    if plan_key is None:
-        return build_ordered_sum_plan(indices, n_source_rows)
-    key = (*plan_key, int(n_source_rows), str(indices.device))
-    plan = _ORDERED_SUM_PLANS.pop(key, None)
-    if plan is None:
-        plan = build_ordered_sum_plan(indices, n_source_rows)
-        if len(_ORDERED_SUM_PLANS) >= _ORDERED_SUM_PLAN_LIMIT:
-            _ORDERED_SUM_PLANS.pop(next(iter(_ORDERED_SUM_PLANS)))
-    _ORDERED_SUM_PLANS[key] = plan
-    return plan
-
-
-def _ordered_segment_sum_by_plan(
-    plan: OrderedSumPlan, values: torch.Tensor, n_source_rows: int
-) -> torch.Tensor:
-    """Sequential ordered sums from +0.0, as CPU ``index_add``: pass k adds the k-th term
-    of every source that still has one. No host read and no sort per call."""
-    packed = _gather_rows_numeric(values, plan.gather_index)
-    total = values.new_zeros((n_source_rows, *values.shape[1:]))
-    begin = 0
-    for width in plan.widths:
-        total[:width] += packed[begin : begin + width]
-        begin += width
-    return _gather_rows_numeric(total, plan.slot)
-
-
-def _ordered_index_sum_numeric(
-    indices: torch.Tensor,
-    values: torch.Tensor,
-    n_source_rows: int,
-    plan_key: tuple[object, ...] | None = None,
-) -> torch.Tensor:
-    """Sum each source's contributions in their original, stable order.
-
-    ``plan_key`` names the index set for the plan cache of devices without
-    ``segment_reduce`` when ``indices`` is rebuilt per call from a static set.
-    """
-    feature_width = 1
-    for dimension in values.shape[1:]:
-        feature_width *= dimension
-    if feature_width == 0:
-        return values.new_zeros((n_source_rows, *values.shape[1:]))
-    indices = indices.to(device=values.device, dtype=torch.int64)
-    if values.device.type == "cpu" and not torch.compiler.is_compiling():
-        # CPU index_add adds rows in index order from +0.0: the same stable order
-        # and the same bits as the segment sum below, without the sort.
-        return torch.index_add(
-            values.new_zeros((n_source_rows, *values.shape[1:])), 0, indices, values
-        )
-    if values.device.type not in ("cpu", "cuda"):
-        # Torch 2.8 has segment_reduce kernels for CPU and CUDA only (MPS raises).
-        if indices.numel() == 0:
-            return values.new_zeros((n_source_rows, *values.shape[1:]))
-        if torch.compiler.is_compiling() or torch_compat.is_fake(values):
-            # A traced region (Dynamo, or AOT tracing a backward) cannot plan on the host: one
-            # scatter-add, summed in the device's order (compiled derivatives are judged by the
-            # derivative checks, not bit for bit).
-            return torch.index_add(values.new_zeros((n_source_rows, *values.shape[1:])), 0, indices, values)
-        plan = _ordered_sum_plan(indices, n_source_rows, plan_key)
-        return _ordered_segment_sum_by_plan(plan, values, n_source_rows)
-    order = torch.argsort(indices, stable=True)
-    sources = _gather_rows_numeric(indices, order)
-    offsets = torch.searchsorted(
-        sources,
-        torch.arange(n_source_rows + 1, device=indices.device, dtype=indices.dtype),
-    )
-    ordered = _gather_rows_numeric(values, order)
-    # Torch 2.8 uses a tree reduction for one feature. A second, unused feature
-    # selects its sequential per-feature CUDA sum.
-    if feature_width == 1:
-        ordered = torch.stack((ordered, torch.zeros_like(ordered)), dim=-1)
-    # Searchsorted constructs bounded, nondecreasing offsets from checked indices.
-    result = torch.segment_reduce(
-        ordered, "sum", offsets=offsets, axis=0, initial=0.0, unsafe=True
-    )
-    return result[..., 0] if feature_width == 1 else result
-
-
-class _OrderedIndexSumFunction(torch.autograd.Function):
-    """The fixed-order sum is linear; retain its exact gather transpose."""
-
-    generate_vmap_rule = True
-
-    @staticmethod
-    def forward(indices, values, n_source_rows, plan_key=None):
-        return _ordered_index_sum_numeric(indices, values, n_source_rows, plan_key)
-
-    @staticmethod
-    def setup_context(ctx, inputs, output):
-        indices, values, n_source_rows, *_ = inputs
-        ctx.save_for_backward(indices)
-        ctx.save_for_forward(indices)
-        ctx.output_shape = (n_source_rows, *values.shape[1:])
-        ctx.dtype = values.dtype
-        ctx.device = values.device
-        ctx.plan_key = inputs[3] if len(inputs) > 3 else None
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        (indices,) = ctx.saved_tensors
-        return None, gather_rows(grad_output, indices), None, None
-
-    @staticmethod
-    def jvp(ctx, grad_indices, grad_values, grad_rows, grad_plan_key=None):
-        del grad_indices, grad_rows, grad_plan_key
-        (indices,) = ctx.saved_tensors
-        if grad_values is None:
-            return torch.zeros(ctx.output_shape, device=ctx.device, dtype=ctx.dtype)
-        return _OrderedIndexSumFunction.apply(
-            indices, grad_values, ctx.output_shape[0], ctx.plan_key
-        )
-
-
-def _ordered_index_add_rows(
-    initial: torch.Tensor, indices: torch.Tensor, contribution: torch.Tensor
-) -> torch.Tensor:
-    """Add checked row contributions after the existing accumulator, in order."""
-    rows = initial.shape[0]
-    # The concatenated index set is new per call; name it by its static part.
-    plan_key = _static_index_plan_key("index_add_rows", initial.device, indices)
-    indices = indices.to(device=initial.device, dtype=torch.int64)
-    # A separately reduced slot plus initial changes cancellation and rounding.
-    ordered_indices = torch.cat(
-        (torch.arange(rows, device=initial.device, dtype=torch.int64), indices)
-    )
-    ordered_values = torch.cat((initial, contribution))
-    return _OrderedIndexSumFunction.apply(ordered_indices, ordered_values, rows, plan_key)
-
-
-class _GatherRowsFunction(torch.autograd.Function):
-    """Keep repeated-index transposes independent of CUDA atomic order."""
-
-    generate_vmap_rule = True
-
-    @staticmethod
-    def forward(field, indices):
-        return _gather_rows_numeric(field, indices)
-
-    @staticmethod
-    def setup_context(ctx, inputs, output):
-        field, indices = inputs
-        ctx.save_for_backward(indices)
-        ctx.save_for_forward(indices)
-        ctx.field_shape = tuple(field.shape)
-        ctx.output_shape = tuple(output.shape)
-        ctx.dtype = field.dtype
-        ctx.device = field.device
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        (indices,) = ctx.saved_tensors
-        return _OrderedIndexSumFunction.apply(
-            indices.reshape(-1),
-            grad_output.reshape(indices.numel(), *ctx.field_shape[1:]),
-            ctx.field_shape[0],
-            # A strided index (a connectivity column) flattens to a new tensor per call.
-            _static_index_plan_key("gather_transpose", grad_output.device, indices),
-        ), None
-
-    @staticmethod
-    def jvp(ctx, grad_field, grad_indices):
-        (indices,) = ctx.saved_tensors
-        if grad_field is None:
-            return torch.zeros(ctx.output_shape, device=ctx.device, dtype=ctx.dtype)
-        return _GatherRowsFunction.apply(grad_field, indices)
-
-
 @torch.compiler.allow_in_graph
 def gather_rows(field: torch.Tensor, row_idx: torch.Tensor) -> torch.Tensor:
     """Gather checked dim-0 rows with the same ordered transpose in both modes."""
-    if _tensor_carries_autodiff(field):
-        return _GatherRowsFunction.apply(field, row_idx)
     return _gather_rows_numeric(field, row_idx)
 
 

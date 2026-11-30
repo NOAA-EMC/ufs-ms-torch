@@ -109,7 +109,7 @@ class NativeAtmosphere:
     def from_mpas_state(
         cls, state: Mapping[str, torch.Tensor], *, n_cells_solve: int
     ) -> NativeAtmosphere:
-        """Bind live canonical fields; never use the potentially stale qv alias."""
+        """Bind live canonical fields; the qv alias can be stale and is not read."""
         return cls(
             n_cells_solve=n_cells_solve,
             rho_zz=state["rho_zz"],

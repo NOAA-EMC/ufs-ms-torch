@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""SA-SAS shallow-convection PyTorch driver: the segments of ``samfshalcnv_run`` in order."""
+"""SA-SAS shallow-convection driver (samfshalcnv.F) in PyTorch."""
 
 from __future__ import annotations
 
@@ -23,7 +23,6 @@ from sa_sas_shallow_convection_torch.compile import (
 from sa_sas_shallow_convection_torch.constants import (
     DELT,
     HVAP,
-    IMPLEMENTED_SEGMENTS,
     ITC as ITC_DEFAULT,
     NCLOUD,
     NDTEND,
@@ -39,8 +38,6 @@ from sa_sas_deep_convection_torch.samf_interstitials import (
     rain_host_tracer_tendencies,
     layout_from_config,
     legacy_layout,
-    samf_water_reconciliation,
-    tendencies_from_dclw,
 )
 from sa_sas_shallow_convection_torch.thermo import fpvs, _fpvs_lookup, _fpvs_table_for_device
 
@@ -313,8 +310,7 @@ def _place(base, value, start, *, dim=1):
     """``base`` with ``value`` in place of its indices ``start:start + value.shape[dim]`` along ``dim``.
 
     Joining per-level cells (``unbind`` then one ``torch.stack``) made Inductor emit one copy kernel
-    per level and field (1,837 kernels in the compiled shallow variant at x1.10242, 2026-10-21); a
-    chunk result enters as one slice. Values are unchanged.
+    per level and field; a chunk result enters as one slice. Values are unchanged.
     """
     return torch.slice_scatter(base, value, dim=dim, start=start, end=start + value.shape[dim])
 
@@ -885,10 +881,6 @@ def _progsigma_calc(
     return sigmab, sigmaout
 
 
-def _runs_through(through: str, segment_id: str) -> bool:
-    return _ORDER[through] >= _ORDER[segment_id]
-
-
 def _in_scheme_context(state: SaSasShallowConvectionState, run):
     device = require_same_device(state.fields)
     if device.type == "cuda" and not compile_categories_explicitly_set() and hasattr(torch, "compile"):
@@ -920,8 +912,6 @@ def run_sa_sas_shallow_convection_compacted(
 
     if through not in _ORDER or _ORDER[through] <= _ORDER["E"]:
         raise ValueError("shallow compaction ends after the trigger (segment E)")
-    if through not in IMPLEMENTED_SEGMENTS:
-        raise NotImplementedError(f"SA-SAS shallow-convection segment {through!r} is not implemented yet")
     at_e = state.mutable_copy()
     env = _in_scheme_context(at_e, lambda: _run_scheme_through_e(at_e, through))
     fields = at_e.fields
@@ -1003,7 +993,7 @@ def _run_scheme_through_e(state: SaSasShallowConvectionState, through: str) -> d
     NN = qtr_shape[2]
     NTC = fields["fscav"].numel()
     layout = tracer_layout(state)
-    # Legacy table: ntr = ntrac = nn - 2. A declared layout (e.g. the MPAS TEMPO
+    # Default tracer table: ntr = ntrac = nn - 2. A declared layout (the MPAS host
     # table) gives ntr = nsamftrac independent of nn and of the host tracer count.
     NTR = layout.ntr
     NTRAC = layout.ntrac
@@ -1023,13 +1013,10 @@ def _run_scheme_through_e(state: SaSasShallowConvectionState, through: str) -> d
     for group, names in _INPUT_GROUPS.items():
         for name in names:
             require_real(name, fields[name], shapes[group])
-    # The generic post (segment Q) writes dtend; a call that stops earlier needs no slots
-    # (ldiag3d off allocates none).
-    if (layout.name == "legacy" and NTR < 8) or (_runs_through(through, "Q") and fields["dtend"].shape[2] < NTRAC + 4):
-        raise ValueError("the declared generic-post diagnostic contract needs eight tracers and ntr+4 dtend slots")
+    if layout.name == "legacy" and NTR < 8:
+        raise ValueError("the default tracer table needs eight tracers")
     dtype = q1.dtype
-    # The source cap owns these scalars. Profile fixtures happen to match the
-    # module defaults, but evolved coupled calls use a different dt and clam.
+    # The source cap owns these scalars: coupled calls use a dt and clam other than the module defaults.
     C1, CAT_ADJ_SHAL, CLAM = (fields[n] for n in ("c1", "cat_adj_shal", "clam"))
     CP, CSCALE, DELT = (fields[n] for n in ("cp", "cscale", "delt"))
     EPS, EPSM1, EVEF = (fields[n] for n in ("eps", "epsm1", "evef"))
@@ -2003,16 +1990,10 @@ def _run_scheme(state: SaSasShallowConvectionState, through: str,
     ten_q = rain_host_tracer_tendencies(fields["gq0"], fields["rain_evaporation_scale"], ten_q[:, :, 0], DELT)
     dqtr = (new_qtr - qtr) / DELT
     fields.update({"rn": rn, "kbot": kbot, "ktop": ktop, "kcnv": kcnv, "cnvw": cnvw, "cnvc": cnvc, "ud_mf": ud_mf, "dt_mf": dt_mf, "new_qtr": new_qtr, "ten_t": ten_t, "ten_u": ten_u, "ten_v": ten_v, "ten_q": ten_q, "dqtr": dqtr})
-    if through == "P":
-        return state
-
-    _run_post(fields, state.config)
     return state
 
 
-# GFS_SCNV_generic_post: tracers left out of the tracer dtend under cscnv/satmedmf/trans_trac/ras.
-DTEND_EXCLUDED = ("ntcw", "ntiw", "ntclamt", "ntrw", "ntsw", "ntrnc", "ntsnc", "ntgl", "ntgnc", "ntsigma")
-# Legacy harness table of the frozen shallow corpus (TKE last, ntclamt=4, ntsigma=7).
+# Default tracer table when no layout is declared (TKE last, ntclamt=4, ntsigma=7).
 LEGACY_INDICES = {"ntqv": 1, "ntcw": 2, "ntiw": 3, "ntclamt": 4, "ntrw": 5, "ntsw": 6, "ntsigma": 7}
 
 
@@ -2034,104 +2015,7 @@ def tracer_layout_from(fields: dict[str, torch.Tensor], config: dict[str, Any]) 
 
 
 def tracer_layout(state: SaSasShallowConvectionState) -> ConvectionTracerLayout:
-    """The resolved convective tracer layout (legacy harness table when undeclared)."""
+    """The resolved convective tracer layout (the default table when undeclared)."""
 
     return tracer_layout_from(state.fields, state.config)
-
-
-def _run_post(fields: dict[str, torch.Tensor], config: dict[str, Any]) -> None:
-    """GFS_SCNV_generic_post of the MPAS-coupled CCPP: layout-driven slots, CCPP cloud rule.
-
-    With ``config['samf_water_reconciliation']`` (Fortran runtime
-    ``MPAS_UFS_SAMF_WATER_RECONCILIATION=1``) the MPAS water reconciliation runs after
-    the tendency application. The commit-residual validation and the ledgers write no
-    state and are not ported.
-    """
-    layout = tracer_layout_from(fields, config)
-    tend_opt = int(config.get("tend_opt_scnv", 1))
-    reconcile = bool(config.get("samf_water_reconciliation", False))
-    if reconcile and tend_opt not in (1, 3):
-        raise ValueError(
-            "SAMF water reconciliation requires tend_opt_scnv 1 or 3 (the Fortran scheme returns errflg for other values)"
-        )
-    # Even pass-through outputs must survive a refresh of caller-owned inputs.
-    # Updated fields acquire their own storage in the expressions below.
-    if tend_opt not in (2, 3):
-        for name in ("dtdt", "dudt", "dvdt", "dqdt"):
-            fields[name] = fields[name].clone()
-    if tend_opt not in (1, 3):
-        for name in ("gt0", "gu0", "gv0", "gq0"):
-            fields[name] = fields[name].clone()
-    fields["cnvprcp"] = fields["cnvprcp"].clone()
-    delt = fields["delt"]
-    frain = fields.get("frain", torch.ones_like(delt))
-    imp_physics = int(config.get("imp_physics", 8))
-    imp_physics_gfdl = int(config.get("imp_physics_gfdl", 9))
-    ten_q = tendencies_from_dclw(fields["ten_q"], fields["dqtr"], layout, is_gfdl=imp_physics == imp_physics_gfdl)
-    fields["ten_q"] = ten_q
-
-    save_q = fields["gq0"]
-    if tend_opt == 1:
-        fields["gt0"] = fields["gt0"] + delt * fields["ten_t"]
-        fields["gu0"] = fields["gu0"] + delt * fields["ten_u"]
-        fields["gv0"] = fields["gv0"] + delt * fields["ten_v"]
-        fields["gq0"] = fields["gq0"] + delt * ten_q
-    elif tend_opt == 2:
-        fields["dtdt"] = fields["dtdt"] + fields["ten_t"]
-        fields["dudt"] = fields["dudt"] + fields["ten_u"]
-        fields["dvdt"] = fields["dvdt"] + fields["ten_v"]
-        fields["dqdt"] = fields["dqdt"] + ten_q
-    elif tend_opt == 3:
-        fields["gt0"] = fields["gt0"] + delt * (fields["dtdt"] + fields["ten_t"])
-        fields["gu0"] = fields["gu0"] + delt * (fields["dudt"] + fields["ten_u"])
-        fields["gv0"] = fields["gv0"] + delt * (fields["dvdt"] + fields["ten_v"])
-        fields["gq0"] = fields["gq0"] + delt * (fields["dqdt"] + ten_q)
-        fields["dtdt"] = torch.zeros_like(fields["dtdt"])
-        fields["dudt"] = torch.zeros_like(fields["dudt"])
-        fields["dvdt"] = torch.zeros_like(fields["dvdt"])
-        fields["dqdt"] = torch.zeros_like(fields["dqdt"])
-    elif tend_opt != 4:
-        fields["errflg"] = torch.ones_like(fields["errflg"])
-
-    if reconcile:
-        gq0, gt0, reconcile_errflg = samf_water_reconciliation(
-            fields["gq0"], fields["gt0"], save_q, fields["rn"], fields["garea"], fields["prsi"], frain,
-            fields["grav"], fields["cp"], fields["hvap"], layout, delt=delt,
-            entry_qv=fields["q"],
-            entry_temperature=fields["phase_entry_temperature"], con_rd=fields["rd"], con_rv=fields["rv"],
-        )
-        fields["gq0"] = gq0
-        fields["gt0"] = gt0
-        fields["errflg"] = torch.maximum(fields["errflg"], reconcile_errflg)
-
-    # imfshalcnv is SAMF in every sealed configuration.
-    fields["rainc"] = fields["rainc"] + frain * fields["rn"]
-    npdf3d = int(config.get("npdf3d", 3))
-    num_p3d = int(config.get("num_p3d", 4))
-    ncnvcld3d = int(config.get("ncnvcld3d", 1))
-    if bool(config.get("shcnvcw", True)) and num_p3d == 4 and npdf3d == 3:
-        fields["cnvw_phy_f3d"] = fields["cnvw_phy_f3d"] + fields["cnvw"]
-        fields["cnvc_phy_f3d"] = fields["cnvc_phy_f3d"] + fields["cnvc"]
-    elif npdf3d == 0 and ncnvcld3d == 1:
-        fields["cnvw_phy_f3d"] = fields["cnvw_phy_f3d"] + fields["cnvw"]
-        fields["cnvc_phy_f3d"] = fields["cnvc_phy_f3d"].clone()
-    else:
-        fields["cnvw_phy_f3d"] = fields["cnvw_phy_f3d"].clone()
-        fields["cnvc_phy_f3d"] = fields["cnvc_phy_f3d"].clone()
-    dtend = fields["dtend"].clone()
-    if bool(config.get("lssav", True)) and bool(config.get("flag_for_scnv_generic_tend", True)) and bool(config.get("ldiag3d", True)):
-        # dtidx (harness rule): T, u, v -> slots 1-3, qv -> 4, tracer n >= 2 -> slot 4+n.
-        dtend[:, :, 0] = dtend[:, :, 0] + (fields["ten_t"] * delt) * frain
-        dtend[:, :, 1] = dtend[:, :, 1] + (fields["ten_u"] * delt) * frain
-        dtend[:, :, 2] = dtend[:, :, 2] + (fields["ten_v"] * delt) * frain
-        transport = any(bool(config.get(name, False)) for name in ("cscnv", "satmedmf", "trans_trac", "ras"))
-        excluded = {layout.index(name) for name in DTEND_EXCLUDED} - {0}
-        for n in range(2, layout.ntrac + 1):
-            if transport and n in excluded:
-                continue
-            dtend[:, :, n + 3] = dtend[:, :, n + 3] + (ten_q[:, :, n - 1] * delt) * frain
-        qv = layout.index("ntqv")
-        dtend[:, :, 3] = dtend[:, :, 3] + (ten_q[:, :, qv - 1] * delt) * frain
-    fields["dtend"] = dtend
-
 

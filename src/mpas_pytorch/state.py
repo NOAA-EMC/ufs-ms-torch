@@ -20,7 +20,7 @@ import json
 import weakref
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any
 
 import numpy as np
 import torch
@@ -288,7 +288,7 @@ def _boundary_items(state: dict[str, Any], *, all_keys: bool = False):
         if (
             not all_keys
             and name.startswith("_")
-            and name not in {"_edge_ordering_mismatch", "_mesh_connectivity_preferred"}
+            and name != "_edge_ordering_mismatch"
         ):
             continue
         if isinstance(
@@ -521,10 +521,7 @@ def _boundary_state_snapshot(
 
     identity: tuple[Any, ...]
     for key, value in state.items():
-        if key.startswith("_") and key not in {
-            "_edge_ordering_mismatch",
-            "_mesh_connectivity_preferred",
-        }:
+        if key.startswith("_") and key != "_edge_ordering_mismatch":
             continue
         if support_only and (
             key in _BOUNDARY_PROGNOSTICS or key in _BOUNDARY_PRIMARY_ALIASES
@@ -739,73 +736,3 @@ def has_complete_step_boundary(
         )
     except (MpasConfigError, ValueError):
         return False
-
-
-def _snapshot_mesh_digest(snapshot: _LiveBoundarySnapshot) -> str:
-    """``io_schema.mesh_digest`` of the mesh a byte-mode snapshot bound, rebuilt from its own bytes."""
-    mesh: dict[str, Any] = {}
-    for name, dtype, shape, payload in snapshot.entries:
-        if dtype == "scalar":
-            mesh[name] = json.loads(cast(bytes, payload))
-        elif isinstance(payload, torch.Tensor):
-            kind = getattr(torch, dtype.removeprefix("torch."))
-            mesh[name] = torch.view_copy(payload, dtype=kind).reshape(shape)
-        else:
-            raise MpasConfigError("a stamp-bound mesh has no portable identity; bind it in byte mode")
-    try:
-        return mesh_digest(mesh)
-    except ValueError as error:
-        raise MpasConfigError("complete boundary identity lacks a context digest") from error
-
-
-def complete_step_boundary_identity(state: dict[str, Any]) -> dict[str, Any]:
-    """Portable continuation context (mesh and configuration digests, dt) of a sealed boundary.
-
-    Raises unless the state is an unedited complete step boundary bound to a mesh,
-    configuration and timestep.
-    """
-    if not has_complete_step_boundary(state):
-        raise MpasConfigError("cannot export an edited or incomplete step boundary")
-    marker = cast(dict[str, Any], _live_boundary_marker(state))
-    mesh = marker.get("mesh")
-    identity = {
-        "mesh": _snapshot_mesh_digest(mesh) if isinstance(mesh, _LiveBoundarySnapshot) else mesh,
-        "config": marker.get("config"),
-        "dt": marker.get("dt"),
-    }
-    validate_complete_step_boundary_identity(identity)
-    return identity
-
-
-def validate_complete_step_boundary_identity(identity: dict[str, Any]) -> None:
-    """Validate portable context syntax without creating or changing a seal."""
-    if not isinstance(identity, dict):
-        raise MpasConfigError("complete boundary identity is not a mapping")
-    if set(identity) != {"mesh", "config", "dt"}:
-        raise MpasConfigError("complete boundary identity inventory mismatch")
-    for name in ("mesh", "config"):
-        value = identity[name]
-        if not isinstance(value, str) or len(value) != 64 or any(
-            char not in "0123456789abcdef" for char in value
-        ):
-            raise MpasConfigError("complete boundary identity lacks a context digest")
-    dt = identity["dt"]
-    if isinstance(dt, bool) or not isinstance(dt, (float, int)) or not np.isfinite(dt) or dt <= 0:
-        raise MpasConfigError("complete boundary identity has an invalid timestep")
-
-
-def restore_complete_step_boundary_identity(
-    state: dict[str, Any], identity: dict[str, Any]
-) -> None:
-    """Seal already authenticated continuation values with an exported identity.
-
-    The caller verifies its retained values and static support first. The next
-    step still compares mesh, configuration and dt with its own execution context.
-    """
-    validate_complete_step_boundary_identity(identity)
-    mark_complete_step_boundary(state)
-    cast(dict[str, Any], state[_BOUNDARY_MARKER]).update(
-        mesh=identity["mesh"], config=identity["config"], dt=float(identity["dt"])
-    )
-
-

@@ -4,8 +4,8 @@
 """RRTMGP radiation group of the GFS v17 suite.
 
 This module ports the radiation group of the custom suite
-``MPAS_GFS_v17_tempo_rrtmgp`` as compiled in the TEMPO+RRTMGP Fortran reference
-(ccpp-physics 5ef5adc with local patches, rte-rrtmgp v1.7):
+``MPAS_GFS_v17_tempo_rrtmgp`` (ccpp-physics of GFS v17 with the changes noted
+below, rte-rrtmgp v1.7):
 
 ``GFS_rrtmgp_setup`` -> ``GFS_rrtmgp_pre`` -> ``GFS_radiation_surface`` ->
 ``GFS_rrtmgp_cloud_mp`` -> ``GFS_rrtmgp_cloud_overlap`` ->
@@ -263,7 +263,7 @@ class RadiationConfig:
     aer_jdat: torch.Tensor | None = None
 
     def require_supported(self) -> None:
-        """Fail closed outside the ported configuration."""
+        """Refuse a configuration outside the ported one."""
 
         problems = []
         if self.iovr not in (1, 3) or self.iovr_convcld != 1:
@@ -360,10 +360,9 @@ def _mt_twist(mt: torch.Tensor) -> torch.Tensor:
     (``kk >= n-m`` reads new words). Integer XOR is exact, so the words equal the per-slice form.
 
     The slices after the first read ``new0`` and the mix terms, not ``new1``: XOR is exact and associative, so
-    ``new0[:169] ^ mix[227:396]`` is ``new1[:169]``. Read by three slices, ``new1`` (five reads of ``mt``) was stored
-    by a kernel of its own and read back (Inductor's reuse rule; ``triton_poi_fused_bitwise_xor_0``,
-    5.5 ms per 60 km radiation step on the RTX PRO 6000); now each slice forms its words in the one kernel
-    that writes the state.
+    ``new0[:169] ^ mix[227:396]`` is ``new1[:169]``. Read by three slices, ``new1`` (five reads of ``mt``) would be
+    stored by a kernel of its own and read back (Inductor's reuse rule); this way each slice forms its words in the
+    one kernel that writes the state.
     """
 
     mix = _mt_mix(mt[:, 0:623], mt[:, 1:624])
@@ -512,12 +511,11 @@ def mcica_cloud_mask(seeds: torch.Tensor, cld_frac: torch.Tensor, overlap_param:
     (decorrelation: ``r(l-1)``; maximum-random: the draw that opened the current cloudy run, carried). The same words
     and the same predicates give the same mask bit for bit. No word array of the column exists (``ngpt * nlay``
     int64 per column, 9 GB at 60 km for LW), and with ``region`` the twist and each layer are their own regions, so
-    spent twist blocks are released (one region over all layers kept every block until its last kernel: 1.1 GiB at
-    x1.10242). FP32 compares the integer words, FP64 the source uniforms (words / (2**32 - 1)). Tempering
-    is word by word, so FP32 tempers each layer's words in its layer region, as it reads them: the twist region writes
-    the state only (writing the tempered block as well cost 409 MB per LW twist at 60 km).
+    spent twist blocks are released (one region over all layers keeps every block until its last kernel). FP32
+    compares the integer words, FP64 the source uniforms (words / (2**32 - 1)). Tempering is word by word, so FP32
+    tempers each layer's words in its layer region, as it reads them: the twist region writes the state only.
     ``column_cloudy`` (``[ncol]``): the mask ANDed with it, as each layer is formed (an AND of the whole mask
-    afterwards read and wrote it again: 3.2 ms per 60 km radiation step on the RTX PRO 6000, LW and SW).
+    afterwards would read and write it again).
     """
     nlay, ncol = cld_frac.shape
     if cld_frac.dtype not in (torch.float32, torch.float64):
@@ -542,8 +540,7 @@ def mcica_cloud_mask(seeds: torch.Tensor, cld_frac: torch.Tensor, overlap_param:
             words = pieces[0]  # [ncol, ngpt] int32 state words
         elif integer:
             # A layer spanning two twist blocks: its layer region joins the two pieces as it reads them (an eager
-            # join wrote and read the layer's words again: 18 CatArrayBatchedCopy kernels, 1.93 ms per 60 km
-            # radiation step on the RTX PRO 6000, LW and SW).
+            # join would write and read the layer's words again).
             return tuple(pieces)
         else:
             words = torch.cat(pieces, dim=1)
@@ -577,9 +574,7 @@ def _level_major_bands(values: torch.Tensor) -> torch.Tensor:
     """A band array computed as ``[nlay, nband, ncol]`` (``band_axis=1`` of its producer), written level-major and
     returned as its transposed view ``[nband, nlay, ncol]``: the band solves read its band rows column-innermost, and
     the compiled producer reads each layer's rows once for all bands. Computed band-major and transposed here, the
-    producer's kernel ran band-outermost and read its per-layer inputs once per band from memory (LW cloud band
-    optics 6.96 ms and a transposing copy 0.78 ms, LW aerosol 7.45 ms per 60 km radiation step, against 1.77 ms for
-    the cloud kernel that read them once)."""
+    producer's kernel would run band-outermost and read its per-layer inputs once per band from memory."""
     return values.contiguous().transpose(0, 1)
 
 
@@ -823,8 +818,8 @@ def _co2_from_tables(p_lev: torch.Tensor, xlon: torch.Tensor, xlat: torch.Tensor
     ``ilat`` are Fortran ``int`` truncations clamped to the table range ``1..IMXCO2`` (24) and
     ``1..JMXCO2`` (12). The upstream source clamps only the upper bound: at a pole where
     ``hfpi - xlat < 0`` (float32 grid latitude above pi/2) it gets ``ilat = 0`` and reads
-    ``co2vmr_sav`` out of bounds. This port clamps the index, as a patched
-    Fortran build does, so the pole column reads the first latitude row of its month.
+    ``co2vmr_sav`` out of bounds. Deliberate change from GFS v17: both bounds are clamped, in the Fortran
+    reference as well, so the pole column reads the first latitude row of its month.
     """
     monthly, glb = config.co2_monthly, config.co2_global
     year, month = _data_year_index(config, monthly.shape[0], p_lev.device)
@@ -994,7 +989,7 @@ def run_rrtmgp_cloud_mp(
     """Port ``GFS_rrtmgp_cloud_mp_run`` for the Thompson/TEMPO microphysics branch.
 
     ``imp_physics`` other than Thompson (8), GFDL (11) or TEMPO (88) is the
-    Fortran ``else`` error; GFDL and Thompson are not ported
+    source's ``else`` error; GFDL and Thompson are not ported
     (Thompson needs ``cmp_reff_Thompson``) and raise as well.
 
     ``scales`` holds trainable 0-d tensor scales by name (an absent name is no op): ``reliq_conv`` and
@@ -1289,8 +1284,8 @@ def _longwave_absorption_v17(table: ReducedGasOpticsTable, pre: Mapping[str, tor
     Compiled level-major over the whole spectrum (``band_flavors`` given, no ``gpt_range``), each band forms its own
     major and minor absorption (the band's ``_longwave_spectral_view``: the same expressions and additions for each
     of its g-points) and the bands are joined once: the compiler writes each band into the two outputs. A
-    whole-spectrum major sum, read by every band's minor-gas join, was stored as a third spectral array beside the
-    join and the Planck fraction (4.3 GiB each at 60 km; step-11 region peak 34.7 GiB on the RTX PRO 6000).
+    whole-spectrum major sum, read by every band's minor-gas join, would be stored as a third spectral array beside
+    the join and the Planck fraction (4.3 GiB each at 60 km).
 
     ``part`` ("tau" or "pfrac"): only that array is returned, the other is None; the compiled region then forms
     only that array (``longwave_gas_optics_v17``)."""
@@ -1351,8 +1346,8 @@ def _longwave_sources_tensor(pfrac, totplnk, temp_ref, bands, tlay, tlev, tsfc, 
 def _longwave_surface_source(pfrac_sfc, bands, sfc_planck):
     """``sfc_source`` of ``_longwave_sources_tensor`` from its operands only: the surface layer's Planck fraction
     (``pfrac[:, 0, :]``) and the surface table (``planck_by_band[0]``). A compiled region's layout normalization
-    copies a strided view it is passed: it copied the layer and level tables this does not read (1.6 ms per 60 km
-    radiation step on the RTX PRO 6000)."""
+    copies a strided view it is passed, so passing the whole tables would copy the layer and level tables this does
+    not read."""
     return pfrac_sfc * sfc_planck.index_select(1, bands).transpose(0, 1)
 
 
@@ -1382,8 +1377,8 @@ def longwave_gas_optics_v17(table: ReducedGasOpticsTable, pre: Mapping[str, torc
             and preparation.plan.fmajor is None):
         # The compiled band-by-band form (an inference preparation) as two regions, the Planck fraction, then the
         # absorption. In one region the compiler formed every band's Planck fraction after all bands' absorption,
-        # and the corner weights of all bands were live together. At 60 km on the RTX PRO 6000 the peak above the
-        # inputs went from 13.29 to 9.00 GiB (the two outputs are 8.59 GiB), the time from 29.1 to 26.3 ms.
+        # and the corner weights of all bands were live together. At 60 km the two regions lower the peak above the
+        # inputs from 13.29 to 9.00 GiB (the two outputs are 8.59 GiB).
         _, pfrac = absorption(part="pfrac")
         tau, _ = absorption(part="tau")
     else:
@@ -1430,7 +1425,7 @@ def shortwave_gas_optics_v17(table: ReducedGasOpticsTable, pre: Mapping[str, tor
 
     The zero fields here, of the McICA cloud fields and of ``tau_safe`` stay full ``zeros_like`` /
     ``ones_like`` tensors: with scalar or broadcast zeros the whole-group compiled VJP missed eager
-    (cnvw gradient 83 % off on 64 columns, 2026-10-21). The training forward and its saved
+    (cnvw gradient 83 % off on 64 columns). The training forward and its saved
     activations are exact there; the compiled backward graph differs from an eager run of the same
     graph, independent of fusion size, buffer reuse, pattern passes and thread count (Inductor
     defect, cause not isolated).
@@ -1527,8 +1522,7 @@ def _lw_transport_optics(fields, *, level_major=False, level_first=False):
     source_up, source_dn = _lw_sources(fields, trans)
     # Pack each level once; all-sky optics otherwise stride over columns in every sweep. Level-first fields are
     # computed in that order already: a compiled region writes them level-major in its pointwise kernel instead of
-    # forming the g-point-major arrays and copying them (a 23.4 ms clone kernel per 60 km radiation
-    # step on the RTX PRO 6000).
+    # forming the g-point-major arrays and copying them.
     packed = tuple(None if value is None else (value if level_first else value.transpose(0, 1)).contiguous()
                    for value in (trans, source_up, source_dn, cn))
     return packed if level_major else tuple(None if value is None else value.transpose(0, 1) for value in packed)
@@ -1602,8 +1596,8 @@ def _lw_solve(*, transport_optics, sfc_emis: torch.Tensor, sfc_src: torch.Tensor
     down sweep reduces each level of its block as it forms it (``_lw_scatter_down_levels``), so the down levels and the
     reduction regions are not written and read again, and adds the reductions to ``previous`` (those of the bands
     before, per level, or None) in the same region; it returns the per-level ``[1, ncol]`` sums of this band and those
-    before (a list per direction), so no band's level array is joined and added outside the regions (32 cats and
-    30 adds, 2.5 ms per 60 km radiation step on the RTX PRO 6000). Same sums in the same order. Its
+    before (a list per direction), so no band's level array is joined and added outside the regions. Same sums in the
+    same order. Its
     regions take the band's g-points as a dynamic axis (``_any_width``). ``level_axis``: the level axis of
     ``transport_optics`` (default: 0 with a ``region``, as ``_lw_transport_optics`` writes them then, else 1)."""
     call = (lambda fn: fn) if region is None else region
@@ -1701,7 +1695,7 @@ def _lw_solve(*, transport_optics, sfc_emis: torch.Tensor, sfc_src: torch.Tensor
 
 
 def _sw_layer_levels(tau_s, w0, g_s, mu0_s, positive, direct):
-    # MPS scalar-clamp cache keys collide for small bounds and zero in Torch 2.8.
+    # Tensor bounds: MPS scalar-clamp cache keys can collide for small bounds and zero.
     min_k = torch.full((), SW_MIN_K, dtype=tau_s.dtype, device=tau_s.device)
     zero = torch.zeros((), dtype=tau_s.dtype, device=tau_s.device)
     gamma1 = (8.0 - w0 * (5.0 + 3.0 * g_s)) * 0.25
@@ -1798,8 +1792,8 @@ def _any_width(values):
     """``values`` (tensors, None, or tuples of them), each tensor with its leading axis marked dynamic
     (``maybe_mark_dynamic``). The banded inference solves pass every tensor a band region reads whose leading axis is
     the band's g-points (or 1), so each region compiles one graph for all band widths: with the band widths
-    static, the radiation inference check compiled 226 more graphs (11 LW and 8 SW widths) and took 270 s from a cold
-    cache instead of about 120 s."""
+    static, the radiation inference check compiles 226 more graphs (11 LW and 8 SW widths) and takes about twice as
+    long from a cold cache."""
     for x in values:
         if isinstance(x, tuple):
             _any_width(x)
@@ -1991,7 +1985,7 @@ def _shortwave_cloud_optics_sum(cloud, *, tables, rough, band_axis=0):
     tables to the SW cloud optics, whose tables can be narrower (liquid to 20 um against the LW 21.5 um); upstream
     then reports an out-of-bounds error and leaves that column without grid-cloud optics, an invalid result, while a
     lookup past the table would extrapolate. Here each SW lookup clamps the radii to the SW table bounds, as the
-    patched Fortran reference does. It changes the SW cloud optics only
+    Fortran reference does with the same change. It changes the SW cloud optics only
     where a radius lies outside the SW table; the cloud state and the LW radii are unchanged."""
     limits = tables.files["sw_cloud"].tensors
     return _cloud_optics_sum(compute_shortwave_cloud_optics_byband, cloud, tables=tables, rough=rough, band_axis=band_axis,
@@ -2072,9 +2066,8 @@ def _sw_band_optics(tau, ssa, g, aer, mask, c_tau, c_ssa, c_g, cloudy, level_maj
 
 def _sw_band_layer_levels(tau, ssa, g, aer, mask, c_tau, c_ssa, c_g, cloudy, level_major, mu0_s, positive, direct):
     """``_sw_layer_levels`` of one band's layer chunk from the inputs of its all-sky optics (``_sw_band_optics``,
-    the chunk's layers): the optics are formed in the region that reads them, so they are not written and read
-    again (the band optics region wrote tau, ssa and g, 10 ms per 60 km radiation step on the RTX PRO 6000).
-    Same expressions per element."""
+    the chunk's layers): the optics are formed in the region that reads them, so tau, ssa and g are not written and
+    read again. Same expressions per element."""
     optics = _sw_band_optics(tau, ssa, g, aer, mask, c_tau, c_ssa, c_g, cloudy, level_major)
     return _sw_layer_levels(*(optics[name].transpose(0, 1) for name in ("tau", "ssa", "g")), mu0_s, positive, direct)
 
@@ -2121,7 +2114,7 @@ def _sw_solve_banded(parts, *, mask, cloudy, band_lims_gpt, mu0, sfc_alb_dir, sf
 
 def _sw_cloud_mask(columns, *, ngpt, config, region=None):
     """McICA cloud mask of ``_sw_daylit_optics`` (boolean ``[ngpt, nlay, ncol]``), drawn in its own region so
-    the random-number work is not live during the gas optics (round-4 M5c)."""
+    the random-number work is not live during the gas optics."""
     cloudy = _column_cloudiness(columns["cld_frac"]) > EPS_PRE
     return mcica_cloud_mask(columns["icsdsw"], columns["cld_frac"], columns.get("cloud_overlap_param"), ngpt=ngpt,
                             iovr=config.iovr, region=region, column_cloudy=cloudy)
@@ -2165,8 +2158,8 @@ def _sw_daylit_optics(columns: dict[str, torch.Tensor], *, tables: RrtmgpTableBu
         aer = (tuple(_level_major_bands(x) for x in merra2_sw_optics(
             config.merra2_optics, columns["aer_nm"], columns["p_lev"], columns["p_lay"], columns["tv_lay"],
             columns["relhum"], band_axis=1)) if config.iaerflg != 0 else None)
-        # The gas asymmetry is zero: a stride-0 zero here, not the filled [ngpt, nlay, ncol] array every band's optics
-        # read (2.2 GB written per 60 km radiation step). The derivative
+        # The gas asymmetry is zero: a stride-0 zero here saves writing a filled [ngpt, nlay, ncol] array that every
+        # band's optics would read (2.2 GB per 60 km radiation step). The derivative
         # forms keep the filled zeros of shortwave_gas_optics_v17 (see its docstring).
         tau = gas.pop("tau")
         parts = {"gas": (tau, gas.pop("ssa"), tau.new_zeros(()).expand(tau.shape)), "aer": aer,
@@ -2177,7 +2170,7 @@ def _sw_daylit_optics(columns: dict[str, torch.Tensor], *, tables: RrtmgpTableBu
     # G-point-sized fields are released as soon as they are dead (the solve's peak is otherwise
     # set by gas, aerosol, cloud and all-sky optics that are no longer read). The aerosol increment
     # precedes the McICA cloud fields so the gas fields die first; the two share no differentiable
-    # operand, so the reverse pass is unchanged (bitwise equal gradients).
+    # operand, so the reverse pass is unchanged (gradients bitwise).
     if config.iaerflg != 0:
         # rrtmgp_aerosol_optics (setaer, MERRA-2) by band, incremented into the gas optics by band
         aer = merra2_sw_optics(config.merra2_optics, columns["aer_nm"], columns["p_lev"], columns["p_lay"],
@@ -2416,7 +2409,7 @@ def run_rrtmgp_sw_main(
     merged = run_compacted(daylit, columns, day, region="radiation.sw_day", fraction=day_fraction,
                            axes={name: value.ndim - 1 for name, value in columns.items()}, multiple=day_multiple)
     out = {name: merged[name] for name in _SW_OUTPUTS}
-    # The Fortran reference resets cldtausw once before the daylit block loop. Zero-day calls retain inout.
+    # The source resets cldtausw once before the daylit block loop; a call without daylit columns keeps the inout value.
     out["cldtausw"] = torch.where(torch.any(day), merged["cldtausw"], state["cldtausw_prev"])
     out["sfc_alb_dir_gpt"] = alb_dir
     return out
@@ -2618,8 +2611,7 @@ def _lw_band_transport(clr_tau, mask, c_tau, c_ssa, c_g, secant, pfrac, lay_plan
 
     Every per-element expression runs on ``[nlay, ngpt, ncol]`` views of the inputs (the same operations on the same
     elements, so the same values), so a compiled region iterates level by level: each layer's band row is read once
-    for all its g-points, and the arrays are written level-major (g-point-major arrays and their copy cost a
-    23.4 ms clone kernel per 60 km radiation step on the RTX PRO 6000).
+    for all its g-points, and the arrays are written level-major (g-point-major arrays would need a copy).
     """
     if aerosol is not None:  # the band aerosol optical depth
         clr_tau = clr_tau + aerosol
@@ -2639,7 +2631,7 @@ def _lw_band_transport(clr_tau, mask, c_tau, c_ssa, c_g, secant, pfrac, lay_plan
     # Level sources (_longwave_sources_tensor): the bottom and top levels of the column take their one adjacent
     # layer, the others the geometric mean of the two. They are formed as the two [nlay, ngpt, ncol] arrays the layer
     # sources read (each layer's upper and lower level), in the layers' own index space: no level array is joined and
-    # written (a cat kernel per band, 8.7 ms per 60 km radiation step on the RTX PRO 6000), and the
+    # written (a cat kernel per band), and the
     # transport kernel forms each element from pfrac and the band's level Planck row. Same expression per level; the
     # padded rows are discarded by the where.
     level = torch.arange(nlay, device=pfrac.device).view(nlay, 1, 1)
@@ -2663,7 +2655,7 @@ def _lw_solve_banded(inputs, *, sfc_emis, sfc_src, region, band_lims_gpt, weight
     """
     clr_tau, mask, c_tau, c_ssa, c_g, secant, pfrac, lay_planck, lev_planck = inputs
     # The band regions read coalesced band rows: band arrays that arrive band-innermost (a column stride of nband) are
-    # copied column-innermost once (strided reads made the LW sweeps 144 -> 642 ms). The inference producers
+    # copied column-innermost once (strided reads make the LW sweeps several times slower). The inference producers
     # write the cloud and aerosol band arrays level-major (_level_major_bands), which needs no copy.
     c_tau, c_ssa, c_g, lay_planck, lev_planck = (_column_innermost(x) for x in (c_tau, c_ssa, c_g, lay_planck, lev_planck))
     aerosol = None if aerosol is None else _column_innermost(aerosol)

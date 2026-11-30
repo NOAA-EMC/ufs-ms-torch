@@ -1,11 +1,11 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Frozen RRTMGP coefficient-table loading for PyTorch kernels.
+"""RRTMGP coefficient-table loading for PyTorch kernels.
 
 This module handles one-time NetCDF ingestion only.  Loaded coefficient arrays
 are represented as device-native torch tensors so gas-optics, cloud-optics, and
-RTE kernels can consume the frozen corpus without host materialization in the
+RTE kernels can read the tables without host materialization in the
 scientific hot path.
 """
 
@@ -141,7 +141,7 @@ def load_rrtmgp_tables(
     table_dir: str | Path,
     device: str | torch.device = "cpu",
 ) -> RrtmgpTableBundle:
-    """Load the frozen gas/cloud optics coefficient corpus as torch tensors.
+    """Load the gas and cloud optics coefficient tables as torch tensors.
 
     ``table_dir`` holds the four files of ``TABLE_FILES``; each must match its SHA-256.
 

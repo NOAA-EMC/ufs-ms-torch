@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Selected UFS physics cap after its prefix, before the native state finalizer."""
+"""Selected physics cap after its prefix, before the native state finalizer."""
 
 from dataclasses import dataclass
 
@@ -51,16 +51,15 @@ def run_physics_sequence(statein, grid, prefix, hpbl, noah_case, *,
     pbl = scheme(run_pbl_sequence)(statein, grid, surface, dtp=dtp, dtf=dtf,
         dtidx=dtidx, control=pbl_control, parameter_scales=parameter_scales)
     prepared = apply_gwd_pre(pbl.prefix)
-    # gwd.dx_factor and gwd.tauamp have sites on the GFS v17 path only (the base UFS suite runs UGWP v0 without
-    # LS/BL drag).
+    # gwd.dx_factor and gwd.tauamp act on the GFS v17 path only (UGWP v0 has no LS/BL drag); the checks
+    # test them on the stored v17 case.
     gwd = parameters.select(parameter_scales, GWD_PARAMETER_KEYS)
     if "alpha_fd" in gwd:
         # TOFD alpha_fd*s, on alpha_fd's device and dtype (drag_suite_psl validates both); both GWD paths.
         alpha_fd = alpha_fd * gwd["alpha_fd"].to(device=alpha_fd.device, dtype=alpha_fd.dtype)
     if gwd_control.get("do_ugwp_v1", False):
         # GFS v17: ugwpv1_gsldrag; the tau file is read at the GFS_phys_time_vary forecast day.
-        # gwd.dx_factor and gwd.tauamp have sites only here: the base UFS suite has no LS/BL drag and a fixed v0
-        # wave amplitude.
+        # gwd.dx_factor and gwd.tauamp act only here: UGWP v0 has no LS/BL drag and a fixed wave amplitude.
         v1_scales = {name: gwd[name] for name in ("dx_factor_scale", "tauamp_scale") if name in gwd}
         drag = scheme(apply_ugwpv1_gsldrag)(statein, grid, prepared, pbl.hpbl, dtp=dtp,
             alpha_fd=alpha_fd, dtidx=dtidx, control=gwd_control, forecast_day=forecast_day, **v1_scales)

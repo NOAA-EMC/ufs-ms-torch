@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""One-time UFS MPAS-to-CCPP surface initialization, without host numerics."""
+"""One-time MPAS-to-CCPP surface initialization, without host numerics."""
 
 from __future__ import annotations
 
@@ -14,8 +14,8 @@ from mpas_pytorch import _torch_compat as torch_compat
 from .containers import Statein
 from .precision import WORKING_DTYPES
 from .surface_containers import (
-    R4_SURFACE_INTEGER_MEMBERS,
-    R4_SURFACE_TAIL_SHAPES,
+    SURFACE_INTEGER_MEMBERS,
+    SURFACE_TAIL_SHAPES,
     NativeSurface,
     Sfcprop,
     SoilParameters,
@@ -51,9 +51,9 @@ def initialize_surface(
     control: SurfaceControl,
     soil: SoilParameters,
 ) -> SurfaceInitialization:
-    """Execute an explicit cold-start projection, never a timestep refresh.
+    """Execute the cold-start surface projection.
 
-    The UFS host calls this before physics_init, then again after physics_init.
+    The host calls this before physics_init, then again after physics_init.
     Only the second cold-start call reconstructs liquid water and glacier state.
     Restart sidecar restoration follows this operator and owns evolved values.
     """
@@ -88,9 +88,9 @@ def initialize_surface(
             raise ValueError(f"invalid column-first surface shape: {field.name}")
     for field in fields(target):
         value = getattr(target, field.name)
-        tail = R4_SURFACE_TAIL_SHAPES.get(field.name, ())
+        tail = SURFACE_TAIL_SHAPES.get(field.name, ())
         dtype = (
-            torch.int32 if field.name in R4_SURFACE_INTEGER_MEMBERS else real
+            torch.int32 if field.name in SURFACE_INTEGER_MEMBERS else real
         )
         if (
             value.device != device
@@ -99,13 +99,13 @@ def initialize_surface(
             or value.shape[0] < n
             or value.shape[1:] != tail
         ):
-            raise ValueError(f"invalid R4 Sfcprop shape/dtype/device: {field.name}")
+            raise ValueError(f"invalid Sfcprop shape/dtype/device: {field.name}")
     if (
         control.dzs.shape != (4,)
         or control.dzs.dtype != real
         or control.dzs.device != device
     ):
-        raise ValueError("R4 dzs must have four soil thicknesses in the working dtype")
+        raise ValueError("dzs must have four soil thicknesses in the working dtype")
     if (
         radiation_albedo.ndim != 1
         or radiation_albedo.shape[0] < n
@@ -123,7 +123,7 @@ def initialize_surface(
         ):
             raise ValueError("invalid initialized Noah-MP soil table")
     if any(getattr(native, name).shape[1] < 4 for name in ("sh2o", "smois", "tslb")):
-        raise ValueError("R4 native surface requires four soil layers")
+        raise ValueError("native surface requires four soil layers")
 
     def x(name: str) -> torch.Tensor:
         return getattr(native, name)[:n]
@@ -356,7 +356,7 @@ def initialize_surface(
             "invalid initialized Noah-MP soil parameters",
         )
         active_frozen = land_mask[:, None] & (x("tslb")[:, :4] < 273.15 - 1.0e-3)
-        # Safe inactive operands preserve the source branch and reverse-mode AD (A1).
+        # Safe inactive operands preserve the source branch and reverse-mode AD.
         safe_t = torch.where(active_frozen, x("tslb")[:, :4], 260.0)
         safe_b = torch.where(active_frozen, b, 1.0)
         safe_psi = torch.where(active_frozen, psi, 1.0)

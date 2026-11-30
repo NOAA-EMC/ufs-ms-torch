@@ -63,11 +63,11 @@ from . import (
     initialize_noahmp_cold_surface,
     initialize_surface,
     prepare_physics_calendar,
-    prepare_r4_diagnostic_indices,
-    prepare_r4_gwd_controls,
-    prepare_r4_microphysics_controls,
-    prepare_r4_physics_controls,
-    prepare_r4_radiation_config,
+    prepare_diagnostic_indices,
+    prepare_gwd_controls,
+    prepare_microphysics_controls,
+    prepare_physics_controls,
+    prepare_radiation_config,
     prepare_timestep_clock,
 )
 from .land import prepare_noahmp_coupled_case
@@ -93,6 +93,9 @@ TEMPO_TABLE_FILES = (
     "qr_acr_qs_data_tempo_v3",
     "ccn_activate.bin",
 )
+# GFS production diagnostics: no 3-D tendency diagnostics and no clear-sky heating rates.
+# Prognostic fields are the same as with the full diagnostics.
+PERFORMANCE_PHYSICS = {"ldiag3d": False, "qdiag3d": False, "swhtr": False, "lwhtr": False}
 
 
 def load_active_config(
@@ -504,7 +507,7 @@ def build_native_case(
         table_dir=rrtmgp_table_dir(run_dir),
     )
     _table_metadata(tables)
-    radiation_config = prepare_r4_radiation_config(
+    radiation_config = prepare_radiation_config(
         radiation_nml,
         dt_physics=dt_namelist,
         dt_dycore=dt_namelist,
@@ -517,13 +520,13 @@ def build_native_case(
         grid=bridge.grid.grid,
         aer_jdat=advance_utc_date(idat, clock.fhour),
     )
-    physics_controls = prepare_r4_physics_controls(
+    physics_controls = prepare_physics_controls(
         physics_nml, dt_physics=dt_namelist, dt_dycore=dt_namelist, device="cpu"
     )
-    diagnostic_indices = prepare_r4_diagnostic_indices(
+    diagnostic_indices = prepare_diagnostic_indices(
         physics_nml, frozen_chemistry_rows=(100,), device="cpu"
     )
-    gwd_setup = prepare_r4_gwd_controls(
+    gwd_setup = prepare_gwd_controls(
         physics_nml,
         namelist["cires_ugwp_nml"],
         geometry=bridge.reference_geometry,
@@ -586,7 +589,7 @@ def build_native_case(
         tables=cold_arguments["tempo_tables"],
         semi_sedi=cold_arguments["tempo_semi_sedi"],
     )
-    setup = prepare_r4_microphysics_controls(
+    setup = prepare_microphysics_controls(
         physics_nml,
         dt_physics=dt_namelist,
         dt_dycore=dt_namelist,
@@ -610,7 +613,7 @@ def build_native_case(
         hpbl=torch.zeros(ncol, dtype=torch.float64),
         ud_mf=torch.zeros_like(statein.prsl),
         prevsq=torch.zeros_like(statein.prsl),
-        cloud_history=ConvectiveCloudHistory.allocate_r4(ncol=ncol, device="cpu"),
+        cloud_history=ConvectiveCloudHistory.allocate(ncol=ncol, device="cpu"),
         clstp=clstp,
         dtp=dtp,
         dtf=dtp,

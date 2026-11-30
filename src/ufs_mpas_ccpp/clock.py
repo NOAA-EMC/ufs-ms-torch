@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Elapsed-time controls shared by the UFS MPAS host and CCPP timestep setup."""
+"""Elapsed-time controls shared by the MPAS host and CCPP timestep setup."""
 
 from __future__ import annotations
 
@@ -107,8 +107,7 @@ def prepare_physics_calendar(
 
     GFS_time_vary_pre assigns yearlen only in years divisible by four.
     Preserve the supplied host buffer in other years, including its source
-    cold value 365. This follows the pinned build, not a portable definition
-    of the source's unassigned intent(out) value. Seconds do not enter julian.
+    cold value 365, as the reference build does with the unassigned intent(out) value. Seconds do not enter julian.
     """
     if (
         jdat.shape != (8,)

@@ -2,7 +2,7 @@
 
     python scripts/case.py export RUN_DIR CASE_ID MANIFEST [--production-diagnostics]
     python scripts/case.py fetch MANIFEST DEST [--base-url URL | --urls FILE] [--jobs 8] [--ic IC]
-    python scripts/case.py verify MANIFEST DEST
+    python scripts/case.py verify MANIFEST DEST [--ic IC]
 
 A manifest (TOML) names the case and lists every file the forecast reads (``native_case.runtime_inputs``) by its
 path in the runtime folder, size and SHA256. A file can name its public source: ``url`` (with ``member``, the file
@@ -13,10 +13,11 @@ file from its source. Hosts store each file under its SHA256, so one copy serves
 already present with the right hash. A file with no source (an initial condition made for the case) must be put in
 place by the user; fetch lists such files and returns 1. ``--ic IC`` makes a run folder for another date instead:
 the case's mesh, tables and namelists, ``IC`` linked into it, the namelists set to its name and start time, and the
-aerosol months and CO2 years that date needs, from ``cases/dated-inputs.toml``.
+aerosol months and CO2 years that date needs, from ``cases/dated-inputs.toml``. ``verify`` checks every file
+against its SHA256; with ``--ic IC``, it checks the folder that ``fetch --ic IC`` made.
 
 ``--production-diagnostics`` publishes the run folder's ``input.nml`` with the GFS production diagnostics
-(``scripts.native_coupled_case.PERFORMANCE_PHYSICS``: no 3-D tendency diagnostics, no clear-sky heating rates),
+(``ufs_mpas_ccpp.native_case.PERFORMANCE_PHYSICS``: no 3-D tendency diagnostics, no clear-sky heating rates),
 written beside the manifest as ``CASE_ID/input.nml``. The prognostic fields are the same; the 3-D tendency arrays
 otherwise take a large share of GPU memory.
 """
@@ -28,6 +29,7 @@ import hashlib
 import shutil
 import sys
 import tarfile
+import tempfile
 import urllib.request
 from pathlib import Path
 
@@ -54,7 +56,7 @@ def export(run_dir: Path, case_id: str, manifest: Path, *, production_diagnostic
         raise FileExistsError(manifest)
     namelist = None
     if production_diagnostics:
-        from scripts.native_coupled_case import PERFORMANCE_PHYSICS
+        from ufs_mpas_ccpp.native_case import PERFORMANCE_PHYSICS
 
         nml = f90nml.read(run_dir / "input.nml")
         nml["gfs_physics_nml"].update(PERFORMANCE_PHYSICS)
@@ -120,23 +122,40 @@ def _dated(name: str) -> bool:
     return name.startswith(("aeroclim.m", "co2historicaldata_"))
 
 
-def _for_initial_condition(dest: Path, ic: Path) -> None:
-    """Point the case namelists in ``dest`` at ``ic`` (linked there) and its start time."""
-    import f90nml
+# The namelist entries that ``fetch --ic`` sets: the initial condition's file name and its start time.
+NAMELISTS = {"input.nml": ("atmos_model_nml", "ic_filename"), "namelist.atmosphere": ("nhyd_model", "config_start_time")}
+
+
+def _start(ic: Path) -> str:
     from netCDF4 import Dataset
 
     with Dataset(ic) as data:
-        start = data.config_start_time
-    link = dest / ic.name
-    if link.is_symlink() or link.exists():
-        link.unlink()
-    link.symlink_to(ic.resolve())
-    for name, patch in (("input.nml", {"atmos_model_nml": {"ic_filename": ic.name}}),
-                        ("namelist.atmosphere", {"nhyd_model": {"config_start_time": start}})):
-        template = dest / name
+        return data.config_start_time
+
+
+def _set_namelists(source: Path, dest: Path, ic_name: str, start: str) -> None:
+    """Write the namelists of ``source`` into ``dest`` with ``ic_name`` and ``start`` set."""
+    import f90nml
+
+    for (name, (group, key)), value in zip(NAMELISTS.items(), (ic_name, start)):
         patched = dest / f"{name}.new"
-        f90nml.patch(str(template), patch, str(patched))
-        patched.replace(template)
+        f90nml.patch(str(source / name), {group: {key: value}}, str(patched))
+        patched.replace(dest / name)
+
+
+def _dated_files(dest: Path) -> list[dict]:
+    """The entries of ``cases/dated-inputs.toml`` that the namelists in ``dest`` need."""
+    from ufs_mpas_ccpp.native_case import runtime_inputs
+
+    pool = {f["path"]: f for f in load(DATED)["file"]}
+    names = {path.name for path in runtime_inputs(dest).values() if _dated(path.name)}
+    for name in sorted(names - pool.keys()):  # a CO2 year after the last published one: the model takes the latest
+        if not name.startswith("co2historicaldata_"):
+            raise KeyError(f"{DATED.name} has no {name}")
+        year = int(name.removeprefix("co2historicaldata_").removesuffix(".txt"))
+        names.remove(name)
+        names.add(max(p for p in pool if p.startswith("co2historicaldata_") and int(p[18:22]) <= year))
+    return [pool[name] for name in sorted(names)]
 
 
 def fetch(manifest: Path, dest: Path, *, base_url: str | None, urls: Path | None, jobs: int,
@@ -186,8 +205,10 @@ def fetch(manifest: Path, dest: Path, *, base_url: str | None, urls: Path | None
     total = sum(f["bytes"] for f in case["file"])
     print(f"{case['case']['id']}: {len(case['file'])} files, {total / 2**30:.2f} GiB into {dest}", flush=True)
     dest.mkdir(parents=True, exist_ok=True)
-    if shutil.disk_usage(dest).free < total:
-        raise OSError(f"less free space than the case needs ({total / 2**30:.2f} GiB)")
+    need = sum(f["bytes"] for f in case["file"]
+               if not ((dest / f["path"]).is_file() and (dest / f["path"]).stat().st_size == f["bytes"]))
+    if shutil.disk_usage(dest).free < need:
+        raise OSError(f"less free space than the files still to fetch need ({need / 2**30:.2f} GiB)")
     missing = []
 
     def run(entries):
@@ -199,26 +220,37 @@ def fetch(manifest: Path, dest: Path, *, base_url: str | None, urls: Path | None
 
     run(case["file"])
     if ic is not None and not missing:
-        from ufs_mpas_ccpp.native_case import runtime_inputs
-
-        _for_initial_condition(dest, ic)
-        pool = {f["path"]: f for f in load(DATED)["file"]}
-        names = {path.name for path in runtime_inputs(dest).values() if _dated(path.name)}
-        for name in sorted(names - pool.keys()):  # a CO2 year after the last published one: the model takes the latest
-            if not name.startswith("co2historicaldata_"):
-                raise KeyError(f"{DATED.name} has no {name}")
-            year = int(name.removeprefix("co2historicaldata_").removesuffix(".txt"))
-            names.remove(name)
-            names.add(max(p for p in pool if p.startswith("co2historicaldata_") and int(p[18:22]) <= year))
-        run([pool[name] for name in sorted(names)])
+        link = dest / ic.name
+        if link.is_symlink() or link.exists():
+            link.unlink()
+        link.symlink_to(ic.resolve())
+        _set_namelists(dest, dest, ic.name, _start(ic))
+        run(_dated_files(dest))
     if missing:
         print(f"no source for {', '.join(missing)}: put the file in {dest} (see cases/README.md)", flush=True)
     return 1 if missing else 0
 
 
-def verify(manifest: Path, dest: Path) -> int:
-    bad = [f["path"] for f in load(manifest)["file"]
-           if not (dest / f["path"]).is_file() or sha256(dest / f["path"]) != f["sha256"]]
+def verify(manifest: Path, dest: Path, ic: Path | None = None) -> int:
+    """Check each file in ``dest`` against its SHA256; with ``ic``, the folder ``fetch --ic`` made for it: the case's
+    namelists with only the initial condition's name and start time changed, and the date's aerosol and CO2 files."""
+    case = load(manifest)
+    files = case["file"]
+    bad = []
+    if ic is not None:
+        import f90nml
+
+        files = [f for f in files if f["role"] != "initial conditions" and not _dated(f["path"])
+                 and f["path"] not in NAMELISTS] + _dated_files(dest)
+        own = next(f["path"] for f in case["file"] if f["role"] == "initial conditions")
+        with tempfile.TemporaryDirectory() as folder:
+            _set_namelists(dest, Path(folder), own, case["case"]["start"])
+            bad += [name for name in NAMELISTS
+                    if sha256(Path(folder) / name) != next(f["sha256"] for f in case["file"] if f["path"] == name)]
+        values = [f90nml.read(dest / name)[group][key] for name, (group, key) in NAMELISTS.items()]
+        if (dest / ic.name).resolve() != ic.resolve() or values != [ic.name, _start(ic)]:
+            bad.append(ic.name)
+    bad += [f["path"] for f in files if not (dest / f["path"]).is_file() or sha256(dest / f["path"]) != f["sha256"]]
     for path in bad:
         print(f"missing or changed: {path}")
     return 1 if bad else 0
@@ -243,6 +275,7 @@ def main(argv=None) -> int:
     v = sub.add_parser("verify")
     v.add_argument("manifest", type=Path)
     v.add_argument("dest", type=Path)
+    v.add_argument("--ic", type=Path, help="the initial condition given to fetch --ic")
     options = parser.parse_args(argv)
     if options.command == "export":
         export(options.run_dir, options.case_id, options.manifest, production_diagnostics=options.production_diagnostics)
@@ -250,7 +283,7 @@ def main(argv=None) -> int:
         return fetch(options.manifest, options.dest, base_url=options.base_url, urls=options.urls, jobs=options.jobs,
                      ic=options.ic)
     else:
-        return verify(options.manifest, options.dest)
+        return verify(options.manifest, options.dest, options.ic)
     return 0
 
 

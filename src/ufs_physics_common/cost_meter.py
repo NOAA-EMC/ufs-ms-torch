@@ -4,7 +4,7 @@
 """Cost meter: where compile time and compiled-step time go, per compiled entry, glue block and dycore region.
 
 Off by default (``METER is None``). Off, every hook is one global read and a branch in Python outside
-compiled code: no tensor op, no compiled graph, guard or recompile changes (``tests/test_cost_meter.py``).
+compiled code: no tensor op, no compiled graph, guard or recompile changes.
 ``enable()`` turns it on for the process; ``report()`` / ``write()`` give the JSON and a short text table.
 
 Hooks (each existing single entry point, nothing wrapped call site by call site):
@@ -26,7 +26,7 @@ timed children; shares are self time over the step time.
 MPS regions measure host dispatch only, not completed GPU execution. Use synchronized
 outer workload timings or a separate Metal trace for MPS execution costs.
 
-Compile clocks come from torch 2.8's own instrumentation, attributed per compile id:
+Compile clocks come from torch's own instrumentation, attributed per compile id:
 
 * ``torch._dynamo.callback_handler`` start/end callbacks bracket each compile (trigger DYNAMO: inside
   ``_compile.compile_inner``; LAZY_BACKWARD: a deferred backward compile; TRITON_AUTOTUNING:

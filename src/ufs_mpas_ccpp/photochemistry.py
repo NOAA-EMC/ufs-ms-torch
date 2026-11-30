@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Selected UFS ozone photochemistry, the GFS v17 h2o photochemistry, and their unfloored tendency commit."""
+"""Selected ozone photochemistry, the GFS v17 h2o photochemistry, and their unfloored tendency commit."""
 
 from dataclasses import replace
 
@@ -48,7 +48,7 @@ def photochemistry_2015(fields, *, log_pressure, forcing, dtp, ntoz, h2o=None):
 
 
 def photochemistry_post(fields, *, dtp, mode):
-    """Original four post modes; unlike GWD, this post never floors tracers."""
+    """Original four post modes; unlike GWD, this post does not floor tracers."""
     if type(mode) is not int or mode not in (1, 2, 3, 4):
         raise ValueError("photochemistry tendency mode must be a static integer 1..4")
     q = fields["gq0"]

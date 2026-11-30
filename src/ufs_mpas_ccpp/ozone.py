@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Prognostic-ozone and stratospheric-H2O grid setup and forcing (UFS time-vary lifecycle), and the
+"""Prognostic-ozone and stratospheric-H2O grid setup and forcing (time-vary lifecycle), and the
 h2o photochemistry kernel (GFS v17 h2o_phys)."""
 
 from __future__ import annotations

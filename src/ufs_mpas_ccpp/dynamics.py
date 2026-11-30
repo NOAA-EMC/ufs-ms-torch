@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Selected UFS physics commit followed by the maintained MPAS timestep."""
+"""Selected physics commit followed by the maintained MPAS timestep."""
 
 from dataclasses import dataclass
 from typing import Any
@@ -23,7 +23,7 @@ from .surface_mirror import SurfaceMirrorInputs
 
 @dataclass(frozen=True)
 class PhysicsDynamicsResult:
-    """A dycore boundary, not a completed radiation/physics/microphysics cycle."""
+    """The state after one dycore step: a boundary inside a coupling cycle."""
 
     native_state: dict[str, Any]
     native_commit: NativeCommitResult
@@ -31,9 +31,8 @@ class PhysicsDynamicsResult:
 
 
 def dycore_experimental(config: dict, device: torch.device, dtype: torch.dtype | None = None) -> bool:
-    """Whether the coupled step requests the dycore's experimental capabilities: a partitioned run (the
-    distributed dycore, ``mpas_pytorch.distributed``), a non-CPU device or a float32 state (the release
-    preview admits CPU float64 only)."""
+    """Whether the coupled step needs the dycore's capabilities beyond one CPU float64 rank: a partitioned run
+    (the distributed dycore, ``mpas_pytorch.distributed``), a non-CPU device or a float32 state."""
     return (config.get("_halo_exchanger") is not None or torch.device(device).type != "cpu"
             or (dtype is not None and dtype != torch.float64))
 
@@ -91,7 +90,7 @@ def advance_physics_dynamics(
     ):
         raise ValueError("physics/dynamics requires a device-local timestep and static config_dt")
     torch_compat.assert_async(torch.isfinite(dtp) & (dtp == dt),
-        "selected R4 physics interval must equal the dycore timestep")
+        "selected physics interval must equal the dycore timestep")
     for count in (cap_step_index, completed_dycore_steps):
         if count.shape != () or count.dtype != torch.int32 or count.device != reference.device:
             raise ValueError("dycore counters require device-local int32 scalars")
@@ -194,7 +193,7 @@ class MicrophysicsCommitResult:
 
 def commit_microphysics(before,surface,statein,prefix,*,mesh,config,domain,
                         tracers,water_species,cumulative,group_states):
-    """Finalize four UFS cap groups, then commit phase2 and refresh diagnostics.
+    """Finalize four cap groups, then commit phase2 and refresh diagnostics.
 
     The generated timestep_final routines have no numerical scheme calls.
     Unlike phase1, this group has no GFS_mpas_stateout_update and no surface

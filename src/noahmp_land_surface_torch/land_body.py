@@ -1,12 +1,10 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Torch helpers for the Noah-MP land-body H/I/J checkpoint surfaces.
+"""Noah-MP land body for non-glacier land columns: energy, water and snow.
 
-This module is intentionally separate from ``driver.py`` so it can be wired into
-the cumulative target after the H/I/J implementation is reviewed.  The routines
-below follow the source-smoke option corridor only and reject unsupported
-branches instead of broadening the target claim silently.
+Only the GFS v17 option set is ported; other options raise ``NotImplementedError``.
+The H, I and J groups follow the order of ``noahmp_sflx``.
 """
 
 from __future__ import annotations
@@ -26,18 +24,18 @@ from .land_energy import (
     ThermopropResult,
     NOAHMP_SB as LAND_ENERGY_SB,
     bare_flux_opt_sfc3,
-    btran_opt_btr1_source_corridor,
+    btran_opt_btr1,
     compute_energy_geometry,
     load_land_energy_tables,
     radiation_bats_two_stream,
     soil_parameter_by_column,
-    soilwater_opt_run1_inf1_source_corridor,
-    thermoprop_source_corridor,
+    soilwater_opt_run1_inf1,
+    thermoprop,
     _state_cached_tensor,
-    tsnosoi_source_corridor,
+    tsnosoi,
     _positive_soil_ice,
 )
-from .tables import GFS_V17_PROFILE_SCM_TABLE_VARIANT, NoahMpTableBundle
+from .tables import NoahMpTableBundle
 from .snow_layers import combine_snow_layers
 
 
@@ -216,7 +214,7 @@ class LandBodyState:
 
 @dataclass(frozen=True)
 class LandBodyHIJ:
-    """Vectorized H/I/J fields before checkpoint-shaped emission."""
+    """Vectorized land-body fields of the H, I and J groups."""
 
     h: Mapping[str, torch.Tensor]
     i: Mapping[str, torch.Tensor]
@@ -619,7 +617,7 @@ def _validate_state(opts: Mapping[str, Any], tables: NoahMpTableBundle, state: L
     if bad:
         raise NotImplementedError(f"Noah-MP land physics supports only the options {LAND_BODY_SUPPORTED_OPTIONS} (iopt_sfc also 4); got {bad}")
     if int(opts.get("opt_crop", 0)) != 0:
-        raise NotImplementedError("Noah-MP crop carbon branches are not supported by the H/I/J helper.")
+        raise NotImplementedError("Noah-MP crop carbon branches (opt_crop != 0) are not supported.")
     if bool(opts.get("cpllnd", False)) or bool(opts.get("cpllnd2atm", False)):
         raise NotImplementedError("Noah-MP land IAU coupling (cpllnd, cpllnd2atm) is not supported.")
     if not bool(opts.get("thsfc_loc", True)):
@@ -688,11 +686,9 @@ def state_from_case_after_g(
     device: str | torch.device | None = None,
     dtype: torch.dtype | None = None,
 ) -> LandBodyState:
-    """Build H/I/J helper inputs from a materialized case and current G output.
+    """Build the land-body inputs from a case and the G-stage outputs of the same call.
 
-    This reads only case JSON fields and the target's own G emissions.  It does
-    not read or infer from checkpoint or reference values. ``dtype`` defaults to the case's
-    working dtype (``_case_real``): float64 for checkpoint parity, float32 when the
+    ``dtype`` defaults to the case's working dtype (``_case_real``): float64, or float32 when the
     coupled state is float32.
     """
     dtype = _case_real(case_data) if dtype is None else dtype
@@ -837,8 +833,8 @@ def state_from_case_after_g(
             dtype=dtype,
         )
 
-    # Trainable parameter scales (0-d tensors): z0mvt and rsmin scale the gathered per-column values, never the
-    # cached tables; czil and rsurf act where their formulas are (geometry, vege_flux and the canopy merge).
+    # Trainable parameter scales (0-d tensors): z0mvt and rsmin scale the gathered per-column values (the cached
+    # tables stay unscaled); czil and rsurf act where their formulas are (geometry, vege_flux and the canopy merge).
     scales = case_data["driver_options"].get("parameter_scales") or {}
     z0mvt_by_column = energy_tables.z0mvt[veg_idx]
     if "z0mvt" in scales:
@@ -1033,7 +1029,7 @@ def _esat(t_celsius: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Te
     return esw, esi, desw, desi
 
 
-def _radiation_source_corridor(
+def _land_radiation(
     state: LandBodyState,
     *,
     dt: torch.Tensor,
@@ -1074,7 +1070,7 @@ def _radiation_source_corridor(
     return radiation.fsa, radiation.fsr, radiation.sav, radiation.sag, apar, psn, geometry.fsno, energy_tables, geometry, radiation
 
 
-def _surface_flux_source_corridor_flat_impl(
+def _surface_flux_flat_impl(
     *,
     u1: torch.Tensor,
     v1: torch.Tensor,
@@ -1142,16 +1138,16 @@ def _surface_flux_source_corridor_flat_impl(
     return irb, shb, evb, ghb, trad, qsfc, tgb, latheag, emg
 
 
-def _surface_flux_source_corridor(
+def _surface_flux(
     state: LandBodyState,
     sag: torch.Tensor,
     fsno: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     ground_temperature = state.tskin if state.temperature_ground is None else state.temperature_ground
-    return _surface_flux_source_corridor_flat_impl(u1=state.u1, v1=state.v1, snow_depth=state.snow_depth, zf=state.zf, dzsnso=state.dzsnso, tskin=ground_temperature, cm=state.cm, ch=state.ch, prsl1=state.prsl1, rhoair=state.rhoair, temperature_forcing=state.temperature_forcing, eair=state.eair, dlwflx=state.dlwflx, temperature_snow_soil=state.temperature_snow_soil, pahb=state.pahb, sag=sag, fsno=fsno)
+    return _surface_flux_flat_impl(u1=state.u1, v1=state.v1, snow_depth=state.snow_depth, zf=state.zf, dzsnso=state.dzsnso, tskin=ground_temperature, cm=state.cm, ch=state.ch, prsl1=state.prsl1, rhoair=state.rhoair, temperature_forcing=state.temperature_forcing, eair=state.eair, dlwflx=state.dlwflx, temperature_snow_soil=state.temperature_snow_soil, pahb=state.pahb, sag=sag, fsno=fsno)
 
 
-def _canwater_source_corridor(
+def _canwater(
     state: LandBodyState,
     energy_tables: Any,
     fcev: torch.Tensor,
@@ -1164,10 +1160,10 @@ def _canwater_source_corridor(
     veg_idx = (state.vegtype if state.vegtype.dtype == torch.int64 else state.vegtype.to(torch.int64)) - 1
     ch2op = state.ch2op_by_column if state.ch2op_by_column is not None else energy_tables.ch2op[veg_idx]
     maxliq = ch2op * (state.elai + state.esai)
-    return _canwater_source_corridor_flat_impl(canopy_liquid_initial=state.canopy_liquid_initial, canopy_ice_initial=state.canopy_ice_initial, bdfall=state.bdfall, tskin=temperature_leaf, elai=state.elai, esai=state.esai, maxliq=maxliq, fcev=fcev, fctr=fctr, frozen_canopy=frozen_canopy, dt=dt)
+    return _canwater_flat_impl(canopy_liquid_initial=state.canopy_liquid_initial, canopy_ice_initial=state.canopy_ice_initial, bdfall=state.bdfall, tskin=temperature_leaf, elai=state.elai, esai=state.esai, maxliq=maxliq, fcev=fcev, fctr=fctr, frozen_canopy=frozen_canopy, dt=dt)
 
 
-def _canwater_source_corridor_flat_impl(
+def _canwater_flat_impl(
     *,
     canopy_liquid_initial: torch.Tensor,
     canopy_ice_initial: torch.Tensor,
@@ -1333,14 +1329,14 @@ def _write_snow_slots_to_fortran_order(
     )
 
 
-def _divide_snow_source_corridor(
+def _divide_snow(
     isnow: torch.Tensor,
     dzsnso: torch.Tensor,
     snice: torch.Tensor,
     snliq: torch.Tensor,
     stc: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Port Noah-MP ``divide`` for the sealed one/two-layer land snow corridor."""
+    """Port Noah-MP ``divide`` for the land snow layers."""
 
     msno = torch.clamp(-isnow, min=0, max=3)
     dz, ice, liq, temp = _snow_slots_from_fortran_order(isnow, dzsnso, snice, snliq, stc)
@@ -1443,7 +1439,7 @@ def _divide_snow_source_corridor(
     return (isnow_out,) + _write_snow_slots_to_fortran_order(isnow_out, dz, ice, liq, temp, dzsnso, snice, snliq, stc)
 
 
-def _snowwater_source_corridor_flat_impl(
+def _snowwater_flat_impl(
     *,
     snow_levels: torch.Tensor,
     dzsnso: torch.Tensor,
@@ -1538,7 +1534,7 @@ def _snowwater_source_corridor_flat_impl(
         accumulate_ponding=False,
     )
 
-    isnow, dzsnso, snice_work, snliq_work, stc_work = _divide_snow_source_corridor(
+    isnow, dzsnso, snice_work, snliq_work, stc_work = _divide_snow(
         isnow,
         dz_work,
         snice_work,
@@ -1740,7 +1736,7 @@ _SNOWWATER_RESULT_FIELDS = (
 )
 
 
-def _snowwater_source_corridor(
+def _snowwater(
     state: LandBodyState,
     energy_tables: Any,
     *,
@@ -1759,11 +1755,11 @@ def _snowwater_source_corridor(
     dt: torch.Tensor,
 ) -> dict[str, torch.Tensor]:
     snow_levels = state.snow_levels if state.snow_levels.dtype == torch.int64 else state.snow_levels.to(torch.int64)
-    snowwater = _snowwater_source_corridor_flat_impl(snow_levels=snow_levels, dzsnso=state.dzsnso, interface_depth=state.interface_depth, snow_depth_rate_ground=state.snow_depth_rate_ground, temperature_forcing=state.temperature_forcing, snow_ice_frac_old=state.snow_ice_frac_old, ssi=energy_tables.ssi, snow_ret_fac=energy_tables.snow_ret_fac, imelt=imelt, stc=stc, snice=snice, snliq=snliq, smc=smc, sh2o=sh2o, sneqv=sneqv, snowh=snowh, qsnfro=qsnfro, qsnsub=qsnsub, qrain=qrain, qsnow=qsnow, dt=dt)
+    snowwater = _snowwater_flat_impl(snow_levels=snow_levels, dzsnso=state.dzsnso, interface_depth=state.interface_depth, snow_depth_rate_ground=state.snow_depth_rate_ground, temperature_forcing=state.temperature_forcing, snow_ice_frac_old=state.snow_ice_frac_old, ssi=energy_tables.ssi, snow_ret_fac=energy_tables.snow_ret_fac, imelt=imelt, stc=stc, snice=snice, snliq=snliq, smc=smc, sh2o=sh2o, sneqv=sneqv, snowh=snowh, qsnfro=qsnfro, qsnsub=qsnsub, qrain=qrain, qsnow=qsnow, dt=dt)
     return dict(zip(_SNOWWATER_RESULT_FIELDS, snowwater, strict=True))
 
 
-def _water_source_corridor(
+def _land_water(
     state: LandBodyState,
     energy_tables: Any,
     fgev: torch.Tensor,
@@ -1803,10 +1799,10 @@ def _water_source_corridor(
         zsnso,
         dzsnso,
     ) = _water_pre_snow_flat_impl(fgev=fgev, latheag=latheag, frozen_canopy=frozen_canopy, snow_water_equiv=phase_sneqv, snow_levels=state.snow_levels, dt=dt, interface_depth=state.interface_depth, dzsnso=state.dzsnso, zsnso_no_snow_template=zsnso_no_snow, dzsnso_no_snow_template=dzsnso_no_snow)
-    canliq, canice, cmc, ecan, etran, _fwet, temperature_leaf = _canwater_source_corridor(state, energy_tables, fcev, fctr, latheav, frozen_canopy, dt, temperature_leaf)
+    canliq, canice, cmc, ecan, etran, _fwet, temperature_leaf = _canwater(state, energy_tables, fcev, fctr, latheav, frozen_canopy, dt, temperature_leaf)
     no_snow = state.snow_levels == 0
     snow_active = ~no_snow
-    snowwater = _snowwater_source_corridor(
+    snowwater = _snowwater(
         state,
         energy_tables,
         imelt=phase_imelt,
@@ -1830,7 +1826,7 @@ def _water_source_corridor(
     snow_dzsnso = snowwater["dzsnso"]
     smc, sh2o, sice, zsnso, dzsnso, qinsur, qseva_input = _water_snow_to_soil_flat_impl(phase_smc=phase_smc, phase_sh2o=phase_sh2o, zsnso=zsnso, dzsnso=dzsnso, snow_levels=state.snow_levels, latheag=latheag, qvap=qvap, qsdew=qsdew, qseva=qseva, phase_ponding=phase_ponding, qrain_ground=state.qrain_ground, snowwater_smc=snow_smc, snowwater_sh2o=snow_sh2o, snowwater_sice=snow_sice, snowwater_zsnso=snow_zsnso, snowwater_dzsnso=snow_dzsnso, snowwater_ponding1=snowwater["ponding1"], snowwater_ponding2=snowwater["ponding2"], snowwater_qsnbot=snowwater["qsnbot"], snowwater_snow_levels=snowwater["snow_levels"], dt=dt)
     etrani = etran[:, None] * btrani * 0.001
-    water = soilwater_opt_run1_inf1_source_corridor(
+    water = soilwater_opt_run1_inf1(
         state,
         energy_tables,
         qinsur=qinsur,
@@ -1859,7 +1855,7 @@ def _water_source_corridor(
     )
 
 
-def _phasechange_source_corridor_flat_impl(
+def _phasechange_flat_impl(
     *,
     snow_water_equiv: torch.Tensor,
     snow_depth: torch.Tensor,
@@ -1877,7 +1873,7 @@ def _phasechange_source_corridor_flat_impl(
     sh2o: torch.Tensor,
     dt: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Port Noah-MP ``phasechange`` for the sealed ``opt_frz=1`` corridor."""
+    """Port Noah-MP ``phasechange`` for ``opt_frz=1``."""
 
     sneqv = snow_water_equiv
     snowh = snow_depth
@@ -1958,8 +1954,7 @@ def _phasechange_source_corridor_flat_impl(
     imelt = imelt * keep_after_reset
     xm = hm * dt_col / NOAHMP_HFUS
 
-    # Thin snow with no explicit snow layer.  This corridor is included for
-    # completeness; the currently sealed snow cases both have explicit layers.
+    # Thin snow with no explicit snow layer.
     thin_active = (snow_levels == 0) & (sneqv > 0.0) & (xm[:, 3] > 0.0)
     temp1 = sneqv
     sneqv_thin = torch.clamp(temp1 - xm[:, 3], min=0.0)
@@ -2051,10 +2046,10 @@ def _phasechange_source_corridor_flat_impl(
     )
 
 
-_tsnosoi_source_corridor_impl = tsnosoi_source_corridor
+_tsnosoi_impl = tsnosoi
 
 
-def tsnosoi_source_corridor(
+def tsnosoi(
     state: Any,
     tables: LandEnergyTables,
     thermo: ThermopropResult,
@@ -2062,10 +2057,10 @@ def tsnosoi_source_corridor(
     ssoil: torch.Tensor,
     dt: torch.Tensor | float,
 ) -> torch.Tensor:
-    return _tsnosoi_source_corridor_impl(state, tables, thermo, ssoil=ssoil, dt=dt)
+    return _tsnosoi_impl(state, tables, thermo, ssoil=ssoil, dt=dt)
 
 
-def _phasechange_source_corridor(
+def _phasechange(
     state: LandBodyState,
     energy_tables: Any,
     thermo: Any,
@@ -2078,7 +2073,7 @@ def _phasechange_source_corridor(
     dt: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     soiltyp = state.soiltyp if state.soiltyp.dtype == torch.int64 else state.soiltyp.to(torch.int64)
-    return _phasechange_source_corridor_flat_impl(snow_water_equiv=state.snow_water_equiv, snow_depth=state.snow_depth, dzsnso=state.dzsnso, soiltyp=soiltyp, snow_levels=state.snow_levels, psisat=energy_tables.psisat, smcmax_by_column=state.smcmax_surface_by_column, bexp_table=energy_tables.bexp, fact_matrix=thermo.fact, stc=stc, snice=snice, snliq=snliq, smc=smc, sh2o=sh2o, dt=dt)
+    return _phasechange_flat_impl(snow_water_equiv=state.snow_water_equiv, snow_depth=state.snow_depth, dzsnso=state.dzsnso, soiltyp=soiltyp, snow_levels=state.snow_levels, psisat=energy_tables.psisat, smcmax_by_column=state.smcmax_surface_by_column, bexp_table=energy_tables.bexp, fact_matrix=thermo.fact, stc=stc, snice=snice, snliq=snliq, smc=smc, sh2o=sh2o, dt=dt)
 
 
 def _bare_flux_merge_flat_impl(
@@ -2168,7 +2163,6 @@ def _canopy_flux_merge_flat_impl(
     emissivity_total: torch.Tensor,
     z0_total: torch.Tensor,
     z0h_total: torch.Tensor,
-    selected_gfs_v17: bool = False,
     friction_velocity: torch.Tensor | None = None,
     czil_scale: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, ...]:
@@ -2203,7 +2197,7 @@ def _canopy_flux_merge_flat_impl(
         -torch.log(torch.full_like(reyn_composite, 0.397)),
     )
     z0h_vegetated = geometry_z0m * torch.exp(-czil_composite * 0.4 * 258.2 * torch.sqrt(composite_ustarx * geometry_z0m))
-    z0h_bare_roughness = geometry_z0m if selected_gfs_v17 else geometry_z0mg
+    z0h_bare_roughness = geometry_z0mg
     z0h_bare_for_composite = torch.maximum(
         z0h_bare_roughness / torch.exp(kb_sigma_f0_composite),
         torch.full_like(geometry_z0mg, 1.0e-6),
@@ -2482,20 +2476,19 @@ def land_body_hij_before_canopy(state: LandBodyState, tables: NoahMpTableBundle,
         ),
     )
     dt = torch.full_like(state.temperature_forcing, float(opts["delt"]))
-    fsa, fsr, sav, sag, apar, psn, fsno, energy_tables, geometry, _radiation = _radiation_source_corridor(
+    fsa, fsr, sav, sag, apar, psn, fsno, energy_tables, geometry, _radiation = _land_radiation(
         state,
         dt=dt,
         table_variant=tables.table_variant,
     )
-    fira, fsh, fgev, ssoil, trad, qsfc, tv, latheag, _emg = _surface_flux_source_corridor(state, sag, fsno)
-    thermo = thermoprop_source_corridor(state, energy_tables, geometry, dt=dt, shdfac=state.shdfac)
+    fira, fsh, fgev, ssoil, trad, qsfc, tv, latheag, _emg = _surface_flux(state, sag, fsno)
+    thermo = thermoprop(state, energy_tables, geometry, dt=dt, shdfac=state.shdfac)
     bare = bare_flux_opt_sfc3(
         state,
         geometry,
         sag=sag,
         df=thermo.df,
         dt=dt,
-        selected_gfs_v17=tables.table_variant == "gfs_v17_profile_scm_da75531",
         surface_exchange_option=int(opts.get("iopt_sfc", 3)),
     )
     bare_only = ((state.elai + state.esai) <= 0.0) | (state.fveg <= 0.0)
@@ -2517,7 +2510,7 @@ def land_body_hij_before_canopy(state: LandBodyState, tables: NoahMpTableBundle,
     no_snow = (state.snow_levels == 0) & (state.snow_depth <= 1.0e-6) & (state.snow_water_equiv <= 1.0e-3)
     active_canopy_no_snow = active_canopy & no_snow
     active_canopy_source = active_canopy
-    btran = btran_opt_btr1_source_corridor(state, energy_tables)
+    btran = btran_opt_btr1(state, energy_tables)
     zero_flux = fgev * 0.0
     fcev = zero_flux
     fctr = zero_flux
@@ -2573,8 +2566,8 @@ def land_body_hij_after_canopy(
             z0_total,
             z0h_total,
             exchange_heat_total,
-        ) = _canopy_flux_merge_flat_impl(active_canopy_source=active_canopy_source, fveg=state.fveg, prsl1=state.prsl1, dlwflx=state.dlwflx, geometry_emg=geometry.emg, geometry_emv=geometry.emv, geometry_z0m=geometry.z0m, geometry_z0mg=geometry.z0mg, hvt_by_column=state.hvt_by_column if state.hvt_by_column is not None else energy_tables.hvt[veg_idx], laisun=_radiation.laisun, laisha=_radiation.laisha, bare_irb=bare.irb, bare_shb=bare.shb, bare_evb=bare.evb, bare_ghb=bare.ghb, bare_ch=bare.ch, bare_tgb=bare.tgb, bare_qsfc=bare.qsfc, veg_irg=veg_flux.irg, veg_irc=veg_flux.irc, veg_shg=veg_flux.shg, veg_shc=veg_flux.shc, veg_evg=veg_flux.evg, veg_evc=veg_flux.evc, veg_tr=veg_flux.tr, veg_gh=veg_flux.gh, veg_ch=veg_flux.ch, veg_tah=veg_flux.tah, veg_eah=veg_flux.eah, veg_psnsun=veg_flux.psnsun, veg_psnsha=veg_flux.psnsha, fira=fira, fsh=fsh, fgev=fgev, ssoil=ssoil, trad=trad, qsfc=qsfc, tv=tv, fcev=fcev, fctr=fctr, psn=psn, emissivity_total=emissivity_total, z0_total=z0_total, z0h_total=z0h_total, selected_gfs_v17=tables.table_variant == GFS_V17_PROFILE_SCM_TABLE_VARIANT, friction_velocity=state.friction_velocity, **({} if state.czil_scale is None else {"czil_scale": state.czil_scale}))
-    source_stc = tsnosoi_source_corridor(state, energy_tables, thermo, ssoil=ssoil, dt=dt)
+        ) = _canopy_flux_merge_flat_impl(active_canopy_source=active_canopy_source, fveg=state.fveg, prsl1=state.prsl1, dlwflx=state.dlwflx, geometry_emg=geometry.emg, geometry_emv=geometry.emv, geometry_z0m=geometry.z0m, geometry_z0mg=geometry.z0mg, hvt_by_column=state.hvt_by_column if state.hvt_by_column is not None else energy_tables.hvt[veg_idx], laisun=_radiation.laisun, laisha=_radiation.laisha, bare_irb=bare.irb, bare_shb=bare.shb, bare_evb=bare.evb, bare_ghb=bare.ghb, bare_ch=bare.ch, bare_tgb=bare.tgb, bare_qsfc=bare.qsfc, veg_irg=veg_flux.irg, veg_irc=veg_flux.irc, veg_shg=veg_flux.shg, veg_shc=veg_flux.shc, veg_evg=veg_flux.evg, veg_evc=veg_flux.evc, veg_tr=veg_flux.tr, veg_gh=veg_flux.gh, veg_ch=veg_flux.ch, veg_tah=veg_flux.tah, veg_eah=veg_flux.eah, veg_psnsun=veg_flux.psnsun, veg_psnsha=veg_flux.psnsha, fira=fira, fsh=fsh, fgev=fgev, ssoil=ssoil, trad=trad, qsfc=qsfc, tv=tv, fcev=fcev, fctr=fctr, psn=psn, emissivity_total=emissivity_total, z0_total=z0_total, z0h_total=z0h_total, friction_velocity=state.friction_velocity, **({} if state.czil_scale is None else {"czil_scale": state.czil_scale}))
+    source_stc = tsnosoi(state, energy_tables, thermo, ssoil=ssoil, dt=dt)
     (
         phase_stc,
         phase_snice,
@@ -2585,7 +2578,7 @@ def land_body_hij_after_canopy(
         phase_snowh,
         phase_imelt,
         phase_ponding,
-    ) = _phasechange_source_corridor(
+    ) = _phasechange(
         state,
         energy_tables,
         thermo,
@@ -2622,7 +2615,7 @@ def land_body_hij_after_canopy(
     initial_leaf = state.tskin if state.temperature_leaf is None else state.temperature_leaf
     energy_leaf = initial_leaf if veg_flux is None else torch.where(active_canopy, veg_flux.tv, initial_leaf)
     frozen_canopy = initial_leaf <= NOAHMP_TFRZ
-    i, _qvap, _qdew, _edir = _water_source_corridor(
+    i, _qvap, _qdew, _edir = _land_water(
         state,
         energy_tables,
         fgev,

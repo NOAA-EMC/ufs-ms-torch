@@ -168,8 +168,8 @@ def _cuda_capture(record: Callable[[], None]) -> Callable[[], None]:
     largest step serves every step variant (one pool per graph holds one step's transients per variant).
     A pool is shared only while a graph recorded into it is alive: the allocator counts a private pool's
     live graphs and keeps a pool whose count reached 0 while it still holds memory, and a capture into
-    such a pool fails its ``use_count > 0`` assert (CUDACachingAllocator.cpp create_or_incref_pool,
-    torch 2.8). Once every graph of the pool is gone the next capture takes a new handle; the
+    such a pool fails its ``use_count > 0`` assert (CUDACachingAllocator.cpp create_or_incref_pool).
+    Once every graph of the pool is gone the next capture takes a new handle; the
     ``empty_cache`` before each capture returns the old pool's free memory.
     """
     graph = torch.cuda.CUDAGraph()

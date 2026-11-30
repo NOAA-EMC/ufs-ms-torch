@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""SA-SAS deep-convection PyTorch driver: the segments of ``samfdeepcnv_run`` in order."""
+"""SA-SAS deep-convection driver (samfdeepcnv.F) in PyTorch."""
 
 from __future__ import annotations
 
@@ -10,14 +10,13 @@ from typing import Any
 import torch
 
 from sa_sas_deep_convection_torch.constants import (
-    IMPLEMENTED_SEGMENTS,
     ITC,
     NTC,
     NTK,
     SEGMENT_IDS,
 )
 from sa_sas_deep_convection_torch.ops import stored
-from sa_sas_deep_convection_torch.segments import segment_a, segment_b, segment_c, segment_d, segment_e, segment_f, segment_g, segment_h, segment_i, segment_j, segment_k, segment_l, segment_m, segment_n, segment_o, segment_p, segment_q, segment_r, segment_s, segment_t, segment_u, segment_v
+from sa_sas_deep_convection_torch.segments import segment_a, segment_b, segment_c, segment_d, segment_e, segment_f, segment_g, segment_h, segment_i, segment_j, segment_k, segment_l, segment_m, segment_n, segment_o, segment_p, segment_q, segment_r, segment_s, segment_t, segment_u
 from sa_sas_deep_convection_torch.state import SaSasDeepConvectionState, require_same_device
 
 _SEGMENT_ORDER = {segment_id: idx for idx, segment_id in enumerate(SEGMENT_IDS)}
@@ -27,43 +26,26 @@ def _runs_through(through: str, segment_id: str) -> bool:
     return _SEGMENT_ORDER[through] >= _SEGMENT_ORDER[segment_id]
 
 
-def unsupported_config_reasons(config: dict[str, Any], *, through: str = "V") -> tuple[str, ...]:
-    """Return uncheckpointed target-side branch claims for the requested prefix."""
+def unsupported_config_reasons(config: dict[str, Any], *, through: str = "U") -> tuple[str, ...]:
+    """Reasons this configuration is not supported up to segment ``through``."""
 
     reasons: list[str] = []
-    # Supported tracer-index branches: the legacy table (TKE slot 8, chemistry 6:8)
-    # and the MPAS TEMPO table (TKE slot 3, itc=0, ntc=nscav=7).
-    sealed = {"legacy": (NTK, ITC, NTC), "mpas_tempo": (3, 0, 7)}
+    # Supported tracer indices: the default table (TKE slot 8, chemistry 6:8)
+    # and the MPAS host table (TKE slot 3, itc=0, ntc=nscav=7).
+    supported = {"legacy": (NTK, ITC, NTC), "mpas_tempo": (3, 0, 7)}
     layout_name = "mpas_tempo" if config.get("tracer_layout") is not None else "legacy"
-    sealed_ntk, sealed_itc, sealed_ntc = sealed[layout_name]
-    if _runs_through(through, "T") and int(config.get("ntk", sealed_ntk)) != sealed_ntk:
-        reasons.append(f"TKE tracer index ntk other than {sealed_ntk} is not supported")
+    supported_ntk, supported_itc, supported_ntc = supported[layout_name]
+    if _runs_through(through, "T") and int(config.get("ntk", supported_ntk)) != supported_ntk:
+        reasons.append(f"TKE tracer index ntk other than {supported_ntk} is not supported")
     if _runs_through(through, "T") and (
-        int(config.get("itc", sealed_itc)) != sealed_itc or int(config.get("ntc", sealed_ntc)) not in
-        ((0, sealed_ntc) if layout_name == "mpas_tempo" else (sealed_ntc,))
+        int(config.get("itc", supported_itc)) != supported_itc or int(config.get("ntc", supported_ntc)) not in
+        ((0, supported_ntc) if layout_name == "mpas_tempo" else (supported_ntc,))
     ):
-        reasons.append(f"chemistry tracer indices other than itc={sealed_itc}, ntc={sealed_ntc} are not supported")
-    if _runs_through(through, "V"):
-        post_variants = []
-        if bool(config.get("ldiag3d", True)) is not True:
-            post_variants.append("ldiag3d")
-        if bool(config.get("qdiag3d", True)) is not True:
-            post_variants.append("qdiag3d")
-        if bool(config.get("flag_for_dcnv_generic_tend", True)) is not True:
-            post_variants.append("flag_for_dcnv_generic_tend")
-        if bool(config.get("ras", False)):
-            post_variants.append("ras")
-        if bool(config.get("cscnv", False)):
-            post_variants.append("cscnv")
-        if post_variants:
-            reasons.append(
-                "post-diagnostic variants are not supported: "
-                + ", ".join(sorted(set(post_variants)))
-            )
+        reasons.append(f"chemistry tracer indices other than itc={supported_itc}, ntc={supported_ntc} are not supported")
     return tuple(reasons)
 
 
-def validate_supported_config(config: dict[str, Any], *, through: str = "V") -> None:
+def validate_supported_config(config: dict[str, Any], *, through: str = "U") -> None:
     reasons = unsupported_config_reasons(config, through=through)
     if reasons:
         raise NotImplementedError(
@@ -79,7 +61,7 @@ _SEGMENT_RUNNERS = {
     "F": segment_f.run, "G": segment_g.run, "H": segment_h.run, "I": segment_i.run, "J": segment_j.run,
     "K": segment_k.run, "L": segment_l.run, "M": segment_m.run, "N": segment_n.run, "O": segment_o.run,
     "P": segment_p.run, "Q": segment_q.run, "R": segment_r.run, "S": segment_s.run, "T": segment_t.run,
-    "U": segment_u.run, "V": segment_v.run,
+    "U": segment_u.run,
 }
 
 
@@ -93,8 +75,6 @@ def run_sa_sas_deep_convection(
 
     if through not in SEGMENT_IDS:
         raise ValueError(f"unknown SA-SAS deep-convection segment {through!r}")
-    if through not in IMPLEMENTED_SEGMENTS:
-        raise NotImplementedError(f"SA-SAS deep-convection segment {through!r} is not implemented yet")
     require_same_device(state.fields)
     if enforce_supported_config:
         validate_supported_config(state.config, through=through)
@@ -106,9 +86,7 @@ def run_sa_sas_deep_convection(
 
 # Gathered columns that three or more compiled cloud-model kernels read: each is stored once
 # instead of being gathered again inside every consumer. The others (one or two consumers, or
-# constant workspace) stay fused into their consumers. Measured on the compiled deep
-# apply_convection at x1.10242 (2026-10-21, consumer kernels per stored column); the set changes
-# only performance, not values.
+# constant workspace) stay fused into their consumers. The set changes only performance, not values.
 _STORED_COLUMNS = frozenset({
     "buo", "c0t", "cnvflg", "cnvwt", "ctr", "ctro", "dbyo", "del", "dellal", "ecdo", "eta", "etad",
     "gdx", "hcdo", "hcko", "heo", "heso", "kb", "kbcon", "kbcon1", "kd94", "kmax", "ktcon", "ktop", "new_qtr",

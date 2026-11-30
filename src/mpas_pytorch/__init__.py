@@ -2,20 +2,17 @@
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """
-MPAS-Atmosphere PyTorch port.
-
-This package provides a PyTorch implementation of the MPAS-Atmosphere
-dynamics core.
+MPAS-Atmosphere dynamics core in PyTorch.
 
 Key modules:
     constants: Physical constants (gravity, gas constants, etc.)
     dynamics: Time integration and dynamical processes
-    boundary: Boundary condition handling
-    utils: Checkpoint loading and validation utilities
+    distributed: Mesh partition and halo exchange for runs in several processes
+    utils: Checkpoint and namelist readers
 """
 
-__version__ = "0.1.7"
-__author__ = "Xiaoxu Tian"
+# Written to and checked in history and restart files (io_schema.PACKAGE_VERSION).
+__version__ = "0.3.0"
 
 from mpas_pytorch.atmosphere_model import (
     prepare_initial_state,

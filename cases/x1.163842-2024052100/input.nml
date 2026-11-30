@@ -1,13 +1,9 @@
-&mpas_runtime_harness_nml
-    harness_dt_atmos = 360
-/
-
 &atmos_model_nml
     blocksize = 163842
     dycore_only = .false.
     debug = .true.
     ccpp_suite = 'MPAS_GFS_v17_target'
-    ic_filename = 'gfs.20240521.00Z.x1.163842.full-tracer.surface-v8-gwd.runtime.nc'
+    ic_filename = 'gfs.20240521.00Z.x1.163842.init.nc'
     lbc_filename = ''
     regional = .false.
     stream_list_history = 'stream_list.atmosphere.output'

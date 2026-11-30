@@ -21,15 +21,11 @@ import torch
 _MISSING = object()
 
 from mpas_pytorch.dynamics.stencil_ops import (
-    _OrderedIndexSumFunction,
-    _static_index_plan_key,
     _sum_weighted_stencil_slots,
     _tensor_carries_autodiff,
     _tensor_version_cache_key,
     gather_rows,
 )
-from mpas_pytorch.mesh_connectivity import MeshConnectivity
-from mpas_pytorch.precision import assert_async
 
 _MESH_CONNECTIVITY_REQUIRED_KEYS = (
     "cellsOnEdge",
@@ -44,143 +40,6 @@ _MESH_CONNECTIVITY_REQUIRED_KEYS = (
     "verticesOnCell",
 )
 _USE_RELATION_WEIGHTS = object()
-
-
-def build_ordered_output_transpose(
-    indices: torch.Tensor,
-    n_source_rows: int,
-    *,
-    valid: torch.Tensor | None = None,
-    max_duplicates: int | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Build a source-owned, stable transpose of a static gather relation.
-
-    Destination rows are ordered exactly as they occur in each forward slot.
-    The representation lets a VJP gather contributions without scatter/atomics
-    while retaining duplicate-index accumulation order.
-    Mesh callers supply a static duplicate capacity, checked on-device. Generic
-    relations use their output-row count as the unconditional upper bound.
-    """
-    if indices.ndim not in (1, 2):
-        raise ValueError(
-            "ordered output transpose requires rank-1 or rank-2 indices; "
-            f"got shape {tuple(indices.shape)}"
-        )
-    n_source_rows = int(n_source_rows)
-    if n_source_rows <= 0:
-        raise ValueError("ordered output transpose requires positive source rows")
-    if valid is not None and tuple(valid.shape) != tuple(indices.shape):
-        raise ValueError(
-            "ordered output transpose valid-mask shape mismatch: "
-            f"indices={tuple(indices.shape)}, valid={tuple(valid.shape)}"
-        )
-
-    slots = 1 if indices.ndim == 1 else int(indices.shape[1])
-    width = max(indices.shape[0], 1) if max_duplicates is None else max_duplicates
-    if type(width) is not int or width < 1:
-        raise ValueError("ordered output transpose requires positive static capacity")
-    if slots == 0:
-        shape = (n_source_rows, 0, width)
-        return (
-            torch.zeros(shape, device=indices.device, dtype=torch.int64),
-            torch.zeros(shape, device=indices.device, dtype=torch.bool),
-        )
-    per_slot = []
-    for slot in range(slots):
-        slot_indices = indices if indices.ndim == 1 else indices[:, slot]
-        slot_valid = (
-            None if valid is None else (valid if valid.ndim == 1 else valid[:, slot])
-        )
-        active = (
-            torch.ones_like(slot_indices, dtype=torch.bool)
-            if slot_valid is None
-            else slot_valid
-        )
-        in_range = (slot_indices >= 0) & (slot_indices < n_source_rows)
-        assert_async(
-            (~active | in_range).all(),
-            "ordered output transpose source index is out of range",
-        )
-        # Invalid rows use a reserved bucket, so all shapes stay static on-device.
-        sources = slot_indices.to(torch.int64).masked_fill(
-            ~(active & in_range), n_source_rows
-        )
-        output_rows = torch.arange(
-            sources.shape[0], device=indices.device, dtype=torch.int64
-        )
-        order = torch.argsort(sources, stable=True)
-        ordered_sources = sources[order]
-        ordered_destinations = output_rows[order]
-        counts = torch.zeros(
-            n_source_rows + 1, device=indices.device, dtype=torch.int64
-        )
-        counts.scatter_add_(0, ordered_sources, torch.ones_like(ordered_sources))
-        assert_async(
-            (counts[:n_source_rows] <= width).all(),
-            "ordered output transpose exceeds static capacity",
-        )
-        offsets = torch.cumsum(counts, dim=0) - counts
-        rank = output_rows - offsets[ordered_sources]
-        selected = ordered_sources < n_source_rows
-        # Reserved-bucket rows rank 0.. after all real rows, so each writes its
-        # own slot past the table: every destination is unique and no row is
-        # redirected. The table keeps only the real sources' slots.
-        destination_index = ordered_sources * width + rank
-        table_size = n_source_rows * width
-        destinations = torch.zeros(
-            table_size + sources.shape[0], device=indices.device, dtype=torch.int64
-        )
-        transpose_valid = torch.zeros_like(destinations, dtype=torch.bool)
-        destinations.scatter_(0, destination_index, ordered_destinations)
-        transpose_valid.scatter_(0, destination_index, selected)
-        per_slot.append(
-            (
-                destinations[:table_size].reshape(n_source_rows, width),
-                transpose_valid[:table_size].reshape(n_source_rows, width),
-            )
-        )
-    destinations = torch.stack([value[0] for value in per_slot], dim=1)
-    transpose_valid = torch.stack([value[1] for value in per_slot], dim=1)
-    return (
-        (destinations[:, 0], transpose_valid[:, 0])
-        if indices.ndim == 1
-        else (destinations, transpose_valid)
-    )
-
-
-def _uses_static_autograd(
-    field: torch.Tensor, *static_tensors: torch.Tensor | None
-) -> bool:
-    """Return True when a relation can use its explicit static-topology VJP.
-
-    Also inside compiled regions: the generic indexing backward accumulates in
-    a different order, so a compiled VJP would not be bitwise with the eager
-    VJP. Forward-only runs never reach the Function (no autodiff on ``field``).
-    """
-    if not _tensor_carries_autodiff(field):
-        return False
-    return not any(
-        isinstance(tensor, torch.Tensor) and _tensor_carries_autodiff(tensor)
-        for tensor in static_tensors
-    )
-
-
-def _zero_tangent(
-    shape: tuple[int, ...],
-    reference: torch.Tensor,
-    *,
-    dtype: torch.dtype,
-) -> torch.Tensor:
-    return reference.new_zeros(shape, dtype=dtype)
-
-
-def _mask_static_values(
-    values: torch.Tensor,
-    valid: torch.Tensor | None,
-    *,
-    valid_all: bool | None,
-) -> torch.Tensor:
-    return _fill_static_invalid(values, valid, 0.0, valid_all=valid_all)
 
 
 def _fill_static_invalid(
@@ -199,285 +58,6 @@ def _fill_static_invalid(
     return torch.where(mask, values, fill)
 
 
-class _StaticPairGatherFunction(torch.autograd.Function):
-    """Gather a static pair relation with an explicit segment-sum transpose."""
-
-    @staticmethod
-    def forward(
-        field: torch.Tensor,
-        first: torch.Tensor,
-        second: torch.Tensor,
-        valid: torch.Tensor | None,
-        valid_all: bool | None,
-        fill_value: float,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        first_values = _fill_static_invalid(
-            gather_rows(field, first), valid, fill_value, valid_all=valid_all
-        )
-        second_values = _fill_static_invalid(
-            gather_rows(field, second), valid, fill_value, valid_all=valid_all
-        )
-        return first_values, second_values
-
-    @staticmethod
-    def setup_context(ctx, inputs, output) -> None:
-        field, first, second, valid, valid_all, _fill_value = inputs
-        del output
-        valid_save = (
-            valid
-            if valid is not None
-            else torch.empty(0, dtype=torch.bool, device=field.device)
-        )
-        ctx.save_for_backward(first, second, valid_save)
-        ctx.save_for_forward(first, second, valid_save)
-        ctx.has_valid = valid is not None
-        ctx.valid_all = valid_all
-        ctx.field_shape = tuple(field.shape)
-        ctx.field_dtype = field.dtype
-
-    @staticmethod
-    def backward(
-        ctx, grad_first: torch.Tensor | None, grad_second: torch.Tensor | None
-    ):
-        first, second, valid_save = ctx.saved_tensors
-        valid = valid_save if ctx.has_valid else None
-        if grad_first is None:
-            grad_first = _zero_tangent(
-                (*first.shape, *ctx.field_shape[1:]),
-                first,
-                dtype=ctx.field_dtype,
-            )
-        if grad_second is None:
-            grad_second = _zero_tangent(
-                (*second.shape, *ctx.field_shape[1:]),
-                second,
-                dtype=ctx.field_dtype,
-            )
-        grad_first = _mask_static_values(grad_first, valid, valid_all=ctx.valid_all)
-        grad_second = _mask_static_values(grad_second, valid, valid_all=ctx.valid_all)
-        # One pass preserves first-then-second contribution order. Inductor can
-        # fuse two index_add passes into an interleaved loop with different VJPs.
-        indices = torch.cat((first.reshape(-1), second.reshape(-1))).to(
-            dtype=torch.int64
-        )
-        values = torch.cat(
-            (
-                grad_first.reshape(-1, *grad_first.shape[first.ndim :]),
-                grad_second.reshape(-1, *grad_second.shape[second.ndim :]),
-            )
-        )
-        # The concatenated index set is new per call; name it by its static parts.
-        plan_key = _static_index_plan_key("pair_transpose", values.device, first, second)
-        out = _OrderedIndexSumFunction.apply(indices, values, ctx.field_shape[0], plan_key)
-        return out, None, None, None, None, None
-
-    @staticmethod
-    def jvp(
-        ctx: Any,
-        grad_field: torch.Tensor | None,
-        grad_first: torch.Tensor | None,
-        grad_second: torch.Tensor | None,
-        grad_valid: torch.Tensor | None,
-        grad_valid_all: bool | None,
-        grad_fill_value: float | None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        del grad_first, grad_second, grad_valid, grad_valid_all, grad_fill_value
-        first, second, valid_save = ctx.saved_tensors
-        valid = valid_save if ctx.has_valid else None
-        if grad_field is None:
-            first_tangent = _zero_tangent(
-                (*first.shape, *ctx.field_shape[1:]),
-                first,
-                dtype=ctx.field_dtype,
-            )
-            second_tangent = _zero_tangent(
-                (*second.shape, *ctx.field_shape[1:]),
-                second,
-                dtype=ctx.field_dtype,
-            )
-        else:
-            first_tangent = gather_rows(grad_field, first)
-            second_tangent = gather_rows(grad_field, second)
-        return (
-            _mask_static_values(first_tangent, valid, valid_all=ctx.valid_all),
-            _mask_static_values(second_tangent, valid, valid_all=ctx.valid_all),
-        )
-
-
-class _StaticSlotGatherFunction(torch.autograd.Function):
-    """Gather a static slot relation with fill semantics and explicit VJP."""
-
-    @staticmethod
-    def forward(
-        field: torch.Tensor,
-        indices: torch.Tensor,
-        valid: torch.Tensor | None,
-        fill_value: float,
-    ) -> torch.Tensor:
-        values = gather_rows(field, indices)
-        if valid is None:
-            return values
-        return _fill_static_invalid(values, valid, fill_value, valid_all=None)
-
-    @staticmethod
-    def setup_context(ctx, inputs, output) -> None:
-        field, indices, valid, _fill_value = inputs
-        del output
-        valid_save = (
-            valid
-            if valid is not None
-            else torch.empty(0, dtype=torch.bool, device=field.device)
-        )
-        ctx.save_for_backward(indices, valid_save)
-        ctx.save_for_forward(indices, valid_save)
-        ctx.has_valid = valid is not None
-        ctx.field_shape = tuple(field.shape)
-        ctx.field_dtype = field.dtype
-
-    @staticmethod
-    def backward(ctx, grad_output: torch.Tensor):
-        indices, valid_save = ctx.saved_tensors
-        valid = valid_save if ctx.has_valid else None
-        grad = _mask_static_values(grad_output, valid, valid_all=None)
-        out = _OrderedIndexSumFunction.apply(
-            indices.reshape(-1).to(dtype=torch.int64),
-            grad.reshape(-1, *grad.shape[indices.ndim :]),
-            ctx.field_shape[0],
-        )
-        return out, None, None, None
-
-    @staticmethod
-    def jvp(
-        ctx: Any,
-        grad_field: torch.Tensor | None,
-        grad_indices: torch.Tensor | None,
-        grad_valid: torch.Tensor | None,
-        grad_fill_value: float | None,
-    ) -> torch.Tensor:
-        del grad_indices, grad_valid, grad_fill_value
-        indices, valid_save = ctx.saved_tensors
-        valid = valid_save if ctx.has_valid else None
-        if grad_field is None:
-            tangent = _zero_tangent(
-                (*indices.shape, *ctx.field_shape[1:]),
-                indices,
-                dtype=ctx.field_dtype,
-            )
-        else:
-            tangent = gather_rows(grad_field, indices)
-        return _mask_static_values(tangent, valid, valid_all=None)
-
-
-class _StaticSlotReduceFunction(torch.autograd.Function):
-    """Ordered static slot reduction with an explicit gather transpose."""
-
-    @staticmethod
-    def forward(
-        field: torch.Tensor,
-        indices: torch.Tensor,
-        weights: torch.Tensor | None,
-        valid_mask: torch.Tensor | None,
-        slot_factor: torch.Tensor | None,
-        valid_all_by_slot: tuple[bool, ...] | None,
-    ) -> torch.Tensor:
-        return _sum_weighted_stencil_slots(
-            field=field,
-            indices=indices,
-            weights=weights,
-            valid_mask=valid_mask,
-            valid_all_by_slot=valid_all_by_slot,
-            slot_factor=slot_factor,
-        )
-
-    @staticmethod
-    def setup_context(ctx, inputs, output) -> None:
-        field, indices, weights, valid_mask, slot_factor, valid_all_by_slot = inputs
-        del output
-        empty_float = field.new_empty(0)
-        empty_bool = torch.empty(0, dtype=torch.bool, device=field.device)
-        weights_save = weights if weights is not None else empty_float
-        valid_save = valid_mask if valid_mask is not None else empty_bool
-        slot_factor_save = slot_factor if slot_factor is not None else empty_float
-        ctx.save_for_backward(indices, weights_save, valid_save, slot_factor_save)
-        ctx.save_for_forward(indices, weights_save, valid_save, slot_factor_save)
-        ctx.has_weights = weights is not None
-        ctx.has_valid = valid_mask is not None
-        ctx.has_slot_factor = slot_factor is not None
-        ctx.valid_all_by_slot = valid_all_by_slot
-        ctx.field_shape = tuple(field.shape)
-        ctx.field_dtype = field.dtype
-
-    @staticmethod
-    def backward(ctx, grad_output: torch.Tensor):
-        indices, weights_save, valid_save, slot_factor_save = ctx.saved_tensors
-        weights = weights_save if ctx.has_weights else None
-        valid_mask = valid_save if ctx.has_valid else None
-        slot_factor = slot_factor_save if ctx.has_slot_factor else None
-        contributions = []
-        for slot in range(indices.shape[1]):
-            contrib = grad_output
-            if slot_factor is not None:
-                contrib = contrib * slot_factor
-            if weights is not None:
-                contrib = contrib * weights[:, slot].unsqueeze(1)
-            valid_all = (
-                ctx.valid_all_by_slot is not None and ctx.valid_all_by_slot[slot]
-            )
-            if valid_mask is not None and not valid_all:
-                contrib = _mask_static_values(
-                    contrib,
-                    valid_mask[:, slot],
-                    valid_all=valid_all,
-                )
-            contributions.append(contrib)
-        if not contributions:
-            return grad_output.new_zeros(ctx.field_shape), None, None, None, None, None
-        out = _OrderedIndexSumFunction.apply(
-            indices.transpose(0, 1).reshape(-1).to(dtype=torch.int64),
-            torch.cat(contributions, dim=0),
-            ctx.field_shape[0],
-            # The slot-major index set is new per call; name it by the static slots.
-            _static_index_plan_key("slot_transpose", grad_output.device, indices),
-        )
-        return out, None, None, None, None, None
-
-    @staticmethod
-    def jvp(
-        ctx: Any,
-        grad_field: torch.Tensor | None,
-        grad_indices: torch.Tensor | None,
-        grad_weights: torch.Tensor | None,
-        grad_valid_mask: torch.Tensor | None,
-        grad_slot_factor: torch.Tensor | None,
-        grad_valid_all_by_slot: tuple[bool, ...] | None,
-    ) -> torch.Tensor:
-        del (
-            grad_indices,
-            grad_weights,
-            grad_valid_mask,
-            grad_slot_factor,
-            grad_valid_all_by_slot,
-        )
-        indices, weights_save, valid_save, slot_factor_save = ctx.saved_tensors
-        weights = weights_save if ctx.has_weights else None
-        valid_mask = valid_save if ctx.has_valid else None
-        slot_factor = slot_factor_save if ctx.has_slot_factor else None
-        if grad_field is None:
-            return _zero_tangent(
-                (indices.shape[0], ctx.field_shape[1]),
-                indices,
-                dtype=ctx.field_dtype,
-            )
-        return _sum_weighted_stencil_slots(
-            field=grad_field,
-            indices=indices,
-            weights=weights,
-            valid_mask=valid_mask,
-            valid_all_by_slot=ctx.valid_all_by_slot,
-            slot_factor=slot_factor,
-        )
-
-
 @torch.compiler.allow_in_graph
 def static_pair_gather(
     field: torch.Tensor,
@@ -490,18 +70,8 @@ def static_pair_gather(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Functional static pair gather shared by plans and relation objects.
 
-    All tensor inputs are explicit. AOT traces the custom VJP and JVP without
-    Dynamo's unsupported-custom-jvp graph break inside checkpointed regions.
+    All tensor inputs are explicit; derivatives are autograd's.
     """
-    if not isinstance(fill_value, torch.Tensor) and _uses_static_autograd(
-        field, first, second, valid
-    ):
-        return cast(
-            tuple[torch.Tensor, torch.Tensor],
-            _StaticPairGatherFunction.apply(
-                field, first, second, valid, valid_all, float(fill_value)
-            ),
-        )
     first_values = _fill_static_invalid(
         gather_rows(field, first), valid, fill_value, valid_all=valid_all
     )
@@ -509,31 +79,6 @@ def static_pair_gather(
         gather_rows(field, second), valid, fill_value, valid_all=valid_all
     )
     return first_values, second_values
-
-
-@torch.compiler.allow_in_graph
-def static_slot_gather(
-    field: torch.Tensor, indices: torch.Tensor, valid: torch.Tensor | None, fill_value: float
-) -> torch.Tensor:
-    """Row-slot gather with the ordered transpose, in the graph as one node (no custom-jvp graph break)."""
-    return cast(torch.Tensor, _StaticSlotGatherFunction.apply(field, indices, valid, fill_value))
-
-
-@torch.compiler.allow_in_graph
-def _static_slot_reduce_autograd(
-    field: torch.Tensor,
-    indices: torch.Tensor,
-    weights: torch.Tensor | None,
-    valid_mask: torch.Tensor | None,
-    slot_factor: torch.Tensor | None,
-    valid_all_by_slot: tuple[bool, ...] | None,
-) -> torch.Tensor:
-    """The ordered slot reduction with its explicit transpose, in the graph as one node (no custom-jvp
-    graph break). Only the autograd branch: the plain branch may call compiled kernels itself."""
-    return cast(
-        torch.Tensor,
-        _StaticSlotReduceFunction.apply(field, indices, weights, valid_mask, slot_factor, valid_all_by_slot),
-    )
 
 
 def static_slot_reduce(
@@ -546,8 +91,6 @@ def static_slot_reduce(
     slot_factor: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Functional ordered static slot reduction with explicit AD transpose."""
-    if _uses_static_autograd(field, indices, weights, valid_mask, slot_factor):
-        return _static_slot_reduce_autograd(field, indices, weights, valid_mask, slot_factor, valid_all_by_slot)
     return _sum_weighted_stencil_slots(
         field=field,
         indices=indices,
@@ -630,10 +173,6 @@ class StaticPairRelation:
     active: torch.Tensor | None = None
     active_3d: torch.Tensor | None = None
     active_all: bool | None = None
-    first_transpose_destinations: torch.Tensor | None = None
-    first_transpose_valid: torch.Tensor | None = None
-    second_transpose_destinations: torch.Tensor | None = None
-    second_transpose_valid: torch.Tensor | None = None
 
     def gather_pair(
         self, field: torch.Tensor, *, fill_value: float | torch.Tensor = 0.0
@@ -673,14 +212,6 @@ class StaticPairRelation:
             active=_move_payload(self.active, target),
             active_3d=_move_payload(self.active_3d, target),
             active_all=self.active_all,
-            first_transpose_destinations=_move_payload(
-                self.first_transpose_destinations, target
-            ),
-            first_transpose_valid=_move_payload(self.first_transpose_valid, target),
-            second_transpose_destinations=_move_payload(
-                self.second_transpose_destinations, target
-            ),
-            second_transpose_valid=_move_payload(self.second_transpose_valid, target),
         )
 
     def snapshot(self) -> dict[str, Any]:
@@ -691,15 +222,6 @@ class StaticPairRelation:
             "second_shape": tuple(self.second.shape),
             "has_valid": self.valid is not None,
             "valid_all": self.valid_all,
-            "has_ordered_transpose": all(
-                value is not None
-                for value in (
-                    self.first_transpose_destinations,
-                    self.first_transpose_valid,
-                    self.second_transpose_destinations,
-                    self.second_transpose_valid,
-                )
-            ),
         }
 
 
@@ -719,17 +241,11 @@ class StaticSlotRelation:
     local_indices: torch.Tensor | None = None
     local_valid: torch.Tensor | None = None
     local_all: bool | None = None
-    transpose_destinations: torch.Tensor | None = None
-    transpose_valid: torch.Tensor | None = None
 
     def gather(
         self, field: torch.Tensor, *, fill_value: float | torch.Tensor = 0.0
     ) -> torch.Tensor:
         """Gather row-slot values with GraphCast-style fill semantics."""
-        if not isinstance(fill_value, torch.Tensor) and _uses_static_autograd(
-            field, self.indices, self.valid
-        ):
-            return static_slot_gather(field, self.indices, self.valid, float(fill_value))
         values = gather_rows(field, self.indices)
         if self.valid is None:
             return values
@@ -776,8 +292,6 @@ class StaticSlotRelation:
             local_indices=_move_payload(self.local_indices, target),
             local_valid=_move_payload(self.local_valid, target),
             local_all=self.local_all,
-            transpose_destinations=_move_payload(self.transpose_destinations, target),
-            transpose_valid=_move_payload(self.transpose_valid, target),
         )
 
     def snapshot(self) -> dict[str, Any]:
@@ -792,10 +306,6 @@ class StaticSlotRelation:
             "has_local": self.local_indices is not None
             and self.local_valid is not None,
             "local_all": self.local_all,
-            "has_ordered_transpose": (
-                self.transpose_destinations is not None
-                and self.transpose_valid is not None
-            ),
         }
 
 
@@ -845,8 +355,6 @@ class DycoreStaticPayload(Mapping[str, Any]):
 
 def _move_payload(value: Any, device: torch.device) -> Any:
     if isinstance(value, torch.Tensor):
-        return value.to(device)
-    if isinstance(value, MeshConnectivity):
         return value.to(device)
     if isinstance(value, (StaticPairRelation, StaticSlotRelation, StaticRange)):
         return value.to(device)

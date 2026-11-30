@@ -1900,7 +1900,7 @@ def atm_advance_acoustic_step_work(
         },
     )
     # =========================================================================
-    # IMPORTANT: Use checkpoint-provided scalar values directly
+    # Use checkpoint-provided scalar values directly.
     # The Fortran code computes these at runtime, but we use pre-computed values
     # from the checkpoint to ensure exact match:
     #   rcv = rgas / (cp - rgas)

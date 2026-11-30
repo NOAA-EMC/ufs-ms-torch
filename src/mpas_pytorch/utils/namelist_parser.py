@@ -9,7 +9,7 @@ Grouped parsing/writing is added for namelist round-tripping and
 MPAS configuration workflows.
 """
 
-from collections.abc import Collection, Sequence
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -245,52 +245,3 @@ def write_namelist(path: str | Path, groups: NamelistGroups) -> None:
         lines.append("/")
         lines.append("")
     Path(path).write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
-
-
-def get_namelist_keys(filepath: str | Path) -> list[str]:
-    """Get all keys from a namelist file without preserving sections."""
-    parsed = parse_namelist(filepath)
-    return sorted(parsed.keys())
-
-
-def compare_configs(
-    pytorch_config: dict[str, Any],
-    namelist_config: dict[str, Any],
-    keys_to_compare: Collection[str] | None = None,
-) -> list[tuple[str, Any, Any]]:
-    """Compare PyTorch config against parsed namelist values."""
-    mismatches = []
-    if keys_to_compare is None:
-        keys_to_compare = set(pytorch_config.keys()) & set(namelist_config.keys())
-
-    for key in keys_to_compare:
-        if key not in pytorch_config or key not in namelist_config:
-            continue
-        pt_val = pytorch_config[key]
-        nl_val = namelist_config[key]
-        if not _values_equal(pt_val, nl_val):
-            mismatches.append((key, pt_val, nl_val))
-    return mismatches
-
-
-def _values_equal(val1: Any, val2: Any) -> bool:
-    """Compare two values with type-aware tolerance for floats."""
-    if isinstance(val1, list) and isinstance(val2, list):
-        if len(val1) != len(val2):
-            return False
-        return all(_values_equal(left, right) for left, right in zip(val1, val2))
-
-    if isinstance(val1, float) and isinstance(val2, float):
-        if val1 == 0.0 and val2 == 0.0:
-            return True
-        if val1 == 0.0 or val2 == 0.0:
-            return abs(val1 - val2) < 1e-15
-        return abs(val1 - val2) / max(abs(val1), abs(val2)) < 1e-12
-
-    if isinstance(val1, (int, float)) and isinstance(val2, (int, float)):
-        return float(val1) == float(val2)
-
-    if isinstance(val1, str) and isinstance(val2, str):
-        return val1.lower() == val2.lower()
-
-    return bool(val1 == val2)

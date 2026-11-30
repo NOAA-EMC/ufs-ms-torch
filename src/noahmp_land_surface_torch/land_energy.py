@@ -1,10 +1,10 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Torch-native Noah-MP land energy helpers for the sealed land corridor.
+"""Noah-MP land energy and soil water in PyTorch.
 
-This module ports the radiation/albedo and bare-ground flux pieces used by
-``module_sf_noahmplsm.F90`` for the current sealed Noah-MP corpus:
+This module ports the radiation/albedo, flux, soil heat and soil water routines
+of ``module_sf_noahmplsm.F90`` for the GFS v17 options:
 
 * ``idveg=4``
 * ``opt_rad=3``
@@ -13,8 +13,7 @@ This module ports the radiation/albedo and bare-ground flux pieces used by
 * ``opt_trs=2``
 * ``opt_stc=3``
 
-It does not read checkpoint or NetCDF reference files.  It reads only
-the frozen Noah-MP table file and accepts tensor state prepared by the caller.
+It reads only the Noah-MP table file and takes tensor state prepared by the caller.
 """
 
 from __future__ import annotations
@@ -28,7 +27,7 @@ import torch
 from ufs_physics_common.precision import working_power
 from .thermo import static_tensor
 
-from .tables import GFS_V17_PROFILE_SCM_TABLE_VARIANT, PACKAGE_TABLE_VARIANT, resolve_noahmp_table_path
+from .tables import PACKAGE_TABLE_VARIANT, resolve_noahmp_table_path
 
 
 NOAHMP_GRAV = 9.80616
@@ -163,7 +162,7 @@ class LandEnergyTables:
 
 @dataclass(frozen=True)
 class SoilWaterOptRun1Result:
-    """Outputs from the fixed ``opt_run=1``/``opt_inf=1`` water corridor."""
+    """Outputs of the ``opt_run=1``/``opt_inf=1`` soil water."""
 
     sh2o: torch.Tensor
     smc: torch.Tensor
@@ -253,7 +252,7 @@ class BareFluxResult:
 
 @dataclass(frozen=True)
 class BtranResult:
-    """Soil water stress factors for the fixed ``opt_btr=1`` corridor."""
+    """Soil water stress factors for ``opt_btr=1``."""
 
     btran: torch.Tensor
     btrani: torch.Tensor
@@ -294,7 +293,7 @@ class VegFluxResult:
 
 @dataclass(frozen=True)
 class ThermopropResult:
-    """Outputs from the fixed-corpus ``thermoprop`` source corridor."""
+    """Outputs of ``thermoprop``."""
 
     df: torch.Tensor
     hcpct: torch.Tensor
@@ -509,7 +508,7 @@ def load_land_energy_tables(
     dtype: torch.dtype = torch.float64,
     table_variant: str = PACKAGE_TABLE_VARIANT,
 ) -> LandEnergyTables:
-    """Load frozen Noah-MP table fields as cached read-only tensors."""
+    """Load Noah-MP table fields as cached read-only tensors."""
 
     return _cached_land_energy_tables(*_canonical_device(device), dtype, table_variant)
 
@@ -698,7 +697,7 @@ def _energy_geometry_flat_kwargs(
         "rsurf_snow": tables.rsurf_snow,
         "rsurf_exp": tables.rsurf_exp,
         "isurban": int(tables.isurban),
-        "z0_bare_soil": 0.002 if tables.table_variant == GFS_V17_PROFILE_SCM_TABLE_VARIANT else Z0_BARE_SOIL,
+        "z0_bare_soil": Z0_BARE_SOIL,
         **({} if state.rsurf_scale is None else {"rsurf_scale": state.rsurf_scale}),
     }
 
@@ -911,7 +910,7 @@ def ground_albedo(
     albsnd: torch.Tensor,
     albsni: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Fortran ``groundalb`` for the sealed soil-surface corridor."""
+    """Fortran ``groundalb`` for a soil surface."""
 
     inc = torch.clamp(0.11 - 0.40 * smc[:, 0], min=0.0)
     albsod = torch.minimum(albsat + inc[:, None], albdry)
@@ -1360,17 +1359,9 @@ def _thermoprop_flat_kwargs(
     soil_layers = _state_cached_tensor(state, "soil_layer_idx", lambda: _soil_layer_indices(state.soiltyp, nlayer=4))
     veg_idx = _state_cached_tensor(state, "veg_idx", lambda: _veg_index(state.vegtype))
     urban = (state.vegtype == tables.isurban) | (state.vegtype == 31) | (state.vegtype == 32) | (state.vegtype == 33)
-    selected_gfs_v17 = tables.table_variant == GFS_V17_PROFILE_SCM_TABLE_VARIANT
     dz_snow = state.dzsnso[:, :3]
-    snow_mass = state.snow_level_ice[:, :3] + state.snow_level_liquid[:, :3]
-    if selected_gfs_v17:
-        dz_safe = torch.where(torch.abs(dz_snow) > 1.0e-30, dz_snow, torch.ones_like(dz_snow))
-        bulk_density = snow_mass / dz_safe
-        snow_conductivity = 2.576e-6 * bulk_density * bulk_density + 0.074
-        soil_carbon_layers = torch.zeros_like(state.soil_moisture_vol)
-    else:
-        snow_conductivity = torch.full_like(dz_snow, 0.35)
-        soil_carbon_layers = _soil_carbon_by_veg_index(veg_idx, like=state.temperature_forcing)
+    snow_conductivity = torch.full_like(dz_snow, 0.35)
+    soil_carbon_layers = _soil_carbon_by_veg_index(veg_idx, like=state.temperature_forcing)
     return {
         "temperature_forcing": state.temperature_forcing,
         "snow_levels": state.snow_levels,
@@ -1403,7 +1394,7 @@ def _thermoprop_result(values: tuple[torch.Tensor, torch.Tensor, torch.Tensor, t
     )
 
 
-def _thermoprop_source_corridor_flat_impl(
+def _thermoprop_flat_impl(
     *,
     temperature_forcing: torch.Tensor,
     snow_levels: torch.Tensor,
@@ -1493,7 +1484,7 @@ def _thermoprop_source_corridor_flat_impl(
     return (df, hcpct, fact, snicev, snliqv, epore)
 
 
-def tsnosoi_source_corridor(
+def tsnosoi(
     state: Any,
     tables: LandEnergyTables,
     thermo: ThermopropResult,
@@ -1501,9 +1492,9 @@ def tsnosoi_source_corridor(
     ssoil: torch.Tensor,
     dt: torch.Tensor | float,
 ) -> torch.Tensor:
-    """Port ``tsnosoi``/``hrt``/``hstep``/``rosr12`` for sealed opt_stc=3 cases."""
+    """Port ``tsnosoi``/``hrt``/``hstep``/``rosr12`` for ``opt_stc=3``."""
 
-    return _tsnosoi_source_corridor_flat_impl(
+    return _tsnosoi_flat_impl(
         temperature_snow_soil=state.temperature_snow_soil,
         interface_depth=state.interface_depth,
         df=thermo.df,
@@ -1518,7 +1509,7 @@ def tsnosoi_source_corridor(
     )
 
 
-def _tsnosoi_source_corridor_flat_impl(
+def _tsnosoi_flat_impl(
     *,
     temperature_snow_soil: torch.Tensor,
     interface_depth: torch.Tensor,
@@ -1532,7 +1523,7 @@ def _tsnosoi_source_corridor_flat_impl(
     ssoil: torch.Tensor,
     dt: torch.Tensor | float,
 ) -> torch.Tensor:
-    """Flat tensor/literal ``tsnosoi`` kernel used by the scoped compile path."""
+    """Flat tensor/literal ``tsnosoi`` kernel."""
 
     stc = temperature_snow_soil
     zsnso = interface_depth
@@ -1701,7 +1692,7 @@ def _soilwater_srt_opt_run1_inf1(
     qseva: torch.Tensor,
     etrani: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Vectorized ``srt`` corridor for ``opt_run=1`` and ``opt_inf=1``."""
+    """Vectorized ``srt`` for ``opt_run=1`` and ``opt_inf=1``."""
 
     factr = torch.clamp(smc / smcmax, min=0.01)
     wdf = dwsat * working_power(factr, bexp + 2.0) * (1.0 - fcr)
@@ -1792,7 +1783,7 @@ def _soilwater_sstep_opt_run1(
     rhstt: torch.Tensor,
     dtfine: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Vectorized ``sstep`` corridor for four-layer ``opt_run=1`` soil water."""
+    """Vectorized ``sstep`` for four-layer ``opt_run=1`` soil water."""
 
     rhstt_scaled = rhstt * dtfine[:, None]
     ai_scaled = ai * dtfine[:, None]
@@ -1857,7 +1848,7 @@ def _soilwater_sstep_opt_run1(
     return sh2o_next, smc_next, wplus
 
 
-def _groundwater_opt_run1_source_corridor(
+def _groundwater_opt_run1(
     *,
     sh2o: torch.Tensor,
     sice: torch.Tensor,
@@ -1873,7 +1864,7 @@ def _groundwater_opt_run1_source_corridor(
     wa_initial: torch.Tensor,
     wt_initial: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Vectorized ``groundwater`` source corridor used by the default Noah-MP run."""
+    """Vectorized ``groundwater`` for ``opt_run=1``."""
 
     device = sh2o.device
     dtype = sh2o.dtype
@@ -1963,7 +1954,7 @@ def _groundwater_opt_run1_source_corridor(
     return sh2o_next, qin, qdis, wa, wt, zwt, hk
 
 
-def _soilwater_opt_run1_inf1_source_corridor_flat_impl(
+def _soilwater_opt_run1_inf1_flat_impl(
     *,
     vegtype: torch.Tensor,
     smcmax: torch.Tensor,
@@ -1987,12 +1978,9 @@ def _soilwater_opt_run1_inf1_source_corridor_flat_impl(
     iteration_count: int = 6,
     sice_initial: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, ...]:
-    """Port ``soilwater`` + ``groundwater`` for sealed ``opt_run=1`` cases.
+    """Port ``soilwater`` + ``groundwater`` for four soil layers, ``opt_inf=1`` and ``opt_run=1``.
 
-    This is intentionally narrow: it covers the fixed four-soil-layer,
-    ``opt_inf=1``/``opt_run=1`` source-smoke corridor used by the bare/no-canopy
-    checkpoint cases.  It does not implement alternate runoff, infiltration, lake,
-    crop, or dynamic water-table options.
+    Other runoff, infiltration, lake, crop and dynamic water-table options are not ported.
     """
 
     dt_tensor = dt
@@ -2059,7 +2047,7 @@ def _soilwater_opt_run1_inf1_source_corridor_flat_impl(
     qdrain = qdrain_save / niter
     runsrf_mm = runsrf_save / niter * 1000.0 + rsat * 1000.0 / dt_tensor
     _ = qdrain * 1000.0
-    sh2o, qin, qdis, wa, wt, zwt, _hk = _groundwater_opt_run1_source_corridor(
+    sh2o, qin, qdis, wa, wt, zwt, _hk = _groundwater_opt_run1(
         sh2o=sh2o,
         sice=sice,
         smcmax=smcmax,
@@ -2090,7 +2078,7 @@ def _soilwater_opt_run1_inf1_source_corridor_flat_impl(
     )
 
 
-def soilwater_opt_run1_inf1_source_corridor(
+def soilwater_opt_run1_inf1(
     state: Any,
     tables: LandEnergyTables,
     *,
@@ -2107,7 +2095,7 @@ def soilwater_opt_run1_inf1_source_corridor(
     iteration_count: int = 6,
     sice_initial: torch.Tensor | None = None,
 ) -> SoilWaterOptRun1Result:
-    """Port ``soilwater`` + ``groundwater`` for sealed ``opt_run=1`` cases."""
+    """Port ``soilwater`` + ``groundwater`` for ``opt_run=1``."""
 
     dt_tensor = _as_vector(dt, state.temperature_forcing)
     zwt = _as_vector(zwt_initial, state.temperature_forcing)
@@ -2117,7 +2105,7 @@ def soilwater_opt_run1_inf1_source_corridor(
     dzsnso_soil = torch.abs(state.dzsnso[:, 3:7]) if dzsnso_soil_initial is None else torch.abs(dzsnso_soil_initial)
     smc = state.soil_moisture_vol if smc_initial is None else smc_initial
     sh2o = state.soil_liquid_vol if sh2o_initial is None else sh2o_initial
-    result = _soilwater_opt_run1_inf1_source_corridor_flat_impl(vegtype=state.vegtype, smcmax=_state_cached_tensor(state, "smcmax_by_column", lambda: soil_parameter_by_column(tables, "smcmax", soil_layers, state.vegtype)), psisat=_state_cached_tensor(state, "psisat_by_column", lambda: tables.psisat[soil_layers]), bexp=_state_cached_tensor(state, "bexp_by_column", lambda: tables.bexp[soil_layers]), dksat=_state_cached_tensor(state, "dksat_by_column", lambda: tables.dksat[soil_layers]), dwsat=_state_cached_tensor(state, "dwsat_by_column", lambda: tables.dwsat[soil_layers]), fsatmx=tables.fsatmx, isurban=tables.isurban, timean=tables.timean, dzsnso_soil=dzsnso_soil, smc=smc, sh2o=sh2o, qinsur=qinsur, qseva=qseva, etrani=etrani, dt=dt_tensor, zwt=zwt, wa=wa, wt=wt, iteration_count=int(iteration_count), sice_initial=sice_initial)
+    result = _soilwater_opt_run1_inf1_flat_impl(vegtype=state.vegtype, smcmax=_state_cached_tensor(state, "smcmax_by_column", lambda: soil_parameter_by_column(tables, "smcmax", soil_layers, state.vegtype)), psisat=_state_cached_tensor(state, "psisat_by_column", lambda: tables.psisat[soil_layers]), bexp=_state_cached_tensor(state, "bexp_by_column", lambda: tables.bexp[soil_layers]), dksat=_state_cached_tensor(state, "dksat_by_column", lambda: tables.dksat[soil_layers]), dwsat=_state_cached_tensor(state, "dwsat_by_column", lambda: tables.dwsat[soil_layers]), fsatmx=tables.fsatmx, isurban=tables.isurban, timean=tables.timean, dzsnso_soil=dzsnso_soil, smc=smc, sh2o=sh2o, qinsur=qinsur, qseva=qseva, etrani=etrani, dt=dt_tensor, zwt=zwt, wa=wa, wt=wt, iteration_count=int(iteration_count), sice_initial=sice_initial)
     return SoilWaterOptRun1Result(
         sh2o=result[0],
         smc=result[1],
@@ -2133,7 +2121,7 @@ def soilwater_opt_run1_inf1_source_corridor(
     )
 
 
-def btran_opt_btr1_source_corridor(state: Any, tables: LandEnergyTables) -> BtranResult:
+def btran_opt_btr1(state: Any, tables: LandEnergyTables) -> BtranResult:
     """Port the Noah soil-moisture stress factor used by ``opt_btr=1``."""
 
     soil_layers = _state_cached_tensor(state, "soil_layer_idx", lambda: _soil_layer_indices(state.soiltyp, nlayer=4))
@@ -2429,7 +2417,6 @@ def _vege_flux_iteration_physics_impl(
     tg: torch.Tensor,
     eah: torch.Tensor,
     estg: torch.Tensor,
-    selected_decoupled: bool = False,
 ) -> tuple[torch.Tensor, ...]:
     """Dense vegetated-flux iteration algebra as a flat tensor kernel."""
 
@@ -2558,8 +2545,7 @@ def _vege_flux_iteration_physics_impl(
     tr_new = tr_new + fveg * ctr * destv * dtv
     canhs_new = dtv * hcv / dt_tensor
     tv_new = tv + dtv
-    if not selected_decoupled:
-        tah_new = ata + bta * tv_new
+    tah_new = ata + bta * tv_new
     h_new = rhoair * NOAHMP_CPAIR * (tah_new - sfctmp) / rahc
     hg_new = rhoair * NOAHMP_CPAIR * (tg - tah_new) / rag_rahg
     qsfc_new = CON_EPS * eah_new / (prsl1 + CON_EPSM1 * eah_new)
@@ -2795,7 +2781,6 @@ def _vege_flux_setup(
     btran: torch.Tensor,
     thsfc_loc: bool = True,
     niter: int = 20,
-    selected_gfs_v17: bool = False,
     use_sfcdif4: bool = False,
     temperature_leaf: torch.Tensor | None = None,
     temperature_ground: torch.Tensor | None = None,
@@ -2807,7 +2792,7 @@ def _vege_flux_setup(
     friction_velocity: torch.Tensor | None = None,
     czil_scale: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, ...]:
-    """``vege_flux`` up to its canopy iteration loop (``opt_sfc=3,opt_crs=2`` land corridor): the loop
+    """``vege_flux`` up to its canopy iteration loop (``opt_sfc=3,opt_crs=2``): the loop
     state. ``_vege_flux_iteration`` runs one pass and ``_vege_flux_finish`` the rest."""
 
     sfctmp = temperature_forcing
@@ -2874,10 +2859,6 @@ def _vege_flux_setup(
     prslk1x = prslk1x if prslk1_input is None else prslk1_input
     prslkix = prslkix if prslki_input is None else prslki_input
     prsik1x = prsik1x if prsik1_input is None else prsik1_input
-    if selected_gfs_v17:
-        _z0m_g_static = z0mg
-        z0hg_static = torch.where(vegtype <= 5, z0mg, z0mg * 0.01)
-        _csigmaf0_static = torch.zeros_like(z0mg)
     _z0m_g_static, z0hg_static, _csigmaf0_static = thermalz0_bare_chen09(
         z0mg=z0mg,
         zlvl=zlvl,
@@ -2905,7 +2886,7 @@ def _vege_flux_setup(
         "psnsha": psnsha, "psnsun": psnsun, "qair": qair, "qfx": qfx, "qsfc": qsfc, "rahg_final": rahg_final,
         "rb": rb, "rgl": rgl, "rhoair": rhoair, "rhsur": rhsur, "rsmax": rsmax, "rsmin": rsmin,
         "rssha": rssha, "rssun": rssun, "rsurf": rsurf, "sag": sag, "sav": sav,
-        "selected_gfs_v17": selected_gfs_v17, "sfctmp": sfctmp, "shc": shc, "shdfac": shdfac, "shg": shg,
+        "sfctmp": sfctmp, "shc": shc, "shdfac": shdfac, "shg": shg,
         "snowh": snowh, "tah": tah, "tg": tg, "thsfc_loc": thsfc_loc, "top_df": top_df, "top_dz": top_dz,
         "top_stc": top_stc, "topt": topt, "tr": tr, "tv": tv, "u1": u1, "uc": uc, "ur": ur,
         "use_sfcdif4": use_sfcdif4, "v1": v1, "vaie": vaie, "z0h": z0h,
@@ -2928,7 +2909,7 @@ def _vege_flux_iteration(
         eair, emg, emv, estg, evc, evg, fh, fh2, fhg, fhgh, fm, fv, fveg, fwet, gammag, gammav, garea, gh, h,
         hcan, hg, hs, irc, irg, laishae, laisune, latheav, liter, mozg, one, pahg, pahv, parsha, parsun,
         pblh, prsik1x, prsl1, prslk1x, prslkix, ps, psnsha, psnsun, qair, qfx, qsfc, rahg_final, rgl, rhoair,
-        rhsur, rsmax, rsmin, rssha, rssun, rsurf, sag, sav, selected_gfs_v17, sfctmp, shc, shdfac, shg,
+        rhsur, rsmax, rsmin, rssha, rssun, rsurf, sag, sav, sfctmp, shc, shdfac, shg,
         snowh, tah, tg, thsfc_loc, top_df, top_dz, top_stc, topt, tr, tv, u1, uc, ur,
         use_sfcdif4, v1, vaie, z0h,
         z0h_static, z0hg, z0hg_static, z0m, z0mg, zero, zlvl, zpd,
@@ -2937,7 +2918,7 @@ def _vege_flux_iteration(
         "estg evc evg fh fh2 fhg fhgh fm fv fveg fwet gammag gammav garea gh h hcan hg hs irc irg laishae "
         "laisune latheav liter mozg one pahg pahv parsha parsun pblh prsik1x prsl1 prslk1x prslkix ps psnsha "
         "psnsun qair qfx qsfc rahg_final rgl rhoair rhsur rsmax rsmin rssha rssun rsurf sag sav "
-        "selected_gfs_v17 sfctmp shc shdfac shg snowh tah tg thsfc_loc top_df top_dz top_stc topt tr tv u1 "
+        "sfctmp shc shdfac shg snowh tah tg thsfc_loc top_df top_dz top_stc topt tr tv u1 "
         "uc ur use_sfcdif4 "
         "v1 vaie z0h z0h_static z0hg z0hg_static z0m z0mg zero zlvl zpd"
     ))
@@ -3100,16 +3081,7 @@ def _vege_flux_iteration(
         tg=tg,
         eah=eah,
         estg=estg,
-        selected_decoupled=selected_gfs_v17,
     )
-
-    if selected_gfs_v17:
-        tg_new = tg
-        irg_new = irg
-        shg_new = shg
-        evg_new = evg
-        gh_new = gh
-        estg_work = estg
 
     (
         z0h,
@@ -3220,10 +3192,7 @@ def _vege_flux_iteration(
     )
 
     completed_final_loop = active & liter
-    if selected_gfs_v17:
-        converged = active & (~liter) & can_converge & (torch.abs(dtv) <= 0.01)
-    else:
-        converged = active & (~liter) & can_converge & (torch.abs(dtv) <= 0.01) & (torch.abs(dtg) <= 0.01)
+    converged = active & (~liter) & can_converge & (torch.abs(dtv) <= 0.01) & (torch.abs(dtg) <= 0.01)
     done = done | completed_final_loop
     liter = liter | converged
     if use_sfcdif4:
@@ -3247,42 +3216,15 @@ def _vege_flux_finish(env: dict[str, Any]) -> tuple[torch.Tensor, ...]:
     """``vege_flux`` after its canopy iteration loop."""
     (
         canhs, ch, cm, csigmaf1, cwp, dleaf, dlwflx, eah, emg, emv, estg, evc, evg, fh, fh2, fhg, fm, fsno,
-        fv, fveg, gamma_ground, gammag, gh, h, hcan, irc, irg, latheav, pahg, psnsha, psnsun, qsfc,
-        rahg_final, rb, rhoair, rhsur, rssha, rssun, rsurf, sag, selected_gfs_v17, shc, shg, snowh, tah, tg,
-        top_df, top_dz, top_stc, tr, tv, u1, uc, ur, v1, vaie, z0h, z0hg,
+        fv, fveg, gamma_ground, gh, h, hcan, irc, irg, latheav, pahg, psnsha, psnsun, qsfc,
+        rahg_final, rb, rhoair, rhsur, rssha, rssun, rsurf, sag, shc, shg, snowh, tah, tg,
+        tr, tv, u1, uc, ur, v1, vaie, z0h, z0hg,
     ) = _env_values(env, (
         "canhs ch cm csigmaf1 cwp dleaf dlwflx eah emg emv estg evc evg fh fh2 fhg fm fsno fv fveg "
-        "gamma_ground gammag gh h hcan irc irg latheav pahg psnsha psnsun qsfc rahg_final rb rhoair rhsur "
-        "rssha rssun rsurf sag selected_gfs_v17 shc shg snowh tah tg top_df top_dz top_stc tr tv u1 uc ur "
+        "gamma_ground gh h hcan irc irg latheav pahg psnsha psnsun qsfc rahg_final rb rhoair rhsur "
+        "rssha rssun rsurf sag shc shg snowh tah tg tr tv u1 uc ur "
         "v1 vaie z0h z0hg"
     ))
-    if selected_gfs_v17:
-        air_g = -emg * (1.0 - emv) * dlwflx - emg * emv * NOAHMP_SB * _pow4(tv)
-        cir_g = emg * NOAHMP_SB
-        csh_ground = rhoair * NOAHMP_CPAIR / rahg_final
-        cev_ground = rhoair * NOAHMP_CPAIR / (gammag * (rahg_final + rsurf))
-        cgh_ground = 2.0 * top_df / top_dz
-        for _ in range(5):
-            t_cg = torch.clamp(tg - NOAHMP_TFRZ, min=-50.0, max=50.0)
-            esatw_g, esati_g, dsatw_g, dsati_g = esat_noahmp(t_cg)
-            warm_tg = t_cg > 0.0
-            estg = _mask_blend(warm_tg, esatw_g, esati_g)
-            destg = _mask_blend(warm_tg, dsatw_g, dsati_g)
-            tg_pow4 = _pow4(tg)
-            tg_pow3 = _pow3(tg)
-            irg = cir_g * tg_pow4 + air_g
-            shg = csh_ground * (tg - tah)
-            evg = cev_ground * (estg * rhsur - eah)
-            gh = cgh_ground * (tg - top_stc)
-            balance_g = sag - irg - shg - evg - gh + pahg
-            jac_g = 4.0 * cir_g * tg_pow3 + csh_ground + cev_ground * destg + cgh_ground
-            dtg = balance_g / jac_g
-            irg = irg + 4.0 * cir_g * tg_pow3 * dtg
-            shg = shg + csh_ground * dtg
-            evg = evg + cev_ground * destg * dtg
-            gh = gh + cgh_ground * dtg
-            tg = tg + dtg
-
     _ = (fm, fh, h)
     # Reconstruct the final RAGRB resistance with its real-exponent operation.
     cwpc_base = torch.clamp(cwp * vaie * hcan * fhg, min=1.0)
@@ -3351,7 +3293,7 @@ def _vege_flux_iterations(env: dict[str, Any], step: Any = None) -> dict[str, An
 
 
 def _vege_flux_opt_sfc3_flat_impl(**kwargs: Any) -> tuple[torch.Tensor, ...]:
-    """Port ``vege_flux`` for the sealed ``opt_sfc=3,opt_crs=2`` land corridor (``_vege_flux_setup`` arguments)."""
+    """Port ``vege_flux`` for ``opt_sfc=3,opt_crs=2`` (``_vege_flux_setup`` arguments)."""
     return _vege_flux_finish(_vege_flux_iterations(_vege_flux_setup(**kwargs)))
 
 
@@ -3614,7 +3556,7 @@ def _mynn_psi_lookup(
     if tables_initialized:
         interpolated = full(base_zolf) + fraction * (full(next_zolf) - full(base_zolf))
     else:
-        # In the selected GFS-v17 profile lifecycle ``psi_init`` is guarded by
+        # In GFS v17 ``psi_init`` is guarded by
         # do_mynnsfclay=.false.; the static lookup arrays therefore retain their
         # Fortran zero initialization even when iopt_sfc=4 is selected.
         interpolated = torch.zeros_like(zolf)
@@ -3812,7 +3754,6 @@ def _bare_flux_flat_kwargs(
     ustarx: torch.Tensor | None,
     thsfc_loc: bool,
     niter: int,
-    selected_gfs_v17: bool = False,
     surface_exchange_option: int = 3,
 ) -> dict[str, Any]:
     return {
@@ -3858,7 +3799,6 @@ def _bare_flux_flat_kwargs(
         "ustarx": getattr(state, "friction_velocity", None) if ustarx is None else ustarx,
         "thsfc_loc": thsfc_loc,
         "niter": int(niter),
-        "selected_gfs_v17": bool(selected_gfs_v17),
         "use_sfcdif4": bool(surface_exchange_option == 4),
     }
 
@@ -3968,7 +3908,6 @@ def _vege_flux_flat_kwargs(
         "btran": btran,
         "thsfc_loc": thsfc_loc,
         "niter": int(niter),
-        "selected_gfs_v17": tables.table_variant == GFS_V17_PROFILE_SCM_TABLE_VARIANT,
         "use_sfcdif4": surface_exchange_option == 4,
     }
     # Fortran does not call vege_flux on these rows. Guard its inactive operands.
@@ -4031,7 +3970,6 @@ def _bare_flux_opt_sfc3_flat_impl(
     ustarx: torch.Tensor | None,
     thsfc_loc: bool,
     niter: int,
-    selected_gfs_v17: bool = False,
     use_sfcdif4: bool = False,
     prslki_input: torch.Tensor | None = None,
     prslk1_input: torch.Tensor | None = None,
@@ -4054,10 +3992,6 @@ def _bare_flux_opt_sfc3_flat_impl(
     top_stc = _gather_top_layer(temperature_snow_soil, snow_levels)
     cgh = 2.0 * top_df / top_dz
     cir = emg * NOAHMP_SB
-    if selected_gfs_v17:
-        _z0m_out_static = z0mg
-        z0h_static = torch.where(vegtype <= 5, z0mg, z0mg * 0.01)
-        csigmaf0_static = torch.zeros_like(z0mg)
     _z0m_out_static, z0h_static, csigmaf0_static = thermalz0_bare_chen09(
         z0mg=z0mg,
         zlvl=zlvl,
@@ -4237,7 +4171,7 @@ def _bare_flux_opt_sfc3_flat_impl(
 
 _compute_energy_geometry_impl = _compute_energy_geometry_flat_impl
 _radiation_bats_two_stream_impl = _radiation_bats_two_stream_flat_impl
-_soilwater_opt_run1_inf1_source_corridor_impl = soilwater_opt_run1_inf1_source_corridor
+_soilwater_opt_run1_inf1_impl = soilwater_opt_run1_inf1
 _vege_flux_opt_sfc3_impl = _vege_flux_opt_sfc3_flat_impl
 
 
@@ -4254,7 +4188,7 @@ def compute_energy_geometry(
     )
 
 
-def thermoprop_source_corridor(
+def thermoprop(
     state: Any,
     tables: LandEnergyTables,
     geometry: LandEnergyGeometry,
@@ -4263,7 +4197,7 @@ def thermoprop_source_corridor(
     shdfac: torch.Tensor,
 ) -> ThermopropResult:
     return _thermoprop_result(
-        _thermoprop_source_corridor_flat_impl(**_thermoprop_flat_kwargs(state, tables, geometry, dt=dt, shdfac=shdfac))
+        _thermoprop_flat_impl(**_thermoprop_flat_kwargs(state, tables, geometry, dt=dt, shdfac=shdfac))
     )
 
 
@@ -4303,7 +4237,6 @@ def bare_flux_opt_sfc3(
     ustarx: torch.Tensor | None = None,
     thsfc_loc: bool = True,
     niter: int = 5,
-    selected_gfs_v17: bool = False,
     surface_exchange_option: int = 3,
 ) -> BareFluxResult:
     _ = dt
@@ -4319,13 +4252,12 @@ def bare_flux_opt_sfc3(
                 ustarx=ustarx,
                 thsfc_loc=thsfc_loc,
                 niter=niter,
-                selected_gfs_v17=selected_gfs_v17,
                 surface_exchange_option=surface_exchange_option,
             ))
     )
 
 
-def soilwater_opt_run1_inf1_source_corridor(
+def soilwater_opt_run1_inf1(
     state: Any,
     tables: LandEnergyTables,
     *,
@@ -4342,7 +4274,7 @@ def soilwater_opt_run1_inf1_source_corridor(
     iteration_count: int = 6,
     sice_initial: torch.Tensor | None = None,
 ) -> SoilWaterOptRun1Result:
-    return _soilwater_opt_run1_inf1_source_corridor_impl(
+    return _soilwater_opt_run1_inf1_impl(
         state,
         tables,
         qinsur=qinsur,

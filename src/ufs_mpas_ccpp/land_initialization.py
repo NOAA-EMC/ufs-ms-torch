@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Selected UFS cold Noah-MP state written by GFS_phys_time_vary_init."""
+"""Selected cold Noah-MP state written by GFS_phys_time_vary_init."""
 
 from __future__ import annotations
 
@@ -11,8 +11,8 @@ import torch
 from mpas_pytorch import _torch_compat as torch_compat
 
 from .surface_containers import (
-    R4_SURFACE_INTEGER_MEMBERS,
-    R4_SURFACE_TAIL_SHAPES,
+    SURFACE_INTEGER_MEMBERS,
+    SURFACE_TAIL_SHAPES,
     Sfcprop,
 )
 
@@ -63,7 +63,7 @@ def initialize_noahmp_cold_surface(
     dzs: torch.Tensor,
     n_cells_solve: int,
 ) -> Sfcprop:
-    """Port the cold land branch, not the full CCPP lifecycle or restart path.
+    """Port the cold land branch of the CCPP lifecycle.
 
     The caller supplies the first MPAS surface projection, initialized tables and
     static source controls. This branch precedes radiation and physics init.
@@ -77,8 +77,8 @@ def initialize_noahmp_cold_surface(
     device = target.landfrac.device
     for f in fields(target):
         value = getattr(target, f.name)
-        tail = R4_SURFACE_TAIL_SHAPES.get(f.name, ())
-        dtype = torch.int32 if f.name in R4_SURFACE_INTEGER_MEMBERS else target.landfrac.dtype
+        tail = SURFACE_TAIL_SHAPES.get(f.name, ())
+        dtype = torch.int32 if f.name in SURFACE_INTEGER_MEMBERS else target.landfrac.dtype
         if (
             value.device != device
             or value.dtype != dtype
@@ -86,9 +86,9 @@ def initialize_noahmp_cold_surface(
             or value.shape[0] < n
             or value.shape[1:] != tail
         ):
-            raise ValueError(f"invalid R4 Sfcprop shape/dtype/device: {f.name}")
+            raise ValueError(f"invalid Sfcprop shape/dtype/device: {f.name}")
     if zs.shape != (4,) or dzs.shape != (4,):
-        raise ValueError("R4 cold land requires four soil layers")
+        raise ValueError("cold land requires four soil layers")
     for f in fields(tables):
         value = getattr(tables, f.name)
         if isinstance(value, torch.Tensor):

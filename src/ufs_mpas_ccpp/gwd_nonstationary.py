@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Torch implementation of the UFS deterministic UGWP-v0 solver-2 spectrum."""
+"""Torch implementation of the deterministic UGWP-v0 solver-2 spectrum."""
 
 import math
 

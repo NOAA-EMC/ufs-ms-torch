@@ -58,9 +58,9 @@ def require_same_device(fields: Mapping[str, torch.Tensor]) -> torch.device:
 def runtime_dimensions(state: SaSasDeepConvectionState) -> tuple[int, int, int, int, int]:
     """Validate immutable extents from current tensors, without host tensor reads.
 
-    Without ``config['tracer_layout']`` the legacy tracer table applies
+    Without ``config['tracer_layout']`` the default tracer table applies
     (``nn = ntr + 2``, TKE slot 8, chemistry slots 6:8). With a layout (e.g. the
-    MPAS TEMPO table) ``nn``, ``ntr``, ``ntk``, ``itc`` and ``ntc`` must equal the
+    MPAS host table) ``nn``, ``ntr``, ``ntk``, ``itc`` and ``ntc`` must equal the
     layout's CCPP values; ``ntr`` (``nsamftrac``) is then independent of ``nn``.
     """
     from sa_sas_deep_convection_torch.samf_interstitials import layout_from_config
@@ -80,7 +80,7 @@ def runtime_dimensions(state: SaSasDeepConvectionState) -> tuple[int, int, int, 
     if layout is None:
         ntr = nn - 2
         if ntr < 8:
-            raise ValueError("deep requires positive columns, at least two levels and the frozen eight-tracer layout")
+            raise ValueError("deep requires positive columns, at least two levels and the eight-tracer default layout")
     else:
         ntr = layout.ntr
         if nn != layout.nn:
@@ -102,7 +102,7 @@ def runtime_dimensions(state: SaSasDeepConvectionState) -> tuple[int, int, int, 
 
 
 def tracer_layout(state: SaSasDeepConvectionState):
-    """The resolved convective tracer layout (legacy harness table when undeclared)."""
+    """The resolved convective tracer layout (the default table when undeclared)."""
     from sa_sas_deep_convection_torch.samf_interstitials import layout_from_config, legacy_layout
 
     layout = layout_from_config(state.config.get("tracer_layout"))

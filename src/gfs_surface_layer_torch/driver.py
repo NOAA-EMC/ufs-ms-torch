@@ -4,7 +4,7 @@
 """Torch-native GFS surface-layer kernels.
 
 The runtime functions in this module are intentionally tensor-only: no NumPy,
-NetCDF, reference-file IO, or host synchronization belongs on the runtime path.
+NetCDF, file IO or host synchronization belongs on the runtime path.
 """
 
 from __future__ import annotations
@@ -57,21 +57,21 @@ def _poly(uref: torch.Tensor, coef: Sequence[float]) -> torch.Tensor:
     return result
 
 
-def _round_r4(value: float) -> float:
+def _round_float32(value: float) -> float:
     """Match unsuffixed Fortran real literals assigned to kind_phys constants."""
 
     return struct.unpack("f", struct.pack("f", float(value)))[0]
 
 
-def _r4_tuple(*values: float) -> tuple[float, ...]:
-    return tuple(_round_r4(value) for value in values)
+def _float32_tuple(*values: float) -> tuple[float, ...]:
+    return tuple(_round_float32(value) for value in values)
 
 
-_R4_0P11 = _round_r4(0.11)
-_R4_QMIN_DIAG = _round_r4(1.0e-8)
+_F32_0P11 = _round_float32(0.11)
+_F32_QMIN_DIAG = _round_float32(1.0e-8)
 
-_ZNOT_M_V6_LOW = _r4_tuple(-8.396975715683501e00, -1.597898515251717e00, 2.855780863283819e-01, -1.296521881682694e-02)
-_ZNOT_M_V6_MID = _r4_tuple(
+_ZNOT_M_V6_LOW = _float32_tuple(-8.396975715683501e00, -1.597898515251717e00, 2.855780863283819e-01, -1.296521881682694e-02)
+_ZNOT_M_V6_MID = _float32_tuple(
     2.147264020369413e-05,
     1.739759082358234e-07,
     -1.240239171056262e-06,
@@ -79,7 +79,7 @@ _ZNOT_M_V6_MID = _r4_tuple(
     3.281964357650687e-09,
     3.790846746036765e-10,
 )
-_ZNOT_M_V6_HIGH = _r4_tuple(
+_ZNOT_M_V6_HIGH = _float32_tuple(
     -1.663993561652530e01,
     1.255457892775006e00,
     -6.139315534216305e-02,
@@ -87,11 +87,11 @@ _ZNOT_M_V6_HIGH = _r4_tuple(
     -2.793849676757154e-05,
     1.840430200185075e-07,
 )
-_ZNOT_M_V6_CAP = _round_r4(4.579369142033410e-04)
+_ZNOT_M_V6_CAP = _round_float32(4.579369142033410e-04)
 
 _ZNOT_M_V7_LOW = _ZNOT_M_V6_LOW
 _ZNOT_M_V7_MID = _ZNOT_M_V6_MID
-_ZNOT_M_V7_HIGH = _r4_tuple(
+_ZNOT_M_V7_HIGH = _float32_tuple(
     -1.707846930193362e01,
     1.346757797103756e00,
     -6.797293095862357e-02,
@@ -99,10 +99,10 @@ _ZNOT_M_V7_HIGH = _r4_tuple(
     -3.019495980684978e-05,
     1.897534489606422e-07,
 )
-_ZNOT_M_V7_CAP = _round_r4(3.371427455376717e-04)
+_ZNOT_M_V7_CAP = _round_float32(3.371427455376717e-04)
 
-_ZNOT_T_V6_FLOOR = _round_r4(1.100000000000000e-04)
-_ZNOT_T_V6_V10 = _r4_tuple(
+_ZNOT_T_V6_FLOOR = _round_float32(1.100000000000000e-04)
+_ZNOT_T_V6_V10 = _float32_tuple(
     8.634221567969181e-04,
     -2.628501274963990e-04,
     3.333848806567684e-05,
@@ -110,7 +110,7 @@ _ZNOT_T_V6_V10 = _r4_tuple(
     7.020346616456421e-08,
     -9.144581627678278e-10,
 )
-_ZNOT_T_V6_V20 = _r4_tuple(
+_ZNOT_T_V6_V20 = _float32_tuple(
     1.428968311457630e-04,
     -2.552246987137160e-05,
     1.871407733439947e-06,
@@ -118,7 +118,7 @@ _ZNOT_T_V6_V20 = _r4_tuple(
     1.232380050058077e-09,
     -8.654513012535990e-12,
 )
-_ZNOT_T_V6_V30 = _r4_tuple(
+_ZNOT_T_V6_V30 = _float32_tuple(
     3.436721779020359e-05,
     -2.448983648874671e-06,
     -3.814457439412957e-08,
@@ -126,7 +126,7 @@ _ZNOT_T_V6_V30 = _r4_tuple(
     -2.945761895342535e-10,
     3.207515102100162e-12,
 )
-_ZNOT_T_V6_V40 = _r4_tuple(
+_ZNOT_T_V6_V40 = _float32_tuple(
     -7.746288511324971e-03,
     5.988240863928883e-04,
     -1.367469811838390e-05,
@@ -134,7 +134,7 @@ _ZNOT_T_V6_V40 = _r4_tuple(
     3.939867958963747e-09,
     -3.530687797132211e-11,
 )
-_ZNOT_T_V6_V50 = _r4_tuple(
+_ZNOT_T_V6_V50 = _float32_tuple(
     -1.036679430885215e-02,
     9.503919224192534e-04,
     -3.581694433758150e-05,
@@ -143,10 +143,10 @@ _ZNOT_T_V6_V50 = _r4_tuple(
     4.801984186231693e-11,
     -1.187982453329086e-13,
 )
-_ZNOT_T_V6_CAP = _round_r4(4.751256171799112e-05)
+_ZNOT_T_V6_CAP = _round_float32(4.751256171799112e-05)
 
 _ZNOT_T_V7_FLOOR = _ZNOT_T_V6_FLOOR
-_ZNOT_T_V7_V10 = _r4_tuple(
+_ZNOT_T_V7_V10 = _float32_tuple(
     8.644979973037803e-04,
     -2.633566691328004e-04,
     3.342963077911962e-05,
@@ -154,7 +154,7 @@ _ZNOT_T_V7_V10 = _r4_tuple(
     7.052217518653943e-08,
     -9.193764479895316e-10,
 )
-_ZNOT_T_V7_V20 = _r4_tuple(
+_ZNOT_T_V7_V20 = _float32_tuple(
     1.484341646128200e-04,
     -2.680293455916390e-05,
     1.982901461144764e-06,
@@ -162,7 +162,7 @@ _ZNOT_T_V7_V20 = _r4_tuple(
     1.325396583616614e-09,
     -9.402722450219142e-12,
 )
-_ZNOT_T_V7_V30 = _r4_tuple(
+_ZNOT_T_V7_V30 = _float32_tuple(
     -7.558911792344770e-05,
     1.659454106237737e-05,
     -1.337841892062716e-06,
@@ -170,7 +170,7 @@ _ZNOT_T_V7_V30 = _r4_tuple(
     -1.019028029546602e-09,
     7.921446674311864e-12,
 )
-_ZNOT_T_V7_V40 = _r4_tuple(
+_ZNOT_T_V7_V40 = _float32_tuple(
     3.924356617245624e-02,
     -4.588070983722060e-03,
     2.143803523428029e-04,
@@ -178,7 +178,7 @@ _ZNOT_T_V7_V40 = _r4_tuple(
     5.817362913967911e-08,
     -2.694370426850801e-10,
 )
-_ZNOT_T_V7_V50 = _r4_tuple(
+_ZNOT_T_V7_V50 = _float32_tuple(
     -1.450062148367566e-02,
     1.329762020689302e-03,
     -5.012618091180904e-05,
@@ -187,7 +187,7 @@ _ZNOT_T_V7_V50 = _r4_tuple(
     6.724854483077447e-11,
     -1.663918773476178e-13,
 )
-_ZNOT_T_V7_CAP = _round_r4(6.840803042788488e-05)
+_ZNOT_T_V7_CAP = _round_float32(6.840803042788488e-05)
 
 
 def znot_m_v6(uref: torch.Tensor) -> torch.Tensor:
@@ -496,7 +496,7 @@ def sfc_diff_run(fields: Mapping[str, torch.Tensor], cfg: SurfaceCaseConfig) -> 
     zvfun = _where(wet_mask, zero, zvfun)
     _apply_stability_outputs(out, "wat", wet_mask, water)
 
-    viscous_coefficient = 0.11 if cfg.default_real_bytes == 8 else _R4_0P11
+    viscous_coefficient = 0.11 if cfg.default_real_bytes == 8 else _F32_0P11
     viscous = torch.div(viscous_coefficient * 1.4e-5, _max(out["ustar_wat"], 1.0e-30))
     z0_wave = viscous + 0.01 * q["z0rl_wav"]
     # Charnock (0.018); an optional trainable scale (0-d tensor field ``charnock_scale``) multiplies it.
@@ -618,7 +618,7 @@ def _nonruc_temperature(q, cfg, geometry):
 
 def _nonruc_humidity(q, cfg, geometry, t2_nonruc, fpvs_table):
     fm, fh, fm10, fh2, ust, finite_diag, safe_fm, safe_fh, safe_fh2, have_2m, fhi, wrk = geometry
-    qmin_diag = _R4_QMIN_DIAG
+    qmin_diag = _F32_QMIN_DIAG
     q1_floor = _max(q["q1"], qmin_diag)
     fpvs_tskin = fpvs(q["tskin"], fpvs_table)
     qss_skin = EPS * fpvs_tskin / (q["ps"] + EPSM1 * fpvs_tskin)

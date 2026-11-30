@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Selected UFS uncoupled Noah-MP surface composites pre-call: nonfractional and frac_grid (GFS v17)."""
+"""Selected uncoupled Noah-MP surface composites pre-call: nonfractional and frac_grid (GFS v17)."""
 
 from __future__ import annotations
 
@@ -36,13 +36,13 @@ class SurfaceCompositesControl:
                 raise TypeError("surface composite controls must be static booleans")
         if any((self.cplflx, self.cplice, self.use_cdeps_data)):
             raise NotImplementedError(
-                "only the selected R4 uncoupled surface policy is ported (frac_grid either way)"
+                "only the selected uncoupled surface policy is ported (frac_grid either way)"
             )
         if any(type(v) is not int for v in (self.lkm, self.lsm, self.lsm_ruc)):
             raise TypeError("surface model identifiers must be static integers")
         if self.lkm != 0 or self.lsm != 2 or self.lsm == self.lsm_ruc:
             raise NotImplementedError(
-                "only the selected R4 Noah-MP/no-lake-model policy is ported"
+                "only the selected Noah-MP/no-lake-model policy is ported"
             )
         if any(
             type(v) not in (int, float) or not math.isfinite(v) or v <= 0

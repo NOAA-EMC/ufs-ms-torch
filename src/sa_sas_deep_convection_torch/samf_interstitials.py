@@ -9,7 +9,7 @@
 * ``build_clw``: the ``clw`` construction of ``GFS_suite_interstitial_3_run`` (and the
   identical refresh in ``GFS_DCNV_generic_post_run``): transported tracers in
   ``otsptflag`` order from slot 3, ice/water in slots 1/2 by microphysics code.
-* ``samf_water_reconciliation``: the MPAS SAMF water reconciliation of the MPAS-coupled
+* ``samf_water_reconciliation``: the MPAS SAMF water reconciliation of the Fortran reference
   ``GFS_DCNV_generic_post_run`` / ``GFS_SCNV_generic_post_run`` (active when
   ``MPAS_UFS_SAMF_WATER_RECONCILIATION=1``). Column sums run level by level in the
   Fortran order; there is no host synchronisation and its fail-closed guards are
@@ -42,7 +42,7 @@ from sa_sas_deep_convection_torch.constants import HFUS, HVAP, TTP
 def detrain_cloud_condensate(ice, liquid, temperature, vapor, entry_vapor, amount, active, cp):
     """Add detrained condensate to the ice and liquid tracers, and heat the cell by the fusion heat of the ice part.
 
-    Deliberate change from GFS v17 (samfdeepcnv.F, samfshalcnv.F; Fortran patch samf_detrain_fusion_heat_20261116):
+    Deliberate change from GFS v17 (samfdeepcnv.F, samfshalcnv.F):
     upstream adds the condensate without heating, so the newly frozen part gives no fusion heat. Here it warms the
     cell by ``HFUS/cp`` per unit of ice on the physics-group entry gas mass, which conserves MPAS internal energy;
     it warms cells where detrained condensate freezes.
@@ -62,7 +62,7 @@ def detrain_cloud_condensate(ice, liquid, temperature, vapor, entry_vapor, amoun
 def evaporate_convective_rain(vapor, temperature, amount, entry_vapor, entry_temperature, active, cp, rd, rv):
     """Evaporate ``amount`` of convective rain into the cell's vapour and cool the cell by its latent heat.
 
-    Deliberate change from GFS v17 (samfdeepcnv.F, samfshalcnv.F; Fortran patch samf_rain_phase_transfer_20261116):
+    Deliberate change from GFS v17 (samfdeepcnv.F, samfshalcnv.F):
     upstream adds ``amount`` to the specific humidity and cools by ``hvap/cp`` at any temperature. Here the vapour
     increment adds exactly ``amount`` of water on the physics-group entry dry-air mass, the other tracers keep their
     dry ratios (``rescale_convective_tracers``), and the cooling uses the latent heat at the entry temperature, so
@@ -128,7 +128,7 @@ OTSPT_EXCLUDED = (
     "ntcw", "ntiw", "ntclamt", "ntrw", "ntsw", "ntrnc", "ntlnc", "ntinc", "ntsnc", "ntgl", "ntgnc",
     "nthl", "nthnc", "ntgv", "nthv", "ntccn", "ntccna", "ntrz", "ntgz", "nthz", "ntsigma", "ntomega",
 )
-# MPAS tracer table of the GFS v17 TEMPO configuration (qv qc qr qi qs qg ni nr sgs_tke o3mr).
+# MPAS host tracer table (qv qc qr qi qs qg ni nr sgs_tke o3mr).
 MPAS_TEMPO_TRACERS = ("qv", "qc", "qr", "qi", "qs", "qg", "ni", "nr", "sgs_tke", "o3mr")
 MPAS_TEMPO_INDICES = {
     "ntqv": 1, "ntcw": 2, "ntrw": 3, "ntiw": 4, "ntsw": 5, "ntgl": 6,
@@ -210,14 +210,14 @@ def ccpp_convective_tracers(
 def mpas_tempo_layout(*, ntc: int | None = None) -> ConvectionTracerLayout:
     """MPAS/TEMPO transport layout; pass the actual cap's ntchm as ntc.
 
-    Without ``ntc``, the chemistry extent is ``nscav``.
+    Without ``ntc`` the chemistry extent is nscav.
     """
 
     rule = ccpp_convective_tracers(
         len(MPAS_TEMPO_TRACERS), MPAS_TEMPO_INDICES, satmedmf=True, trans_trac=True, ncnd=MPAS_NWAT - 1
     )
     # nscav sizes a different host work array. The SAMF cap passes ntchm,
-    # which is zero without chemistry.
+    # which is zero without chemistry; the chemistry test case passes nscav instead.
     if ntc is not None and (type(ntc) is not int or ntc < 0):
         raise ValueError("MPAS convection chemistry extent must be a static nonnegative integer")
     return ConvectionTracerLayout(
@@ -235,7 +235,7 @@ def mpas_tempo_layout(*, ntc: int | None = None) -> ConvectionTracerLayout:
 
 
 def legacy_layout(ntrac: int, *, indices: Mapping[str, int], ntk: int, itc: int, ntc: int) -> ConvectionTracerLayout:
-    """The frozen legacy harness table: nn=ntrac+2, all tracers but qv transported."""
+    """The default tracer table: nn=ntrac+2, all tracers but qv transported."""
 
     return ConvectionTracerLayout(
         name="legacy",
@@ -342,7 +342,7 @@ def tendencies_from_dclw(
 
 
 def interface_pressure(psp: torch.Tensor, delp: torch.Tensor) -> torch.Tensor:
-    """prsi(:,1)=ps, prsi(:,k+1)=prsi(:,k)-delp(:,k), level by level as in the harness."""
+    """prsi(:,1)=ps, prsi(:,k+1)=prsi(:,k)-delp(:,k), one level at a time."""
 
     levels = [psp]
     for k in range(delp.shape[1]):
@@ -396,11 +396,10 @@ def samf_water_reconciliation(
 
     The convective rain that leaves a column must equal the water the column lost. The reconciliation (an MPAS
     coupling step in the GFS_DCNV/SCNV generic post, not in upstream GFS v17) moves the column's residual into its
-    vapour, as a fraction of the column vapour limited per step. Deliberate changes from its first form (Fortran
-    patches samf_native_mass_20261115 and samf_reconciliation_heat_20261116): the residual is measured and applied
-    as water mass on the physics-group entry dry-air mass, the other tracers keep their dry ratios, and the vapour
-    change exchanges the latent heat at the entry temperature (``phase_latent_heat``) in place of ``hvap/cp`` at
-    any temperature. This conserves the transfer's water and MPAS internal energy (not potential or kinetic energy,
+    vapour, as a fraction of the column vapour limited per step. Deliberate changes in this port and its Fortran
+    reference: the residual is measured and applied as water mass on the physics-group entry dry-air mass, the
+    other tracers keep their dry ratios, and the vapour change exchanges the latent heat at the entry temperature
+    (``phase_latent_heat``) in place of ``hvap/cp`` at any temperature. This conserves the transfer's water and MPAS internal energy (not potential or kinetic energy,
     nor convection's own budget); it changes the reconciled columns' humidity and temperature slightly.
     The Fortran error returns become ``errflg = 1`` without a host read.
     """
@@ -441,9 +440,8 @@ def samf_water_reconciliation(
     relative = 5.0e-13 * (torch.finfo(gq0.dtype).eps / 2.0 ** -52)
     # Each level's stored water rounds once before and once after the call, so a closed column's residual is a few
     # rounding steps of its water mass, not of its net change: eight steps of the column vapour. In FP32 a 1e12 kg
-    # vapour column rounds by about 7e4 kg per step, and the change-scaled bound alone rejected closed columns
-    # (x1.10242 2024-01-01 cycle 1: 9 of 10,242 shallow columns, residuals at most 0.1 step). In FP64 the term
-    # is below the 1 kg floor.
+    # vapour column rounds by about 7e4 kg per step, and the change-scaled bound alone rejects closed columns
+    # (residuals of at most 0.1 step). In FP64 the term is below the 1 kg floor.
     column_tol = torch.clamp_min(relative * (torch.abs(column_delta) + requested)
                                  + 8.0 * torch.finfo(gq0.dtype).eps * column_qv_mass, 1.0)
     has_vapour = column_qv_mass > 0.0
@@ -502,7 +500,7 @@ def samf_water_reconciliation(
     thermal_total = thermal.sum()
     latent_total = latent.sum()
     # The totals are sums of cancelling column values, so their rounding follows the size of those values and not of
-    # the totals: a chunk total near zero in FP32 failed by rounding alone (2024-02-01, column residuals at most 0.22%).
+    # the totals: in FP32 a chunk total near zero can fail by rounding alone.
     water_scale = torch.abs(column_delta).sum() + torch.abs(applied).sum()
     energy_scale = torch.abs(thermal).sum() + torch.abs(latent).sum()
     # The applied change of a reconciled column rounds as its stored vapour does (column_tol above): the total

@@ -1557,7 +1557,7 @@ def load_config_from_namelist(
     if unsupported_active:
         message = (
             f"Unsupported active MPAS namelist settings in {namelist_path}: {unsupported_active}. "
-            "The current PyTorch package is dycore-only for these controls."
+            "The PyTorch dycore does not implement them."
         )
         raise MpasUnsupportedCapabilityError(
             message,

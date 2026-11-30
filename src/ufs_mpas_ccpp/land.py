@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Complete Noah-MP copyback bound to the selected UFS generated cap."""
+"""Complete Noah-MP copyback bound to the selected generated cap."""
 
 from __future__ import annotations
 
@@ -140,7 +140,7 @@ def prepare_noahmp_coupled_case(surface, *, driver_options: Mapping[str, Any]) -
 def noahmp_surface_inputs(
     statein, grid, prefix: PhysicsPrefixResult, hpbl: torch.Tensor
 ) -> dict[str, torch.Tensor]:
-    """Bind every array argument; never substitute a case's cold forcing or state."""
+    """Bind every array argument from the live host state."""
     fields = {
         name: getattr(prefix.sfcprop, member)
         for name, member in SURFACE_BINDINGS.items()
@@ -207,7 +207,7 @@ def apply_noahmp(
 ) -> PhysicsPrefixResult:
     """Use the existing complete driver and its live per-pass activity mask.
 
-    Preparation owns immutable grid/options and coefficient tables, not physics.
+    Preparation holds the immutable grid, options and coefficient tables.
     All array arguments and both calendar values come from the live host state.
     ``parameter_scales``: the trainable Noah-MP scales by driver name (``noahmp_parameter_scales``; 0-d
     tensors; None: no op). They enter the driver options as the calendar does.
@@ -407,7 +407,7 @@ def skip_inactive_noahmp_pass(
     *,
     water_budget: dict[str, torch.Tensor] | None = None,
 ) -> PhysicsPrefixResult:
-    """Second UFS surface pass: noahmpdrv writes nothing, so the call is skipped.
+    """Second surface pass: noahmpdrv writes nothing, so the call is skipped.
 
     Pass 1 clears flag_iter on every dry column because lsm == lsm_noahmp, and
     composites make dry (land) and wet (ocean/lake) disjoint. The device assertion

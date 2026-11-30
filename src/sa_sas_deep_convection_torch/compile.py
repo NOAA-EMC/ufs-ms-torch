@@ -46,7 +46,6 @@ COMPILE_CATEGORIES = frozenset(
         "t_ordered_chunks",
         "t_evap_wetdep",
         "u_outputs",
-        "v_post",
     }
 )
 DEFAULT_COMPILE_CATEGORIES = frozenset(

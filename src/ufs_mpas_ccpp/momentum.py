@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""UFS reverse momentum and surface-pressure updates in source arithmetic order."""
+"""Reverse momentum and surface-pressure updates in source arithmetic order."""
 
 from __future__ import annotations
 

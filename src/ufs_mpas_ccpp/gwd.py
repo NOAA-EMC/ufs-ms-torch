@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""UFS topographic binding and legacy mountain-blocking/orographic-wave solver.
+"""Topographic binding and legacy mountain-blocking/orographic-wave solver.
 
 This module does not yet implement small-scale/nonstationary drag or UGWP post.
 """
@@ -23,7 +23,7 @@ from .runtime_policy import glue
 def gwd_topography(mntvar: torch.Tensor) -> dict[str, torch.Tensor]:
     """Retain the selected nmtvr=24 GFS_GWD_generic_pre column layout."""
     if mntvar.ndim != 2 or mntvar.shape[1] != 24 or mntvar.dtype not in WORKING_DTYPES:
-        raise ValueError("R4 GWD pre requires float32/float64 [ncol,24] topography")
+        raise ValueError("GWD pre requires float32/float64 [ncol,24] topography")
     columns = {
         "oc": mntvar[:, 1], "oa4": mntvar[:, 2:6], "clx": mntvar[:, 6:10],
         "theta": mntvar[:, 10], "gamma": mntvar[:, 11],
@@ -43,10 +43,10 @@ def apply_gwd_pre(prefix: PhysicsPrefixResult) -> PhysicsPrefixResult:
 
 
 def orographic_gwd_inputs(statein: Statein, prefix: PhysicsPrefixResult) -> dict[str, torch.Tensor]:
-    """Bind the cap's Statein ownership, not PBL Stateout, to the legacy solver.
+    """Bind the cap's Statein (the PBL Stateout is not read) to the legacy solver.
 
-    unified_ugwp initializes its reaction stress before gwdps. This binding does
-    not overwrite PBL tendency ledgers or combine the legacy stress with GSL.
+    unified_ugwp initializes its reaction stress before gwdps. The PBL tendency ledgers stay as they are,
+    and the legacy stress is not combined with GSL here.
     """
     work = prefix.interstitial
     return {
@@ -202,9 +202,9 @@ def gwdps(
     fields: Mapping[str, torch.Tensor], *, imx: int | torch.Tensor, cdmbgwd: torch.Tensor,
     dtp: torch.Tensor, ldiag_ugwp: bool = False,
 ) -> dict[str, torch.Tensor]:
-    """Selected UFS legacy mesoscale wave drag plus mountain blocking.
+    """Selected legacy mesoscale wave drag plus mountain blocking.
 
-    This solver returns tendencies and finalized reaction stress, not committed
+    This solver returns tendencies and finalized reaction stress; the caller commits the
     winds. unified_ugwp owns combination with small-scale and nonstationary drag.
     Optional diagnostics start from caller-owned arrays, as in gwdps_run.
     """
