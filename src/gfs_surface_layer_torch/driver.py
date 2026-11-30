@@ -4,7 +4,7 @@
 """Torch-native GFS surface-layer kernels.
 
 The runtime functions in this module are intentionally tensor-only: no NumPy,
-NetCDF, reference-file IO, or host synchronization belongs on the runtime path.
+NetCDF, file IO or host synchronization belongs on the runtime path.
 """
 
 from __future__ import annotations
@@ -25,8 +25,6 @@ RV = 461.50
 EPS = RD / RV
 EPSM1 = RD / RV - 1.0
 RVRDM1 = RV / RD - 1.0
-CON_ROCP = RD / CP
-CON_T0C = 273.15
 CON_KARMAN = 0.4
 _FPVS_TABLE_CACHE: dict[tuple[str, int | None, torch.dtype], torch.Tensor] = {}
 
@@ -59,21 +57,21 @@ def _poly(uref: torch.Tensor, coef: Sequence[float]) -> torch.Tensor:
     return result
 
 
-def _round_r4(value: float) -> float:
+def _round_float32(value: float) -> float:
     """Match unsuffixed Fortran real literals assigned to kind_phys constants."""
 
     return struct.unpack("f", struct.pack("f", float(value)))[0]
 
 
-def _r4_tuple(*values: float) -> tuple[float, ...]:
-    return tuple(_round_r4(value) for value in values)
+def _float32_tuple(*values: float) -> tuple[float, ...]:
+    return tuple(_round_float32(value) for value in values)
 
 
-_R4_0P11 = _round_r4(0.11)
-_R4_QMIN_DIAG = _round_r4(1.0e-8)
+_F32_0P11 = _round_float32(0.11)
+_F32_QMIN_DIAG = _round_float32(1.0e-8)
 
-_ZNOT_M_V6_LOW = _r4_tuple(-8.396975715683501e00, -1.597898515251717e00, 2.855780863283819e-01, -1.296521881682694e-02)
-_ZNOT_M_V6_MID = _r4_tuple(
+_ZNOT_M_V6_LOW = _float32_tuple(-8.396975715683501e00, -1.597898515251717e00, 2.855780863283819e-01, -1.296521881682694e-02)
+_ZNOT_M_V6_MID = _float32_tuple(
     2.147264020369413e-05,
     1.739759082358234e-07,
     -1.240239171056262e-06,
@@ -81,7 +79,7 @@ _ZNOT_M_V6_MID = _r4_tuple(
     3.281964357650687e-09,
     3.790846746036765e-10,
 )
-_ZNOT_M_V6_HIGH = _r4_tuple(
+_ZNOT_M_V6_HIGH = _float32_tuple(
     -1.663993561652530e01,
     1.255457892775006e00,
     -6.139315534216305e-02,
@@ -89,11 +87,11 @@ _ZNOT_M_V6_HIGH = _r4_tuple(
     -2.793849676757154e-05,
     1.840430200185075e-07,
 )
-_ZNOT_M_V6_CAP = _round_r4(4.579369142033410e-04)
+_ZNOT_M_V6_CAP = _round_float32(4.579369142033410e-04)
 
 _ZNOT_M_V7_LOW = _ZNOT_M_V6_LOW
 _ZNOT_M_V7_MID = _ZNOT_M_V6_MID
-_ZNOT_M_V7_HIGH = _r4_tuple(
+_ZNOT_M_V7_HIGH = _float32_tuple(
     -1.707846930193362e01,
     1.346757797103756e00,
     -6.797293095862357e-02,
@@ -101,10 +99,10 @@ _ZNOT_M_V7_HIGH = _r4_tuple(
     -3.019495980684978e-05,
     1.897534489606422e-07,
 )
-_ZNOT_M_V7_CAP = _round_r4(3.371427455376717e-04)
+_ZNOT_M_V7_CAP = _round_float32(3.371427455376717e-04)
 
-_ZNOT_T_V6_FLOOR = _round_r4(1.100000000000000e-04)
-_ZNOT_T_V6_V10 = _r4_tuple(
+_ZNOT_T_V6_FLOOR = _round_float32(1.100000000000000e-04)
+_ZNOT_T_V6_V10 = _float32_tuple(
     8.634221567969181e-04,
     -2.628501274963990e-04,
     3.333848806567684e-05,
@@ -112,7 +110,7 @@ _ZNOT_T_V6_V10 = _r4_tuple(
     7.020346616456421e-08,
     -9.144581627678278e-10,
 )
-_ZNOT_T_V6_V20 = _r4_tuple(
+_ZNOT_T_V6_V20 = _float32_tuple(
     1.428968311457630e-04,
     -2.552246987137160e-05,
     1.871407733439947e-06,
@@ -120,7 +118,7 @@ _ZNOT_T_V6_V20 = _r4_tuple(
     1.232380050058077e-09,
     -8.654513012535990e-12,
 )
-_ZNOT_T_V6_V30 = _r4_tuple(
+_ZNOT_T_V6_V30 = _float32_tuple(
     3.436721779020359e-05,
     -2.448983648874671e-06,
     -3.814457439412957e-08,
@@ -128,7 +126,7 @@ _ZNOT_T_V6_V30 = _r4_tuple(
     -2.945761895342535e-10,
     3.207515102100162e-12,
 )
-_ZNOT_T_V6_V40 = _r4_tuple(
+_ZNOT_T_V6_V40 = _float32_tuple(
     -7.746288511324971e-03,
     5.988240863928883e-04,
     -1.367469811838390e-05,
@@ -136,7 +134,7 @@ _ZNOT_T_V6_V40 = _r4_tuple(
     3.939867958963747e-09,
     -3.530687797132211e-11,
 )
-_ZNOT_T_V6_V50 = _r4_tuple(
+_ZNOT_T_V6_V50 = _float32_tuple(
     -1.036679430885215e-02,
     9.503919224192534e-04,
     -3.581694433758150e-05,
@@ -145,10 +143,10 @@ _ZNOT_T_V6_V50 = _r4_tuple(
     4.801984186231693e-11,
     -1.187982453329086e-13,
 )
-_ZNOT_T_V6_CAP = _round_r4(4.751256171799112e-05)
+_ZNOT_T_V6_CAP = _round_float32(4.751256171799112e-05)
 
 _ZNOT_T_V7_FLOOR = _ZNOT_T_V6_FLOOR
-_ZNOT_T_V7_V10 = _r4_tuple(
+_ZNOT_T_V7_V10 = _float32_tuple(
     8.644979973037803e-04,
     -2.633566691328004e-04,
     3.342963077911962e-05,
@@ -156,7 +154,7 @@ _ZNOT_T_V7_V10 = _r4_tuple(
     7.052217518653943e-08,
     -9.193764479895316e-10,
 )
-_ZNOT_T_V7_V20 = _r4_tuple(
+_ZNOT_T_V7_V20 = _float32_tuple(
     1.484341646128200e-04,
     -2.680293455916390e-05,
     1.982901461144764e-06,
@@ -164,7 +162,7 @@ _ZNOT_T_V7_V20 = _r4_tuple(
     1.325396583616614e-09,
     -9.402722450219142e-12,
 )
-_ZNOT_T_V7_V30 = _r4_tuple(
+_ZNOT_T_V7_V30 = _float32_tuple(
     -7.558911792344770e-05,
     1.659454106237737e-05,
     -1.337841892062716e-06,
@@ -172,7 +170,7 @@ _ZNOT_T_V7_V30 = _r4_tuple(
     -1.019028029546602e-09,
     7.921446674311864e-12,
 )
-_ZNOT_T_V7_V40 = _r4_tuple(
+_ZNOT_T_V7_V40 = _float32_tuple(
     3.924356617245624e-02,
     -4.588070983722060e-03,
     2.143803523428029e-04,
@@ -180,7 +178,7 @@ _ZNOT_T_V7_V40 = _r4_tuple(
     5.817362913967911e-08,
     -2.694370426850801e-10,
 )
-_ZNOT_T_V7_V50 = _r4_tuple(
+_ZNOT_T_V7_V50 = _float32_tuple(
     -1.450062148367566e-02,
     1.329762020689302e-03,
     -5.012618091180904e-05,
@@ -189,7 +187,7 @@ _ZNOT_T_V7_V50 = _r4_tuple(
     6.724854483077447e-11,
     -1.663918773476178e-13,
 )
-_ZNOT_T_V7_CAP = _round_r4(6.840803042788488e-05)
+_ZNOT_T_V7_CAP = _round_float32(6.840803042788488e-05)
 
 
 def znot_m_v6(uref: torch.Tensor) -> torch.Tensor:
@@ -410,7 +408,7 @@ def _apply_stability_outputs(
 
 def _evaluate_stability(*args, thsfc_loc):
     # Float32 evaluates in float64 and rounds each output once (no-op in float64). Every column
-    # computes both stability branches and all three surface types; in the discarded branches float32
+    # computes both stability branches and all three surface types; in the discarded lanes float32
     # backward factors (x**-1.5 at the 1e-30 floor, (a/b)/b) overflow, and 0 * inf is NaN.
     working = args[0].dtype
     if working == torch.float32:
@@ -498,7 +496,7 @@ def sfc_diff_run(fields: Mapping[str, torch.Tensor], cfg: SurfaceCaseConfig) -> 
     zvfun = _where(wet_mask, zero, zvfun)
     _apply_stability_outputs(out, "wat", wet_mask, water)
 
-    viscous_coefficient = 0.11 if cfg.default_real_bytes == 8 else _R4_0P11
+    viscous_coefficient = 0.11 if cfg.default_real_bytes == 8 else _F32_0P11
     viscous = torch.div(viscous_coefficient * 1.4e-5, _max(out["ustar_wat"], 1.0e-30))
     z0_wave = viscous + 0.01 * q["z0rl_wav"]
     # Charnock (0.018); an optional trainable scale (0-d tensor field ``charnock_scale``) multiplies it.
@@ -574,22 +572,8 @@ def fpvs(t: torch.Tensor, table: torch.Tensor | None = None) -> torch.Tensor:
     return base + (xj - jx.to(t.dtype)) * (nxt - base)
 
 
-def _mix_surface_field(state: Mapping[str, torch.Tensor], base: str) -> torch.Tensor:
-    state["dry"]  # a required input: dry is the land case left by wet and icy
-    icy = state["icy"]
-    wet = state["wet"]
-    land = state[f"{base}_lnd"]
-    ice = state[f"{base}_ice"]
-    water = state[f"{base}_wat"]
-    return _where(wet, water, _where(icy, ice, land))
-
-
 def _diagnostic_geometry(q, cfg):
-    fm = q["fm"] if "fm" in q else _mix_surface_field(q, "fm")
-    fh = q["fh"] if "fh" in q else _mix_surface_field(q, "fh")
-    fm10 = q["fm10"] if "fm10" in q else _mix_surface_field(q, "fm10")
-    fh2 = q["fh2"] if "fh2" in q else _mix_surface_field(q, "fh2")
-    ust = q["ust"] if "ust" in q else _mix_surface_field(q, "ustar")
+    fm, fh, fm10, fh2, ust = (q[name] for name in ("fm", "fh", "fm10", "fh2", "ust"))
 
     finite_diag = (torch.abs(fm) > 0.0) & (torch.abs(fh) > 0.0) & (torch.abs(fh2) > 0.0)
     safe_fm = _where(torch.abs(fm) > 0.0, fm, torch.ones_like(fm))
@@ -634,7 +618,7 @@ def _nonruc_temperature(q, cfg, geometry):
 
 def _nonruc_humidity(q, cfg, geometry, t2_nonruc, fpvs_table):
     fm, fh, fm10, fh2, ust, finite_diag, safe_fm, safe_fh, safe_fh2, have_2m, fhi, wrk = geometry
-    qmin_diag = _R4_QMIN_DIAG
+    qmin_diag = _F32_QMIN_DIAG
     q1_floor = _max(q["q1"], qmin_diag)
     fpvs_tskin = fpvs(q["tskin"], fpvs_table)
     qss_skin = EPS * fpvs_tskin / (q["ps"] + EPSM1 * fpvs_tskin)
@@ -646,92 +630,24 @@ def _nonruc_humidity(q, cfg, geometry, t2_nonruc, fpvs_table):
     return _where(finite_diag, q2_nonruc, torch.full_like(fm, float("nan")))
 
 
-def _ruc_temperature(q, cfg, geometry):
-    fm, fh, fm10, fh2, ust, finite_diag, safe_fm, safe_fh, safe_fh2, have_2m, fhi, wrk = geometry
-    if cfg.diag_flux:
-        thcon = torch.pow(100000.0 / q["ps"], CON_ROCP)
-        chs2 = ust * CON_KARMAN / safe_fh2
-        th2m = q["tskin"] * thcon - q["shflx"] / chs2
-        t2_ruc_base = th2m / thcon
-    else:
-        t2_ruc_base = q["tskin"] * wrk + q["t1"] * fhi - (GRAV + GRAV) / CP
-    t2_ruc = _where(have_2m, q["lake_t2m"], t2_ruc_base)
-    if cfg.diag_log:
-        d_t = q["t1"] - q["tskin"]
-        ff_t = _clip(1.0 - d_t / 10.0, 0.01, 1.0)
-        fac_t = torch.log((2.0 + 0.05) / (0.05 + ff_t)) / torch.log((q["zf"] + 0.05) / (0.05 + ff_t))
-        t2_alt = q["tskin"] + fac_t * d_t
-        t2_ruc = _where((~have_2m) & (d_t > 0.0), t2_alt, t2_ruc)
-    lower_t = torch.minimum(q["tskin"], q["t1"])
-    upper_t = torch.maximum(q["tskin"], q["t1"])
-    t2_ruc_clamped = torch.minimum(upper_t, torch.maximum(lower_t, t2_ruc))
-    t2_ruc = _where(~have_2m, t2_ruc_clamped, t2_ruc)
-    return t2_ruc, _where(finite_diag, t2_ruc, torch.full_like(fm, float("nan")))
-
-
-def _ruc_humidity(q, cfg, geometry, t2_ruc, fpvs_table):
-    fm, fh, fm10, fh2, ust, finite_diag, safe_fm, safe_fh, safe_fh2, have_2m, fhi, wrk = geometry
-    qmin_diag = _R4_QMIN_DIAG
-    fpvs_t1 = fpvs(q["t1"], fpvs_table)
-    qss_t1 = EPS * fpvs_t1 / (q["ps"] + EPSM1 * fpvs_t1)
-    q1c = _min(q["q1"], qss_t1)
-    qv1 = q1c / (1.0 - q1c)
-    qsfcmr = q["qsurf"] / (1.0 - q["qsurf"])
-    if cfg.diag_flux:
-        chs = q["cdq"] * q["wind"]
-        cqs = chs
-        chs2 = ust * CON_KARMAN / safe_fh2
-        cqs2 = chs2
-        qsfcprox = _max(qv1 + q["evap"] / cqs, qmin_diag)
-        x2m = _max(qsfcprox - q["evap"] / cqs2, qmin_diag)
-        q2_ruc_base = x2m / (1.0 + x2m)
-    else:
-        q2_ruc_base = q["qsurf"] * wrk + _max(q1c, qmin_diag) * fhi
-    q2_ruc = _where(have_2m, q["lake_q2m"], q2_ruc_base)
-    if cfg.diag_log:
-        d_q = qv1 - qsfcmr
-        ff_q = _clip(1.0 - d_q / 0.003, 0.01, 1.0)
-        fac_q = torch.log((2.0 + 0.05) / (0.05 + ff_q)) / torch.log((q["zf"] + 0.05) / (0.05 + ff_q))
-        q2_alt = (qsfcmr + fac_q * d_q) / (1.0 + qsfcmr + fac_q * d_q)
-        q2_ruc = _where((~have_2m) & (d_q > 0.0), q2_alt, q2_ruc)
-    lower_q = torch.minimum(q["qsurf"], q1c)
-    upper_q = torch.maximum(q["qsurf"], q1c)
-    q2_ruc_clamped = torch.minimum(upper_q, torch.maximum(lower_q, q2_ruc))
-    q2_ruc = _where(~have_2m, q2_ruc_clamped, q2_ruc)
-    fpvs_t2_ruc = fpvs(t2_ruc, fpvs_table)
-    qss_t2_ruc = EPS * fpvs_t2_ruc / (q["ps"] + EPSM1 * fpvs_t2_ruc)
-    q2_ruc = _where(~have_2m, _min(q2_ruc, qss_t2_ruc), q2_ruc)
-    if cfg.diag_flux:
-        q2_ruc = _where(~have_2m, _min(q2_ruc, 1.05 * q1c), q2_ruc)
-    return q2_ruc, _where(finite_diag, q2_ruc, torch.full_like(fm, float("nan")))
-
-
-def _dewpoint(q, geometry, t2_ruc, q2_ruc):
-    finite_diag = geometry[5]
-    qmin_diag = _R4_QMIN_DIAG
-    qv = _max(q2_ruc / (1.0 - q2_ruc), qmin_diag)
-    tem = _max(q["ps"] * qv / (EPS - EPSM1 * qv), qmin_diag)
-    dpt2m = 243.5 / (17.67 / torch.log(tem / 611.2) - 1.0) + CON_T0C
-    dpt2m = _min(dpt2m, t2_ruc)
-
-    return _where(finite_diag, dpt2m, torch.full_like(dpt2m, float("nan")))
-
-
 def sfc_diag_run(fields: Mapping[str, torch.Tensor], cfg: SurfaceCaseConfig, *,
                  fpvs_table: torch.Tensor | None = None) -> dict[str, torch.Tensor]:
+    """sfc_diag for a land surface model other than RUC: 10 m wind, 2 m temperature and humidity.
+
+    ``fields`` holds the composite (all-surface) ``fm``, ``fh``, ``fm10``, ``fh2`` and ``ust``. Only the source's
+    RUC branch assigns the 2 m dewpoint, so ``dpt2m`` is NaN. A RUC configuration (``lsm == lsm_ruc``) is refused:
+    the coupled model runs Noah-MP.
+    """
+    if cfg.lsm == cfg.lsm_ruc:
+        raise NotImplementedError("sfc_diag_run does not support the RUC land surface diagnostics (lsm == lsm_ruc)")
     q = fields
     out = dict(q)
     if fpvs_table is None:
         fpvs_table = fpvs_table_like(q["ps"])
     geometry = _diagnostic_geometry(q, cfg)
     out["f10m"], out["u10m_diag"], out["v10m_diag"] = _wind_diagnostics(q, cfg, geometry)
-    if cfg.lsm == cfg.lsm_ruc:
-        t2, out["t2m"] = _ruc_temperature(q, cfg, geometry)
-        q2, out["q2m"] = _ruc_humidity(q, cfg, geometry, t2, fpvs_table)
-        out["dpt2m"] = _dewpoint(q, geometry, t2, q2)
-    else:
-        t2, out["t2m"] = _nonruc_temperature(q, cfg, geometry)
-        out["q2m"] = _nonruc_humidity(q, cfg, geometry, t2, fpvs_table)
-        out["dpt2m"] = torch.full_like(t2, float("nan"))
+    t2, out["t2m"] = _nonruc_temperature(q, cfg, geometry)
+    out["q2m"] = _nonruc_humidity(q, cfg, geometry, t2, fpvs_table)
+    out["dpt2m"] = torch.full_like(t2, float("nan"))
     out["errflg_diag"] = torch.zeros((), dtype=torch.int64, device=q["ps"].device)
     return out

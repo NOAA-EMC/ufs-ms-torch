@@ -1,15 +1,13 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Torch-native thermodynamic helpers of the SA-SAS shallow-convection port."""
+"""Thermodynamic helpers for SA-SAS shallow convection."""
 
 from __future__ import annotations
 
-import math
-
 import torch
 
-from sa_sas_shallow_convection_torch.constants import CLIQ, CSOL, CVAP, HFUS, HVAP, PSAT, RV, TTP
+from ufs_physics_common.thermo import fpvs_table_values
 
 NXPVS = 7501
 PVS_XMIN = 180.0
@@ -31,28 +29,9 @@ def _fpvs_table_for_device(device: str, dtype: torch.dtype = torch.float64) -> t
     return table
 
 
-def _fpvsx_scalar(temperature: float) -> float:
-    tr = TTP / temperature
-    tice = TTP - 20.0
-    xponal = -(CVAP - CLIQ) / RV
-    xponbl = -(CVAP - CLIQ) / RV + HVAP / (RV * TTP)
-    xponai = -(CVAP - CSOL) / RV
-    xponbi = -(CVAP - CSOL) / RV + (HVAP + HFUS) / (RV * TTP)
-    if temperature >= TTP:
-        return PSAT * (tr**xponal) * math.exp(xponbl * (1.0 - tr))
-    if temperature < tice:
-        return PSAT * (tr**xponai) * math.exp(xponbi * (1.0 - tr))
-    weight = (temperature - tice) / 20.0
-    pvl = PSAT * (tr**xponal) * math.exp(xponbl * (1.0 - tr))
-    pvi = PSAT * (tr**xponai) * math.exp(xponbi * (1.0 - tr))
-    return weight * pvl + (1.0 - weight) * pvi
-
-
 def _fpvs_table_cpu() -> torch.Tensor:
-    xinc = (PVS_XMAX - PVS_XMIN) / (NXPVS - 1)
-    values = [_fpvsx_scalar(PVS_XMIN + index * xinc) for index in range(NXPVS)]
     with torch.inference_mode(False):
-        return torch.tensor(values, dtype=torch.float64)
+        return torch.tensor(fpvs_table_values(), dtype=torch.float64)
 
 
 _FPVS_TABLE_CPU = _fpvs_table_cpu()

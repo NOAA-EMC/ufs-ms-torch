@@ -56,7 +56,7 @@ def carry_members(state):
 
 
 def bind_coupled_boundary(state):
-    """Called by the completed-cycle owner, never by a restart reader/writer."""
+    """Called by the owner of the completed cycle."""
     if state.step_index < 2:
         raise ValueError("coupled boundary requires a completed cycle")
     if _UFS_COMMIT_ENTRY not in state.native_state:

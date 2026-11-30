@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Selected R4 physical reservoir/flux totals, in original accumulation order."""
+"""Selected physical reservoir/flux totals, in original accumulation order."""
 
 from typing import Mapping
 
@@ -26,11 +26,11 @@ def physical_reservoirs(
     native: NativeAtmosphere, surface: Sfcprop, diagnostics: Mapping[str, torch.Tensor],
     *, area_cell: torch.Tensor, rdzw: torch.Tensor, dtp: torch.Tensor,
 ) -> dict[str, torch.Tensor]:
-    """Reproduce log_physical_reservoir_ledger for the allocated R4 containers.
+    """Reproduce log_physical_reservoir_ledger for the allocated containers.
 
     Totals cover all cells: a partition sums every cell's rows in global-ID order.
     Number and TKE integrals are not water mass. Snow layers and wtxy overlap
-    the land reservoir; they are crosschecks, not additional storage. Cumulative
+    the land reservoir; they are crosschecks and add no storage. Cumulative
     diagnostic fluxes can reset and do not alone establish conservation closure.
     """
     n = native.n_cells_solve
@@ -39,7 +39,7 @@ def physical_reservoirs(
         raise ValueError("reservoirs require a positive owned atmospheric extent")
     nz = rho.shape[1]
     if nz < 1 or scalars.shape != (*rho.shape, 10):
-        raise ValueError("reservoirs require the R4 ten-tracer layout")
+        raise ValueError("reservoirs require the ten-tracer layout")
     if area_cell.ndim != 1 or area_cell.shape[0] < n or rdzw.shape != (nz,) or dtp.shape != ():
         raise ValueError("invalid reservoir geometry/timestep extent")
     operands = dict(rho_zz=rho[:n], scalars=scalars[:n], area_cell=area_cell[:n], rdzw=rdzw, dtp=dtp)

@@ -16,7 +16,7 @@ from __future__ import annotations
 import torch
 import torch.autograd.forward_ad as _forward_ad
 
-SUPPORTED_TORCH = "2.8.0"
+SUPPORTED_TORCH = "2.15.0"
 
 
 def require_supported_torch() -> None:

@@ -444,9 +444,9 @@ def _explicit_scalar_transport_vertical_boundary_flux_region(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute explicit-scalar-transport bottom/top vertical interface fluxes.
 
-    The interior third-order flux is a separate helper because CPU Inductor
-    does not compile that expression bitwise. The boundary expressions
-    compile bitwise and can be checked independently.
+    The interior third-order flux remains a separate helper because CPU Inductor
+    has shown non-bitwise drift for that expression. The boundary expressions
+    compile bitwise and are safe to validate independently.
     """
     if nVertLevels < 2:
         zeros = scalar_new_cells.new_zeros((scalar_new_cells.shape[0], num_scalars))
@@ -574,7 +574,7 @@ def _explicit_scalar_transport_scalar_update_region(
     nVertLevels: int,
     num_scalars: int,
 ) -> torch.Tensor:
-    """Compatibility wrapper that runs the split explicit-scalar-transport scalar update in one call."""
+    """Compatibility wrapper for the formerly monolithic explicit-scalar-transport scalar update."""
     scalar_tend_column = _explicit_scalar_transport_scalar_tend_column_region(
         scalar_tend_save_cells=scalar_tend_save_cells,
         uh_flux_divergence=uh_flux_divergence,

@@ -17,7 +17,7 @@ def _tridin_heat_tracers(lower: torch.Tensor, diagonal: torch.Tensor, upper: tor
     KM = diagonal.shape[0]
     # Level-major rows (``_heat_tracer_system_rhs`` writes them, with the first sweep row in ``previous``): each
     # sweep step reads one contiguous row ([ncol] or [ncol, ntrac]) per operand. The joins and end rows are
-    # compiled regions around the compiled level blocks (eager, they are strided copies and cats).
+    # compiled regions around the compiled level blocks (eager, they would be strided copies and cats).
     pieces = [[value[None]] for value in previous]
     for first in range(1, KM - 1, 4):
         stop = min(first + 4, KM - 1)
@@ -76,7 +76,7 @@ def _heat_forward_levels(lower, diagonal, upper, rhs_heat, rhs_tracers,
 
 
 def _heat_backward_levels(upper, heat, tracers, below_heat, below_tracers):
-    # Bounded outputs keep a fused kernel over many levels and tracers from needing a large thread stack.
+    # Bounded outputs prevent a 54-level/9-tracer fused kernel's 12-16 KiB thread stack.
     heat_rows, tracer_rows = [], []
     for k in range(upper.shape[0] - 1, -1, -1):
         below_heat = heat[k] - upper[k] * below_heat
@@ -322,7 +322,7 @@ def _heat_tracer_tendencies(solved_heat, vapor, nonvapor_tracers, t1, q1, rtg, p
     rho_a = prsl[:, 0] / (RD * t1[:, 0] * (1.0 + FV * torch.clamp_min(q1[:, 0, NTQV - 1], QMIN)))
     dtsfc = rho_a * CP * heat
     dqsfc = rho_a * HVAP * evap
-    # The non-vapor tendencies are an output only for the dtend diagnostics: as a region output they are stored and
+    # The non-vapor tendencies are an output only for the dtend diagnostics: as a region output they were stored and
     # read back by the rtg join; otherwise the join forms them.
     return solved_tracers, ten_t, rtg, qtend_nonvapor if diagnostics else None, dtsfc, dqsfc
 

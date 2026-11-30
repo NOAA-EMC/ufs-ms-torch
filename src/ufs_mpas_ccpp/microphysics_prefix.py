@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Post-dycore projection and the selected R4 pre-convection cap sequence."""
+"""Post-dycore projection and the selected pre-convection cap sequence."""
 
 from dataclasses import replace
 
@@ -12,7 +12,7 @@ from gfs_surface_layer_torch.driver import RVRDM1
 from .containers import NativeAtmosphere, ProjectionMesh, Stateout
 from .physics_prefix import _get_prs, _zero_like
 from .photochemistry import apply_photochemistry
-from .projection import project_atmosphere, r4_tracer_contract
+from .projection import project_atmosphere, tracer_contract
 from .precision import working_like
 
 
@@ -76,7 +76,7 @@ def interstitial_3(statein, prefix, *, control, crtrh, rhcmax):
         if type(control[name]) is not int:
             raise TypeError("interstitial3 microphysics identifiers must be static integers")
     if control["imp_physics"] != 88 or control["imp_physics_tempo"] != 88:
-        raise NotImplementedError("interstitial3 selects the R4 TEMPO branch")
+        raise NotImplementedError("interstitial3 selects the TEMPO branch")
     for name in ("progsigma", "progomega", "cscnv", "satmedmf", "trans_trac", "ras", "ltaerosol"):
         if type(control[name]) is not bool:
             raise TypeError("interstitial3 switches must be static booleans")
@@ -125,7 +125,10 @@ def interstitial_3(statein, prefix, *, control, crtrh, rhcmax):
         for n in range(1, ntrac):
             mask = flags[n] & (channels == destinations[n - 1])
             clw = torch.where(mask, q[:, :, n:n+1], clw)
-    clw = torch.cat((q[:, :, ice-1:ice], q[:, :, liquid-1:liquid], clw[:, :, 2:]), dim=2)
+    # Ice and liquid take slots 1 and 2 in the same selection, so a compiled region writes the clw once (a cat of the
+    # selected slots stored the whole selection first: 324 MB written and read again per 60 km step). Same values.
+    clw = torch.where(channels == 0, q[:, :, ice-1:ice],
+                      torch.where(channels == 1, q[:, :, liquid-1:liquid], clw))
     slots = torch.arange(ntrac, device=q.device)
     save_q = torch.where(slots == ice - 1, q, work["save_q"])
     if control["ltaerosol"]:
@@ -136,7 +139,7 @@ def interstitial_3(statein, prefix, *, control, crtrh, rhcmax):
 
 def prepare_microphysics_prefix(native_state, mesh, statein, grid, prefix, *,
     log_pressure, forcing, dtp, control, crtrh, rhcmax, h2o_log_pressure=None, h2o_forcing=None):
-    """Project live dycore output, seed Stateout and execute the pre-convection interstitials in cap order.
+    """Project live dycore output, seed Stateout and execute E6a in cap order.
 
     The caller retains the projection's native surface pressure. Deformation,
     soil state and all unrelated radiation/surface carries remain live. Source
@@ -145,7 +148,7 @@ def prepare_microphysics_prefix(native_state, mesh, statein, grid, prefix, *,
     projection = project_atmosphere(
         NativeAtmosphere.from_mpas_state(native_state, n_cells_solve=statein.tgrs.shape[0]),
         ProjectionMesh.from_mpas_state({**mesh, **native_state}), statein,
-        tracers=r4_tracer_contract())
+        tracers=tracer_contract())
     projected = projection.statein
     reset = reset_microphysics_scratch(projected, prefix, nn=control["nn"])
     seeded = replace(reset, stateout=Stateout.from_statein(projected),

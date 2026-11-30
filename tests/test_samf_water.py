@@ -108,3 +108,41 @@ def test_fp64_column_residual_bound_floor_is_one_kilogram(monkeypatch, kilograms
     f = inputs()
     bias_applied_change(monkeypatch, f, kilograms)
     assert float(samf_water_reconciliation(**f)[2]) == (1. if kilograms > 1. else 0.)
+
+
+def coarse_columns(active=(55, 118)):
+    """Float32 columns of a 2,000 km mesh (3e12 m^2 cells, about 1e14 kg of vapour each) where two columns change
+    water: the change-scaled total bound is a few hundred tonnes, the rounding of their applied vapour change is of
+    the same size."""
+    f = fp32_columns(ncol=162)
+    still = torch.ones(162, dtype=torch.bool)
+    still[list(active)] = False
+    f["gq0"][still] = f["save_q"][still]
+    f["rain1"] = torch.where(still, 0., f["rain1"])
+    f["area"] = torch.full_like(f["area"], 3.1e12)
+    return f
+
+
+def bias_applied_total(monkeypatch, kilograms):
+    """Add ``kilograms`` to column 0's applied water (the first of the per-level sums that build the totals), so the
+    total check alone sees the difference: the state and the per-column residual are unchanged."""
+    def biased(sums, terms):
+        if len(terms) == 4:  # (applied, floor water, thermal, latent)
+            applied = terms[0].clone()
+            applied[0, 0] += kilograms
+            terms = (applied, *terms[1:])
+        return zip(sums, terms)
+
+    monkeypatch.setattr(samf_interstitials, "zip", biased, raising=False)
+
+
+@pytest.mark.parametrize("steps", [None, 7., 9.])
+def test_fp32_total_water_bound_is_the_rounding_of_the_reconciled_vapour(monkeypatch, steps):
+    """The reconciled columns' total passes when its residual is rounding; a difference added to the applied total
+    fails above eight float32 steps of the reconciled columns' vapour and passes below."""
+    f = coarse_columns()
+    if steps is not None:
+        f64 = as_float64(f)
+        vapour = (mass(f64) * f64["gq0"][:, :, 0].clamp_min(0.) / (1. - f64["gq0"][:, :, 0])).sum(dim=1)[[55, 118]]
+        bias_applied_total(monkeypatch, steps * torch.finfo(torch.float32).eps * float(vapour.sum()))
+    assert float(samf_water_reconciliation(**f)[2]) == (1. if steps == 9. else 0.)

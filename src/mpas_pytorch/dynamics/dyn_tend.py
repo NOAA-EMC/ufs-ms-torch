@@ -2,11 +2,10 @@
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """
-Dynamical tendency computation (dynamics-tendency).
+Dynamical tendency computation.
 
 Computes the RHS of the momentum and continuity equations for explicit stepping.
-This is one of the most complex kernels, involving all momentum advection,
-Coriolis, pressure gradient, and vertical mixing terms.
+It includes the momentum advection, Coriolis, pressure gradient and mixing terms.
 
 
 Subroutine: atm_compute_dyn_tend_work
@@ -22,9 +21,7 @@ Scratch reuse note: inference-only scratch reuse; not for autograd paths.
 """
 
 import inspect
-from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
-from contextvars import ContextVar
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from functools import wraps
 from types import MappingProxyType
@@ -32,6 +29,7 @@ from typing import Any, cast
 
 import torch
 import torch.nn.functional as F
+import torch.utils.checkpoint
 
 from mpas_pytorch.autodiff import is_grad_mode
 from mpas_pytorch.autodiff.soft_limiter import (
@@ -45,7 +43,6 @@ from mpas_pytorch.constants import DTYPE, GRAVITY, OMEGA, PRANDTL
 from mpas_pytorch.dynamics.static_payloads import (
     StaticPairRelation,
     StaticSlotRelation,
-    build_ordered_output_transpose,
 )
 from mpas_pytorch.dynamics.stencil_ops import (
     _accumulate_ordered_slot,
@@ -148,7 +145,7 @@ _DYNAMICS_TENDENCY_REGION_COMPILE_TARGETS = frozenset(
 )
 
 # Evolving fields cross the whole-stage compiled boundary. Dimensions,
-# connectivity, metrics, namelist choices, and runner controls are bound
+# connectivity, metrics, namelist choices, and orchestration controls are bound
 # once by DynamicsTendencyNumericPlan and never appear as runtime compiler inputs.
 _DYNAMICS_TENDENCY_DYNAMIC_ARGUMENT_NAMES = (
     "u",
@@ -196,9 +193,10 @@ _DYNAMICS_TENDENCY_OPTIONAL_DYNAMIC_ARGUMENT_NAMES = frozenset(
     {"visc4_scale", "smagorinsky_scale", "del4u_div_scale", "coef_3rd_scale"}
 )
 
-# Retain these public arguments at the API boundary, but do not expose
+# Retain these legacy/public arguments at the API boundary, but do not expose
 # them as whole-stage compiler inputs.  The canonical numeric body does not read
-# them; the plan passes ``None`` placeholders for them.
+# them.  Tests verify this from the AST so a future equation change cannot
+# silently consume the plan-owned ``None`` placeholders.
 _DYNAMICS_TENDENCY_UNUSED_SOURCE_ARGUMENT_NAMES = (
     "qv_init",
     "exner",
@@ -244,122 +242,15 @@ _DYNAMICS_TENDENCY_COMPACT_OUTPUT_NAMES = (
     "rthdynten_solve_patch",
 )
 _DYNAMICS_TENDENCY_SLOT_GATHER_BATCH = 4
-_DYNAMICS_TENDENCY_AD_COMPILE_MODES = frozenset(
-    {
-        "eager",
-        "native_autograd",
-        "compiled_adjoint",
-        "compiled_islands",
-        "whole_region_aot",
-    }
-)
+# Reverse AD of the dynamics tendencies is PyTorch's own: eager, or AOTAutograd of the compiled whole stage.
+_DYNAMICS_TENDENCY_AD_COMPILE_MODES = frozenset({"native_autograd", "whole_region_aot"})
 
 
-@dataclass(frozen=True)
-class DynamicsTendencyADCompilePlan:
-    """Runner-owned execution policy for the three ordered dynamics-tendency adjoints."""
-
-    mode: str
-    device_type: str
-    compile_mode: str
-    compile_backend: str
-    normal_velocity_tendency_edge_neighbor_pv_backward: Callable[..., Any]
-    normal_velocity_tendency_vertical_backward: Callable[..., Any]
-    edge_advective_cell_tendency_backward: Callable[..., Any]
-    normal_velocity_tendency_edge_neighbor_pv_forward: Callable[..., Any] | None = None
-    edge_advective_cell_tendency_forward: Callable[..., Any] | None = None
-    experimental_cuda: bool = False
-
-    @property
-    def compiled_adjoints(self) -> bool:
-        return self.mode in {"compiled_adjoint", "compiled_islands"}
-
-    @property
-    def compiled_primals(self) -> bool:
-        return self.mode == "compiled_islands"
-
-    @property
-    def ordered_adjoints(self) -> bool:
-        """Whether reverse AD uses the explicit Fortran-ordered transposes."""
-        return self.mode != "native_autograd"
-
-    def as_dict(self) -> dict[str, Any]:
-        return {
-            "mode": self.mode,
-            "device_type": self.device_type,
-            "compile_mode": self.compile_mode,
-            "compile_backend": self.compile_backend,
-            "compiled_adjoints": self.compiled_adjoints,
-            "compiled_primals": self.compiled_primals,
-            "ordered_adjoints": self.ordered_adjoints,
-            "experimental_cuda": self.experimental_cuda,
-        }
-
-
-_DYNAMICS_TENDENCY_AD_COMPILE_PLAN: ContextVar[DynamicsTendencyADCompilePlan | None] = (
-    ContextVar(
-        "_DYNAMICS_TENDENCY_AD_COMPILE_PLAN",
-        default=None,
-    )
-)
-
-
-@contextmanager
-def use_dynamics_tendency_ad_compile_plan(
-    plan: DynamicsTendencyADCompilePlan,
-) -> Iterator[None]:
-    """Install one immutable dynamics-tendency AD plan for a differentiable forward."""
-    token = _DYNAMICS_TENDENCY_AD_COMPILE_PLAN.set(plan)
-    try:
-        yield
-    finally:
-        _DYNAMICS_TENDENCY_AD_COMPILE_PLAN.reset(token)
-
-
-def _planned_dynamics_tendency_adjoint(
-    attribute: str,
-    eager_callable: Callable[..., Any],
-) -> Callable[..., Any]:
-    """Capture the selected adjoint callable in an autograd context."""
-    plan = _DYNAMICS_TENDENCY_AD_COMPILE_PLAN.get()
-    if plan is None:
-        return eager_callable
-    selected = getattr(plan, attribute, None)
-    if not callable(selected):
-        raise RuntimeError(  # noqa: TRY004
-            f"dynamics-tendency AD compile plan has no callable {attribute!r}"
-        )
-    return cast(Callable[..., Any], selected)
-
-
-def _planned_dynamics_tendency_primal(
-    attribute: str,
-    eager_callable: Callable[..., torch.Tensor],
-) -> Callable[..., torch.Tensor]:
-    """Fuse inside the existing ordered AD boundary, preserving its topology."""
-    plan = _DYNAMICS_TENDENCY_AD_COMPILE_PLAN.get()
-    if plan is None or not plan.compiled_primals:
-        return eager_callable
-    selected = getattr(plan, attribute, None)
-    if not callable(selected):
-        raise RuntimeError(  # noqa: TRY004
-            f"dynamics-tendency AD compile plan has no primal callable {attribute!r}"
-        )
-    return cast(Callable[..., torch.Tensor], selected)
-
-
-def resolve_dynamics_tendency_ad_compile_mode(
-    config: Mapping[str, Any],
-    *,
-    device: torch.device | str,
-    experimental: bool = False,
-) -> str:
-    """Resolve one explicit runner-owned dynamics-tendency AD plan and reject mixed modes."""
+def resolve_dynamics_tendency_ad_compile_mode(config: Mapping[str, Any]) -> str:
+    """Validate ``config_dynamics_tendency_ad_compile_plan`` against the compile targets; return the mode."""
     from mpas_pytorch.dynamics.compile_utils import (
-        compile_backend,
         compile_enabled,
         compile_target_kernels,
-        cuda_inductor_policy,
     )
 
     requested = str(config.get("config_dynamics_tendency_ad_compile_plan", "auto"))
@@ -376,12 +267,8 @@ def resolve_dynamics_tendency_ad_compile_mode(
         and targets is not None
         and _DYNAMICS_TENDENCY_WHOLE_STAGE_COMPILE_TARGET in targets
     )
-    device_type = torch.device(device).type
-    # Compile changes the ordered adjoint's floating-point accumulation on CPU.
-    # Keep the implicit policy exact; compiled modes require an explicit runner
-    # request.
     effective = (
-        ("whole_region_aot" if whole_region_selected else "eager")
+        ("whole_region_aot" if whole_region_selected else "native_autograd")
         if requested == "auto"
         else requested
     )
@@ -389,24 +276,6 @@ def resolve_dynamics_tendency_ad_compile_mode(
         raise ValueError(
             "dynamics-tendency whole-region AOTAutograd mode must exactly match the "
             "dynamics_tendency_dyn_tend_whole_stage compile target"
-        )
-    cuda_experiment = (
-        device_type == "cuda"
-        and experimental
-        and compile_backend(dict(config)) == "inductor"
-        and cuda_inductor_policy(dict(config)) == "force"
-        and config.get("config_torch_compile_differentiable_policy") == "experiment"
-        and config.get("config_torch_compile_differentiable_evidence_generation")
-        is True
-    )
-    if (
-        effective in {"compiled_adjoint", "compiled_islands"}
-        and device_type != "cpu"
-        and not cuda_experiment
-    ):
-        raise ValueError(
-            "compiled dynamics-tendency ordered adjoints run on CPU only; "
-            f"device {device_type!r} is not supported"
         )
     return effective
 
@@ -588,10 +457,6 @@ _DYNAMICS_TENDENCY_PAIR_RELATION_FIELDS = (
     "active",
     "active_3d",
     "active_all",
-    "first_transpose_destinations",
-    "first_transpose_valid",
-    "second_transpose_destinations",
-    "second_transpose_valid",
 )
 _DYNAMICS_TENDENCY_SLOT_RELATION_FIELDS = (
     "indices",
@@ -605,8 +470,6 @@ _DYNAMICS_TENDENCY_SLOT_RELATION_FIELDS = (
     "local_indices",
     "local_valid",
     "local_all",
-    "transpose_destinations",
-    "transpose_valid",
 )
 
 
@@ -1078,39 +941,23 @@ def _interior_level_vertical_flux_delta_from_parts(
         return torch.cat(tuple(segments), dim=1)
 
 
-def _dynamics_tendency_tensor_has_forward_tangent(tensor: torch.Tensor) -> bool:
-    try:
-        _primal, tangent = torch.autograd.forward_ad.unpack_dual(tensor)
-    except RuntimeError:
-        return False
-    return tangent is not None
+def _recomputed_in_backward(function: Callable[..., torch.Tensor], *args: Any) -> torch.Tensor:
+    """``function(*args)`` whose intermediates eager reverse mode recomputes in backward instead of saving.
 
-
-def _dynamics_tendency_use_ordered_reverse_vjp(
-    *tensors: torch.Tensor,
-    tangent_tensors: tuple[torch.Tensor, ...] = (),
-) -> bool:
-    """Use output-owned transposes only for ordinary reverse AD.
-
-    A forward tangent on any of ``tensors`` or ``tangent_tensors`` (inputs whose gradient the transpose also
-    returns, such as a parameter scale) selects the plain numeric path.
+    Autograd saves every per-slot gather and product of a stencil; these stencils' saved bytes are larger than
+    their recompute is slow. Non-reentrant ``torch.utils.checkpoint`` keeps only the inputs and reruns the same
+    operations (same values, same gradient bits). Compiled regions and forward mode run ``function`` directly.
     """
-    # Compiled forward graphs never use the reverse-only custom VJPs.  Return
-    # before consulting runner-owned Python policy so Dynamo sees tensor math
-    # rather than a ContextVar access at every ordered stencil site.
-    if _compile_active():
-        return False
-    plan = _DYNAMICS_TENDENCY_AD_COMPILE_PLAN.get()
-    return (
-        (plan is None or plan.ordered_adjoints)
-        and is_grad_mode()
-        and torch.is_grad_enabled()
-        and any(tensor.requires_grad for tensor in tensors)
-        and not any(
-            _dynamics_tendency_tensor_has_forward_tangent(tensor)
-            for tensor in (*tensors, *tangent_tensors)
+    if (
+        torch.is_grad_enabled()
+        and not _compile_active()
+        and any(isinstance(arg, torch.Tensor) and arg.requires_grad for arg in args)
+    ):
+        return cast(
+            torch.Tensor,
+            torch.utils.checkpoint.checkpoint(function, *args, use_reentrant=False),
         )
-    )
+    return function(*args)
 
 
 def _density_tendency_density_section_region(
@@ -1165,160 +1012,6 @@ def _density_tendency_density_section_region(
     return h_divergence, tend_rho, dpdz
 
 
-def _normal_velocity_tendency_edge_neighbor_pv_ordered_numeric(
-    u: torch.Tensor,
-    pv_edge: torch.Tensor,
-    pv_self: torch.Tensor,
-    indices: torch.Tensor,
-    weights: torch.Tensor,
-) -> torch.Tensor:
-    total: torch.Tensor | None = None
-    reuse_private = (
-        not torch.is_grad_enabled()
-        and not _compile_active()
-        and not any(
-            _tensor_carries_autodiff(tensor)
-            for tensor in (u, pv_edge, pv_self, weights)
-        )
-    )
-    batch_size = _slot_gather_batch(u, indices.shape[1]) if _compile_active() else 1
-    for batch_start, batch_stop in _slot_batches(indices.shape[1], batch_size):
-        pv_batch = _gather_slot_batch(pv_edge, indices, batch_start, batch_stop)
-        u_batch = _gather_slot_batch(u, indices, batch_start, batch_stop)
-        for local_slot in range(batch_stop - batch_start):
-            slot = batch_start + local_slot
-            if reuse_private:
-                # The gathers own fresh storage. Reuse it as OpenACC-style private
-                # scratch while retaining the original operation and slot order.
-                work_pv = pv_batch[:, local_slot, :]
-                torch.add(pv_self, work_pv, out=work_pv)
-                work_pv.mul_(0.5)
-                contribution = u_batch[:, local_slot, :]
-                torch.mul(weights[:, slot].unsqueeze(1), contribution, out=contribution)
-                contribution.mul_(work_pv)
-            else:
-                work_pv = 0.5 * (pv_self + pv_batch[:, local_slot, :])
-                contribution = (
-                    weights[:, slot].unsqueeze(1) * u_batch[:, local_slot, :] * work_pv
-                )
-            total = _accumulate_ordered_slot(total, contribution)
-    if total is None:
-        return u.new_zeros((indices.shape[0], u.shape[1]))
-    return total
-
-
-def _normal_velocity_tendency_edge_neighbor_pv_ordered_backward(
-    u: torch.Tensor,
-    pv_edge: torch.Tensor,
-    pv_self: torch.Tensor,
-    grad_output: torch.Tensor,
-    indices: torch.Tensor,
-    valid: torch.Tensor,
-    weights: torch.Tensor,
-    transpose_destinations: torch.Tensor,
-    transpose_valid: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    source_rows = pv_edge.shape[0]
-    if source_rows > u.shape[0] or source_rows > transpose_destinations.shape[0]:
-        raise ValueError(
-            "dynamics-tendency normal-velocity-tendency ordered VJP source-row mismatch: "
-            f"pv_edge={source_rows}, u={u.shape[0]}, "
-            f"transpose={transpose_destinations.shape[0]}"
-        )
-    source_u = u[:source_rows]
-    source_destinations = transpose_destinations[:source_rows]
-    source_valid = transpose_valid[:source_rows]
-    grad_u: torch.Tensor | None = None
-    grad_pv: torch.Tensor | None = None
-    for slot in range(indices.shape[1] - 1, -1, -1):
-        slot_grad_u = torch.zeros_like(source_u)
-        slot_grad_pv = torch.zeros_like(pv_edge)
-        for duplicate in range(source_destinations.shape[2]):
-            destination = source_destinations[:, slot, duplicate]
-            active = source_valid[:, slot, duplicate].unsqueeze(1)
-            gathered_grad = gather_rows(grad_output, destination)
-            gathered_self = gather_rows(pv_self, destination)
-            work_pv = 0.5 * (gathered_self + pv_edge)
-            weight = gather_rows(weights[:, slot], destination).unsqueeze(1)
-            u_part = (gathered_grad * work_pv) * weight
-            pv_part = (gathered_grad * (weight * source_u)) * 0.5
-            slot_grad_u.add_(torch.where(active, u_part, torch.zeros_like(u_part)))
-            slot_grad_pv.add_(torch.where(active, pv_part, torch.zeros_like(pv_part)))
-        grad_u = slot_grad_u if grad_u is None else grad_u + slot_grad_u
-        grad_pv = slot_grad_pv if grad_pv is None else grad_pv + slot_grad_pv
-    if grad_u is None or grad_pv is None:
-        grad_u = torch.zeros_like(source_u)
-        grad_pv = torch.zeros_like(pv_edge)
-    if source_rows < u.shape[0]:
-        grad_u = torch.cat((grad_u, torch.zeros_like(u[source_rows:])), dim=0)
-
-    grad_self: torch.Tensor | None = None
-    for slot in range(indices.shape[1] - 1, -1, -1):
-        neighbor_u = gather_rows(u, indices[:, slot])
-        masked_grad = torch.where(
-            valid[:, slot].unsqueeze(1),
-            grad_output,
-            torch.zeros_like(grad_output),
-        )
-        contribution = (
-            masked_grad * (weights[:, slot].unsqueeze(1) * neighbor_u)
-        ) * 0.5
-        grad_self = contribution if grad_self is None else grad_self + contribution
-    if grad_self is None:
-        grad_self = torch.zeros_like(pv_self)
-    return grad_u, grad_pv, grad_self
-
-
-class _NormalVelocityTendencyEdgeNeighborPVFunction(torch.autograd.Function):
-    @staticmethod
-    def forward(
-        ctx,
-        u: torch.Tensor,
-        pv_edge: torch.Tensor,
-        pv_self: torch.Tensor,
-        indices: torch.Tensor,
-        valid: torch.Tensor,
-        weights: torch.Tensor,
-        transpose_destinations: torch.Tensor,
-        transpose_valid: torch.Tensor,
-    ) -> torch.Tensor:
-        ctx.save_for_backward(
-            u,
-            pv_edge,
-            pv_self,
-            indices,
-            valid,
-            weights,
-            transpose_destinations,
-            transpose_valid,
-        )
-        ctx.backward_callable = _planned_dynamics_tendency_adjoint(
-            "normal_velocity_tendency_edge_neighbor_pv_backward",
-            _normal_velocity_tendency_edge_neighbor_pv_ordered_backward,
-        )
-        primal_callable = _planned_dynamics_tendency_primal(
-            "normal_velocity_tendency_edge_neighbor_pv_forward",
-            _normal_velocity_tendency_edge_neighbor_pv_ordered_numeric,
-        )
-        return primal_callable(u, pv_edge, pv_self, indices, weights)
-
-    @staticmethod
-    def backward(ctx, grad_output: torch.Tensor):
-        saved = ctx.saved_tensors
-        grad_u, grad_pv, grad_self = ctx.backward_callable(
-            saved[0],
-            saved[1],
-            saved[2],
-            grad_output,
-            saved[3],
-            saved[4],
-            saved[5],
-            saved[6],
-            saved[7],
-        )
-        return grad_u, grad_pv, grad_self, None, None, None, None, None
-
-
 def _edge_neighbor_pv_reduction(
     *,
     edge_neighbor_relation: StaticSlotRelation,
@@ -1340,34 +1033,22 @@ def _edge_neighbor_pv_reduction(
     n_levels = u.shape[1]
     if eoe_safe.shape[1] == 0:
         return u.new_zeros((n_edges, n_levels))
-
-    transpose_destinations = _dynamics_tendency_slot_field(
-        edge_neighbor_relation, 11, "transpose_destinations"
-    )
-    transpose_valid = _dynamics_tendency_slot_field(
-        edge_neighbor_relation, 12, "transpose_valid"
-    )
-    if (
-        transpose_destinations is not None
-        and transpose_valid is not None
-        and _dynamics_tendency_use_ordered_reverse_vjp(u, pv_edge, pv_self)
-    ):
-        return cast(
-            torch.Tensor,
-            _NormalVelocityTendencyEdgeNeighborPVFunction.apply(
-                u,
-                pv_edge,
-                pv_self,
-                eoe_safe,
-                eoe_valid,
-                edge_weights,
-                transpose_destinations,
-                transpose_valid,
-            ),
-        )
-
     edge_weights = edge_weights[:, : eoe_safe.shape[1]]
+    return _recomputed_in_backward(
+        _edge_neighbor_pv_reduction_numeric, u, pv_edge, pv_self, eoe_safe, edge_weights
+    )
 
+
+def _edge_neighbor_pv_reduction_numeric(
+    u: torch.Tensor,
+    pv_edge: torch.Tensor,
+    pv_self: torch.Tensor,
+    eoe_safe: torch.Tensor,
+    edge_weights: torch.Tensor,
+) -> torch.Tensor:
+    """The PV edge-neighbor reduction in Fortran slot order (plain tensor path)."""
+    n_edges = eoe_safe.shape[0]
+    n_levels = u.shape[1]
     q: torch.Tensor | None = None
     batch_size = _dynamics_tendency_slot_gather_batch(u, eoe_safe.shape[1])
     if batch_size == 1:
@@ -1427,87 +1108,6 @@ def _edge_neighbor_pv_reduction(
     return q
 
 
-def _normal_velocity_tendency_pair_average_backward(
-    grad_output: torch.Tensor,
-    first_destinations: torch.Tensor,
-    first_valid: torch.Tensor,
-    second_destinations: torch.Tensor,
-    second_valid: torch.Tensor,
-    n_source_rows: int,
-    n_source_levels: int,
-    n_vert_levels: int,
-) -> torch.Tensor:
-    def reduce_side(
-        destinations: torch.Tensor,
-        valid: torch.Tensor,
-    ) -> torch.Tensor:
-        total: torch.Tensor | None = None
-        for duplicate in range(destinations.shape[1]):
-            contribution = 0.5 * gather_rows(grad_output, destinations[:, duplicate])
-            contribution = torch.where(
-                valid[:, duplicate].unsqueeze(1),
-                contribution,
-                torch.zeros_like(contribution),
-            )
-            total = contribution if total is None else total + contribution
-        if total is None:
-            return grad_output.new_zeros(
-                (int(n_source_rows), max(int(n_vert_levels) - 1, 0))
-            )
-        return total
-
-    middle = reduce_side(first_destinations, first_valid) + reduce_side(
-        second_destinations, second_valid
-    )
-    before = middle.new_zeros((int(n_source_rows), 1))
-    after = middle.new_zeros(
-        (int(n_source_rows), int(n_source_levels) - int(n_vert_levels))
-    )
-    return torch.cat((before, middle, after), dim=1)
-
-
-class _NormalVelocityTendencyPairAverageFunction(torch.autograd.Function):
-    @staticmethod
-    def forward(
-        ctx,
-        rw: torch.Tensor,
-        first: torch.Tensor,
-        second: torch.Tensor,
-        first_destinations: torch.Tensor,
-        first_valid: torch.Tensor,
-        second_destinations: torch.Tensor,
-        second_valid: torch.Tensor,
-        n_vert_levels: int,
-    ) -> torch.Tensor:
-        ctx.save_for_backward(
-            first_destinations,
-            first_valid,
-            second_destinations,
-            second_valid,
-        )
-        ctx.n_source_rows = int(rw.shape[0])
-        ctx.n_source_levels = int(rw.shape[1])
-        ctx.n_vert_levels = int(n_vert_levels)
-        return 0.5 * (rw[first, 1:n_vert_levels] + rw[second, 1:n_vert_levels])
-
-    @staticmethod
-    def backward(ctx, grad_output: torch.Tensor):
-        first_destinations, first_valid, second_destinations, second_valid = (
-            ctx.saved_tensors
-        )
-        grad_rw = _normal_velocity_tendency_pair_average_backward(
-            grad_output,
-            first_destinations,
-            first_valid,
-            second_destinations,
-            second_valid,
-            ctx.n_source_rows,
-            ctx.n_source_levels,
-            ctx.n_vert_levels,
-        )
-        return grad_rw, None, None, None, None, None, None, None
-
-
 def _normal_velocity_tendency_vertical_tendency_from_edge_rw(
     u_edge: torch.Tensor,
     edge_rw: torch.Tensor,
@@ -1562,149 +1162,6 @@ def _normal_velocity_tendency_vertical_tendency_from_edge_rw(
     return tend_u_patch
 
 
-def _normal_velocity_tendency_vertical_hard_scalar(
-    u_edge: torch.Tensor,
-    edge_rw: torch.Tensor,
-    grad_output: torch.Tensor,
-    rdzw: torch.Tensor,
-    fzm: torch.Tensor,
-    fzp: torch.Tensor,
-    solve_edge_mask: torch.Tensor,
-    solve_edge_mask_all: bool,
-    n_vert_levels: int,
-    flux_divisor: torch.Tensor | float = 12.0,
-) -> torch.Tensor:
-    middle_rw = edge_rw[:, 1 : n_vert_levels - 2]
-    hard_abs = torch.abs(middle_rw)
-    output = _normal_velocity_tendency_vertical_tendency_from_edge_rw(
-        u_edge,
-        edge_rw,
-        rdzw,
-        fzm,
-        fzp,
-        solve_edge_mask,
-        solve_edge_mask_all,
-        n_vert_levels,
-        hard_abs,
-        flux_divisor=flux_divisor,
-    )
-    return (output * grad_output).sum()
-
-
-_normal_velocity_tendency_vertical_hard_grad = torch.func.grad(
-    _normal_velocity_tendency_vertical_hard_scalar,
-    argnums=(0, 1),
-)
-
-
-def _normal_velocity_tendency_vertical_ordered_backward(
-    u_edge: torch.Tensor,
-    edge_rw: torch.Tensor,
-    grad_output: torch.Tensor,
-    rdzw: torch.Tensor,
-    fzm: torch.Tensor,
-    fzp: torch.Tensor,
-    solve_edge_mask: torch.Tensor,
-    solve_edge_mask_all: bool,
-    n_vert_levels: int,
-    flux_divisor: torch.Tensor | float = 12.0,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Apply the exact hard-primal vertical-transport transpose."""
-    return cast(
-        tuple[torch.Tensor, torch.Tensor],
-        _normal_velocity_tendency_vertical_hard_grad(
-            u_edge,
-            edge_rw,
-            grad_output,
-            rdzw,
-            fzm,
-            fzp,
-            solve_edge_mask,
-            solve_edge_mask_all,
-            n_vert_levels,
-            flux_divisor,
-        ),
-    )
-
-
-class _NormalVelocityTendencyVerticalTendencyFunction(torch.autograd.Function):
-    @staticmethod
-    def forward(
-        ctx,
-        u_edge: torch.Tensor,
-        edge_rw: torch.Tensor,
-        rdzw: torch.Tensor,
-        fzm: torch.Tensor,
-        fzp: torch.Tensor,
-        solve_edge_mask: torch.Tensor,
-        solve_edge_mask_all: bool,
-        n_vert_levels: int,
-        flux_divisor: torch.Tensor | float = 12.0,
-    ) -> torch.Tensor:
-        saved = (
-            u_edge,
-            edge_rw,
-            rdzw,
-            fzm,
-            fzp,
-            solve_edge_mask,
-        )
-        # Keep the same division on both sides of the existing AD boundary.
-        # Saving a tensor (rather than a Python attribute) also makes mutation
-        # between primal and transpose fail through autograd's version guard.
-        ctx.tensor_flux_divisor = isinstance(flux_divisor, torch.Tensor)
-        if isinstance(flux_divisor, torch.Tensor):
-            _validate_flux_divisor(flux_divisor)
-            if (
-                flux_divisor.dtype != u_edge.dtype
-                or flux_divisor.device != u_edge.device
-            ):
-                raise ValueError(
-                    "vertical-transport divisor must match input dtype/device"
-                )
-            ctx.save_for_backward(*saved, flux_divisor)
-        else:
-            ctx.save_for_backward(*saved)
-            ctx.scalar_flux_divisor = flux_divisor
-        ctx.solve_edge_mask_all = bool(solve_edge_mask_all)
-        ctx.n_vert_levels = int(n_vert_levels)
-        ctx.backward_callable = _planned_dynamics_tendency_adjoint(
-            "normal_velocity_tendency_vertical_backward",
-            _normal_velocity_tendency_vertical_ordered_backward,
-        )
-        return _normal_velocity_tendency_vertical_tendency_from_edge_rw(
-            u_edge,
-            edge_rw,
-            rdzw,
-            fzm,
-            fzp,
-            solve_edge_mask,
-            bool(solve_edge_mask_all),
-            int(n_vert_levels),
-            flux_divisor=flux_divisor,
-        )
-
-    @staticmethod
-    def backward(ctx, grad_output: torch.Tensor):
-        saved = ctx.saved_tensors
-        u_edge, edge_rw, rdzw, fzm, fzp, solve_edge_mask = saved[:6]
-        flux_divisor = saved[6] if ctx.tensor_flux_divisor else ctx.scalar_flux_divisor
-        grad_u, grad_rw = ctx.backward_callable(
-            u_edge,
-            edge_rw,
-            grad_output,
-            rdzw,
-            fzm,
-            fzp,
-            solve_edge_mask,
-            ctx.solve_edge_mask_all,
-            ctx.n_vert_levels,
-            flux_divisor,
-        )
-        # Direct callers may omit flux_divisor (eight arguments): one None per remaining input.
-        return grad_u, grad_rw, *(None for _ in ctx.needs_input_grad[2:])
-
-
 def _normal_velocity_tendency_vertical_tendency_region(
     *,
     edge_cell_relation: StaticPairRelation,
@@ -1718,54 +1175,39 @@ def _normal_velocity_tendency_vertical_tendency_region(
     n_vert_levels: int,
     flux_divisor: torch.Tensor | float = 12.0,
 ) -> torch.Tensor:
-    """Compute the normal-velocity-tendency vertical transport tendency without the rest of normal-velocity-tendency."""
+    """Compute only the vertical transport part of the normal-velocity tendency."""
     edge_c1 = _dynamics_tendency_pair_field(edge_cell_relation, 0, "first")
     edge_c2 = _dynamics_tendency_pair_field(edge_cell_relation, 1, "second")
-    first_destinations = _dynamics_tendency_pair_field(
-        edge_cell_relation, 14, "first_transpose_destinations"
+    return _recomputed_in_backward(
+        _normal_velocity_tendency_vertical_tendency_numeric,
+        u_edge,
+        rw,
+        edge_c1,
+        edge_c2,
+        rdzw,
+        fzm,
+        fzp,
+        solve_edge_mask,
+        solve_edge_mask_all,
+        n_vert_levels,
+        flux_divisor,
     )
-    first_valid = _dynamics_tendency_pair_field(
-        edge_cell_relation, 15, "first_transpose_valid"
-    )
-    second_destinations = _dynamics_tendency_pair_field(
-        edge_cell_relation, 16, "second_transpose_destinations"
-    )
-    second_valid = _dynamics_tendency_pair_field(
-        edge_cell_relation, 17, "second_transpose_valid"
-    )
-    use_ordered_vjp = (
-        first_destinations is not None
-        and first_valid is not None
-        and second_destinations is not None
-        and second_valid is not None
-        and _dynamics_tendency_use_ordered_reverse_vjp(u_edge, rw)
-    )
-    if use_ordered_vjp:
-        edge_rw = _NormalVelocityTendencyPairAverageFunction.apply(
-            rw,
-            edge_c1,
-            edge_c2,
-            first_destinations,
-            first_valid,
-            second_destinations,
-            second_valid,
-            n_vert_levels,
-        )
-        return cast(
-            torch.Tensor,
-            _NormalVelocityTendencyVerticalTendencyFunction.apply(
-                u_edge,
-                edge_rw,
-                rdzw,
-                fzm,
-                fzp,
-                solve_edge_mask,
-                solve_edge_mask_all,
-                n_vert_levels,
-                flux_divisor,
-            ),
-        )
 
+
+def _normal_velocity_tendency_vertical_tendency_numeric(
+    u_edge: torch.Tensor,
+    rw: torch.Tensor,
+    edge_c1: torch.Tensor,
+    edge_c2: torch.Tensor,
+    rdzw: torch.Tensor,
+    fzm: torch.Tensor,
+    fzp: torch.Tensor,
+    solve_edge_mask: torch.Tensor,
+    solve_edge_mask_all: bool,
+    n_vert_levels: int,
+    flux_divisor: torch.Tensor | float,
+) -> torch.Tensor:
+    """The normal-velocity vertical transport from the edge average of ``rw`` (plain tensor path)."""
     rw_levels = rw[:, 1:n_vert_levels]
     edge_rw = 0.5 * (gather_rows(rw_levels, edge_c1) + gather_rows(rw_levels, edge_c2))
     return _normal_velocity_tendency_vertical_tendency_from_edge_rw(
@@ -2040,11 +1482,11 @@ def _normal_velocity_tendency_base_normal_velocity_tendency(
     edge_neighbor_pv_reducer=None,
     flux_divisor: torch.Tensor | float = 12.0,
 ) -> torch.Tensor:
-    """Compute dynamics-tendency normal-velocity-tendency base normal-velocity tendency in one PyTorch region."""
+    """Compute the base normal-velocity tendency in one PyTorch region."""
     edge_weights = _dynamics_tendency_slot_field(edge_neighbor_relation, 3, "weights")
     if edge_weights is None:
         raise ValueError(
-            "dynamics-tendency normal-velocity-tendency base tendency requires edge-neighbor weights"
+            "normal-velocity base tendency requires edge-neighbor weights"
         )
     if vertical_tendency_patch is None:
         tend_u_patch = _normal_velocity_tendency_vertical_tendency_region(
@@ -2366,12 +1808,12 @@ def _normal_velocity_mixing_u_vertical_mix_update_region(
     v_mom_eddy_visc2: float,
     n_vert_levels: int,
 ) -> torch.Tensor:
-    """Apply dynamics-tendency normal-velocity-mixing vertical u-mixing on active solve-edge columns."""
+    """Apply vertical u-mixing on active solve-edge columns."""
     if n_vert_levels <= 2:
         return tend_u_euler_solve_inner[:, 0:0]
     if zgrid_cell1 is None or zgrid_cell2 is None:
         raise ValueError(
-            "dynamics-tendency normal-velocity-mixing vertical mixing requires both edge-cell heights"
+            "normal-velocity vertical mixing requires both edge-cell heights"
         )
 
     z1 = 0.5 * (
@@ -2540,7 +1982,7 @@ def _normal_velocity_mixing_u_mixing_section_region(
     if include_vertical_mix:
         if u_mix_solve is None or rho_edge_solve_patch is None:
             raise ValueError(
-                "dynamics-tendency normal-velocity-mixing vertical mixing requires velocity and density"
+                "normal-velocity vertical mixing requires velocity and density"
             )
         mix_patch = _normal_velocity_mixing_u_vertical_mix_update_region(
             u_mix_solve=u_mix_solve,
@@ -2782,10 +2224,10 @@ def _normal_velocity_tendency_normal_velocity_section_region(
     edge_neighbor_pv_reducer=None,
     flux_divisor: torch.Tensor | float = 12.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute the full dynamics-tendency normal-velocity-tendency normal-velocity section as one PyTorch region."""
+    """Compute the full normal-velocity tendency section as one PyTorch region."""
     if _dynamics_tendency_slot_field(edge_neighbor_relation, 3, "weights") is None:
         raise ValueError(
-            "dynamics-tendency normal-velocity-tendency normal-velocity section requires edge-neighbor weights"
+            "normal-velocity tendency section requires edge-neighbor weights"
         )
     if base_tendency_patch is None:
         base_tendency_patch = _normal_velocity_tendency_base_normal_velocity_tendency(
@@ -3142,18 +2584,6 @@ def _edge_advective_cell_tendency(
         6,
         "valid_all_by_slot",
     )
-    adv_destinations = _dynamics_tendency_slot_field(
-        edge_adv_cell_relation, 11, "transpose_destinations"
-    )
-    adv_transpose_valid = _dynamics_tendency_slot_field(
-        edge_adv_cell_relation, 12, "transpose_valid"
-    )
-    local_destinations = _dynamics_tendency_slot_field(
-        local_edge_relation, 11, "transpose_destinations"
-    )
-    local_transpose_valid = _dynamics_tendency_slot_field(
-        local_edge_relation, 12, "transpose_valid"
-    )
     if safe_adv_cells is None or adv_coef is None or adv_coef_3rd is None:
         raise ValueError(
             "dynamics-tendency edge advection requires an advection-cell relation"
@@ -3168,50 +2598,10 @@ def _edge_advective_cell_tendency(
         local_valid = torch.ones_like(local_indices, dtype=torch.bool)
 
     field_levels = field[:, field_start:field_stop]
-    # A tangent carried by the scale alone selects the plain numeric path (forward mode).
-    ordered_reverse = _dynamics_tendency_use_ordered_reverse_vjp(
-        field_levels,
-        ru_edge,
-        tangent_tensors=() if coef_3rd_scale is None else (coef_3rd_scale,),
-    )
-    if ordered_reverse:
-        if any(
-            value is None
-            for value in (
-                adv_destinations,
-                adv_transpose_valid,
-                local_destinations,
-                local_transpose_valid,
-            )
-        ):
-            raise ValueError(
-                "dynamics-tendency vertical-velocity-horizontal-advection/theta-horizontal-advection differentiable execution requires plan-owned ordered "
-                "transpose metadata for both advection and local-edge relations"
-            )
-        return cast(
-            torch.Tensor,
-            _EdgeAdvectiveCellTendencyFunction.apply(
-                field_levels,
-                ru_edge,
-                safe_adv_cells,
-                adv_valid,
-                adv_coef,
-                adv_coef_3rd,
-                local_indices,
-                local_valid,
-                local_sign,
-                adv_destinations,
-                adv_transpose_valid,
-                local_destinations,
-                local_transpose_valid,
-                adv_valid_all_by_slot,
-                local_valid_all_by_slot,
-                coef_3rd_scale,
-            ),
-        )
     if coef_3rd_scale is not None:
         adv_coef_3rd = adv_coef_3rd * coef_3rd_scale
-    return _edge_advective_cell_tendency_ordered_from_sign_numeric(
+    return _recomputed_in_backward(
+        _edge_advective_cell_tendency_ordered_from_sign_numeric,
         field_levels,
         ru_edge,
         sign_ru,
@@ -3383,312 +2773,6 @@ def _edge_advective_cell_sum_ordered_numeric(
     return total
 
 
-def _edge_advective_cell_tendency_ordered_numeric(
-    field_levels: torch.Tensor,
-    ru_edge: torch.Tensor,
-    adv_indices: torch.Tensor,
-    adv_valid: torch.Tensor,
-    adv_coef: torch.Tensor,
-    adv_coef_3rd: torch.Tensor,
-    local_indices: torch.Tensor,
-    local_valid: torch.Tensor,
-    local_sign: torch.Tensor,
-    adv_valid_all_by_slot: tuple[bool, ...] | None = None,
-    local_valid_all_by_slot: tuple[bool, ...] | None = None,
-) -> torch.Tensor:
-    """Derive the smooth upwind sign and invoke the shared ordered primal."""
-    return _edge_advective_cell_tendency_ordered_from_sign_numeric(
-        field_levels,
-        ru_edge,
-        fct_sign_pm(ru_edge),
-        adv_indices,
-        adv_valid,
-        adv_coef,
-        adv_coef_3rd,
-        local_indices,
-        local_valid,
-        local_sign,
-        adv_valid_all_by_slot,
-        local_valid_all_by_slot,
-    )
-
-
-def _edge_advective_cell_tendency_ordered_backward(
-    field_levels: torch.Tensor,
-    ru_edge: torch.Tensor,
-    grad_output: torch.Tensor,
-    adv_indices: torch.Tensor,
-    adv_valid: torch.Tensor,
-    adv_coef: torch.Tensor,
-    adv_coef_3rd: torch.Tensor,
-    local_indices: torch.Tensor,
-    local_valid: torch.Tensor,
-    local_sign: torch.Tensor,
-    adv_destinations: torch.Tensor,
-    adv_transpose_valid: torch.Tensor,
-    local_destinations: torch.Tensor,
-    local_transpose_valid: torch.Tensor,
-    adv_valid_all_by_slot: tuple[bool, ...] | None = None,
-    adv_coef_3rd_base: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-    """Output-owned transpose for the ordered vertical-velocity-horizontal-advection/theta-horizontal-advection edge-advection stencil.
-
-    ``adv_coef_3rd`` is the coefficient the forward used. With ``adv_coef_3rd_base`` (the coefficient before a
-    config_coef_3rd_order scale s, ``adv_coef_3rd = adv_coef_3rd_base * s``) the third output is the gradient of
-    s, the sum of grad_adv3 * adv_coef_3rd_base; otherwise it is None.
-    """
-    sign_ru = torch.where(
-        ru_edge >= 0.0, torch.ones_like(ru_edge), -torch.ones_like(ru_edge)
-    )
-    flux_sum: torch.Tensor | None = None
-    for slot in range(adv_indices.shape[1]):
-        field_slot = gather_rows(field_levels, adv_indices[:, slot])
-        weight = adv_coef[:, slot].unsqueeze(1) + sign_ru * adv_coef_3rd[
-            :, slot
-        ].unsqueeze(1)
-        contribution = weight * field_slot
-        valid_all = adv_valid_all_by_slot is not None and adv_valid_all_by_slot[slot]
-        if not valid_all:
-            contribution = contribution.masked_fill(
-                ~adv_valid[:, slot].unsqueeze(1), 0.0
-            )
-        flux_sum = _accumulate_ordered_slot(flux_sum, contribution)
-    if flux_sum is None:
-        flux_sum = field_levels.new_zeros(ru_edge.shape)
-
-    grad_flux: torch.Tensor | None = None
-    grad_ru_direct: torch.Tensor | None = None
-    for slot in range(local_indices.shape[1] - 1, -1, -1):
-        slot_grad_flux = torch.zeros_like(ru_edge)
-        slot_grad_ru = torch.zeros_like(ru_edge)
-        for duplicate in range(local_destinations.shape[2]):
-            destination = local_destinations[:, slot, duplicate]
-            active = local_transpose_valid[:, slot, duplicate].unsqueeze(1)
-            gathered_grad = gather_rows(grad_output, destination)
-            gathered_sign = gather_rows(local_sign[:, slot], destination).unsqueeze(1)
-            grad_edge_flux = (-gathered_grad) * gathered_sign
-            flux_part = grad_edge_flux * ru_edge
-            ru_part = grad_edge_flux * flux_sum
-            slot_grad_flux = slot_grad_flux + flux_part.masked_fill(~active, 0.0)
-            slot_grad_ru = slot_grad_ru + ru_part.masked_fill(~active, 0.0)
-        grad_flux = _accumulate_ordered_slot(grad_flux, slot_grad_flux)
-        grad_ru_direct = _accumulate_ordered_slot(grad_ru_direct, slot_grad_ru)
-    if grad_flux is None or grad_ru_direct is None:
-        grad_flux = torch.zeros_like(ru_edge)
-        grad_ru_direct = torch.zeros_like(ru_edge)
-
-    grad_field: torch.Tensor | None = None
-    for slot in range(adv_indices.shape[1] - 1, -1, -1):
-        slot_grad_field = torch.zeros_like(field_levels)
-        for duplicate in range(adv_destinations.shape[2]):
-            destination = adv_destinations[:, slot, duplicate]
-            active = adv_transpose_valid[:, slot, duplicate].unsqueeze(1)
-            gathered_grad = gather_rows(grad_flux, destination)
-            gathered_weight = gather_rows(adv_coef[:, slot], destination).unsqueeze(
-                1
-            ) + gather_rows(sign_ru * adv_coef_3rd[:, slot].unsqueeze(1), destination)
-            contribution = gathered_grad * gathered_weight
-            slot_grad_field = slot_grad_field + contribution.masked_fill(~active, 0.0)
-        grad_field = _accumulate_ordered_slot(grad_field, slot_grad_field)
-
-    if grad_field is None:
-        grad_field = torch.zeros_like(field_levels)
-
-    # grad_adv3[e, slot] = sum_k valid * grad_flux * sign_ru * field[adv_indices[e, slot], k]; the scale's
-    # gradient sums it against the unscaled coefficients.
-    grad_scale: torch.Tensor | None = None
-    if adv_coef_3rd_base is not None:
-        for slot in range(adv_indices.shape[1]):
-            field_slot = gather_rows(field_levels, adv_indices[:, slot])
-            slot_term = grad_flux * sign_ru * field_slot
-            valid_all = (
-                adv_valid_all_by_slot is not None and adv_valid_all_by_slot[slot]
-            )
-            if not valid_all:
-                slot_term = slot_term.masked_fill(~adv_valid[:, slot].unsqueeze(1), 0.0)
-            slot_grad = (slot_term.sum(dim=1) * adv_coef_3rd_base[:, slot]).sum()
-            grad_scale = slot_grad if grad_scale is None else grad_scale + slot_grad
-        if grad_scale is None:
-            grad_scale = adv_coef_3rd_base.new_zeros(())
-
-    # ``sign(ru_edge)`` is locally constant away from its switch at zero, so
-    # the exact smooth-region contribution through the sign selector is zero.
-    grad_ru = grad_ru_direct
-    return grad_field, grad_ru, grad_scale
-
-
-# Position of adv_coef_3rd_scale among the inputs of _EdgeAdvectiveCellTendencyFunction.forward.
-_EDGE_ADVECTIVE_SCALE_INPUT = 15
-
-
-class _EdgeAdvectiveCellTendencyFunction(torch.autograd.Function):
-    @staticmethod
-    def forward(
-        ctx,
-        field_levels: torch.Tensor,
-        ru_edge: torch.Tensor,
-        adv_indices: torch.Tensor,
-        adv_valid: torch.Tensor,
-        adv_coef: torch.Tensor,
-        adv_coef_3rd: torch.Tensor,
-        local_indices: torch.Tensor,
-        local_valid: torch.Tensor,
-        local_sign: torch.Tensor,
-        adv_destinations: torch.Tensor,
-        adv_transpose_valid: torch.Tensor,
-        local_destinations: torch.Tensor,
-        local_transpose_valid: torch.Tensor,
-        adv_valid_all_by_slot: tuple[bool, ...] | None,
-        local_valid_all_by_slot: tuple[bool, ...] | None,
-        adv_coef_3rd_scale: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        # config_coef_3rd_order scale s (0-d tensor or None): the stencil uses adv_coef_3rd * s, and the backward
-        # returns the gradient of s (input _EDGE_ADVECTIVE_SCALE_INPUT) from the unscaled coefficients.
-        adv_coef_3rd_base = adv_coef_3rd
-        if adv_coef_3rd_scale is not None:
-            adv_coef_3rd = adv_coef_3rd * adv_coef_3rd_scale
-        ctx.save_for_backward(
-            field_levels,
-            ru_edge,
-            adv_indices,
-            adv_valid,
-            adv_coef,
-            adv_coef_3rd,
-            local_indices,
-            local_valid,
-            local_sign,
-            adv_destinations,
-            adv_transpose_valid,
-            local_destinations,
-            local_transpose_valid,
-            adv_coef_3rd_base if adv_coef_3rd_scale is not None else None,
-        )
-        ctx.adv_valid_all_by_slot = adv_valid_all_by_slot
-        ctx.backward_callable = _planned_dynamics_tendency_adjoint(
-            "edge_advective_cell_tendency_backward",
-            _edge_advective_cell_tendency_ordered_backward,
-        )
-        primal_callable = _planned_dynamics_tendency_primal(
-            "edge_advective_cell_tendency_forward",
-            _edge_advective_cell_tendency_ordered_numeric,
-        )
-        return primal_callable(
-            field_levels,
-            ru_edge,
-            adv_indices,
-            adv_valid,
-            adv_coef,
-            adv_coef_3rd,
-            local_indices,
-            local_valid,
-            local_sign,
-            adv_valid_all_by_slot,
-            local_valid_all_by_slot,
-        )
-
-    @staticmethod
-    def backward(ctx, grad_output: torch.Tensor):
-        field_levels, ru_edge, *stencil, unscaled_coef_3rd = ctx.saved_tensors
-        scale_needs_grad = ctx.needs_input_grad[_EDGE_ADVECTIVE_SCALE_INPUT]
-        grad_field, grad_ru, grad_scale = ctx.backward_callable(
-            field_levels,
-            ru_edge,
-            grad_output,
-            *stencil,
-            ctx.adv_valid_all_by_slot,
-            unscaled_coef_3rd if scale_needs_grad else None,
-        )
-        # No gradient for the inputs between ru_edge and the scale (stencil tensors and slot hints).
-        return grad_field, grad_ru, *(None,) * (_EDGE_ADVECTIVE_SCALE_INPUT - 2), grad_scale
-
-
-def build_dynamics_tendency_ad_compile_plan(
-    *,
-    mode: str,
-    device: torch.device | str,
-    compile_mode: str = "default",
-    compile_backend: str = "inductor",
-    experimental_cuda: bool = False,
-) -> DynamicsTendencyADCompilePlan:
-    """Build the immutable eager/compiled-adjoint/AOTAutograd dynamics-tendency policy.
-
-    Compiled adjoints are explicit experiments, not the automatic policy. CUDA
-    requires the independently selected experimental admission at the entrypoint.
-    Whole-region AOTAutograd is selected by the outer dynamics-tendency compile target and
-    does not compile these custom transposes separately.
-    """
-    normalized = str(mode).strip().lower().replace("-", "_")
-    if normalized not in _DYNAMICS_TENDENCY_AD_COMPILE_MODES:
-        allowed = ", ".join(sorted(_DYNAMICS_TENDENCY_AD_COMPILE_MODES))
-        raise ValueError(
-            f"unknown dynamics-tendency AD compile mode {mode!r}; allowed: {allowed}"
-        )
-    device_type = torch.device(device).type
-    if (
-        normalized in {"compiled_adjoint", "compiled_islands"}
-        and device_type != "cpu"
-        and not (device_type == "cuda" and experimental_cuda)
-    ):
-        raise ValueError(
-            "compiled dynamics-tendency ordered adjoints run on CPU only; "
-            f"device {device_type!r} is not supported"
-        )
-
-    callables: dict[str, Callable[..., Any]] = {
-        "normal_velocity_tendency_edge_neighbor_pv_backward": _normal_velocity_tendency_edge_neighbor_pv_ordered_backward,
-        "normal_velocity_tendency_vertical_backward": _normal_velocity_tendency_vertical_ordered_backward,
-        "edge_advective_cell_tendency_backward": (
-            _edge_advective_cell_tendency_ordered_backward
-        ),
-    }
-    if normalized == "compiled_islands":
-        callables.update(
-            normal_velocity_tendency_edge_neighbor_pv_forward=_normal_velocity_tendency_edge_neighbor_pv_ordered_numeric,
-            edge_advective_cell_tendency_forward=_edge_advective_cell_tendency_ordered_numeric,
-        )
-    if normalized in {"compiled_adjoint", "compiled_islands"}:
-        from mpas_pytorch.dynamics.compile_utils import maybe_compile_kernel
-
-        for attribute, fn in tuple(callables.items()):
-            role = "primal" if attribute.endswith("_forward") else "adjoint"
-            callables[attribute] = maybe_compile_kernel(
-                f"dynamics_tendency_{role}_{attribute}",
-                fn,
-                enabled=True,
-                mode=str(compile_mode),
-                backend=str(compile_backend),
-                specialization_key=(
-                    "dynamics_tendency_ad_compile_plan",
-                    attribute,
-                    device_type,
-                ),
-                allow_reverse_autodiff=True,
-            )
-
-    return DynamicsTendencyADCompilePlan(
-        mode=normalized,
-        experimental_cuda=bool(device_type == "cuda" and experimental_cuda),
-        device_type=device_type,
-        compile_mode=str(compile_mode),
-        compile_backend=str(compile_backend),
-        normal_velocity_tendency_edge_neighbor_pv_backward=callables[
-            "normal_velocity_tendency_edge_neighbor_pv_backward"
-        ],
-        normal_velocity_tendency_vertical_backward=callables[
-            "normal_velocity_tendency_vertical_backward"
-        ],
-        edge_advective_cell_tendency_backward=callables[
-            "edge_advective_cell_tendency_backward"
-        ],
-        normal_velocity_tendency_edge_neighbor_pv_forward=callables.get(
-            "normal_velocity_tendency_edge_neighbor_pv_forward"
-        ),
-        edge_advective_cell_tendency_forward=callables.get(
-            "edge_advective_cell_tendency_forward"
-        ),
-    )
-
-
 def _cell_owned_edge_advective_cell_tendency(
     *,
     field: torch.Tensor,
@@ -3700,11 +2784,11 @@ def _cell_owned_edge_advective_cell_tendency(
     sign_ru: torch.Tensor,
     coef_3rd_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Cell-owned form of the vertical-velocity-horizontal-advection/theta-horizontal-advection advective cell tendency.
+    """A/B-only cell-owned form of the vertical-velocity-horizontal-advection/theta-horizontal-advection advective cell tendency.
 
     This deliberately trades redundant per-cell edge-flux work for avoiding the
-    global edge-owned ``edge_flux_sum`` tensor. It is not the default path; it
-    serves only CUDA comparison runs.
+    global edge-owned ``edge_flux_sum`` tensor. It is not the default path; it is
+    wired only for controlled CUDA A/B runs.
     """
     safe_adv_cells = _dynamics_tendency_slot_field(edge_adv_cell_relation, 0, "indices")
     adv_coef = _dynamics_tendency_slot_field(edge_adv_cell_relation, 4, "coefficients")
@@ -3773,7 +2857,7 @@ def _vertical_velocity_horizontal_advection_w_advective_cell_tendency_region(
     cell_owned_vertical_velocity_horizontal_advection_theta_horizontal_advection_ab: bool = False,
     coef_3rd_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Compute dynamics-tendency vertical-velocity-horizontal-advection horizontal w-advection as one PyTorch regional helper."""
+    """Compute horizontal w-advection as one PyTorch regional helper."""
     ru_edge = (
         fzm[1:n_vert_levels].view(1, -1) * ru_solve[:, 1:n_vert_levels]
         + fzp[1:n_vert_levels].view(1, -1) * ru_solve[:, 0 : n_vert_levels - 1]
@@ -3821,7 +2905,7 @@ def _vertical_velocity_horizontal_advection_w_hadv_section_region(
     cell_owned_vertical_velocity_horizontal_advection_theta_horizontal_advection_ab: bool = False,
     coef_3rd_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Compute dynamics-tendency vertical-velocity-horizontal-advection horizontal w-advection and optional curvature as one region."""
+    """Compute horizontal w-advection and optional curvature as one region."""
     tend_w_patch = _vertical_velocity_horizontal_advection_w_advective_cell_tendency_region(
         w=w,
         ru_solve=ru_solve,
@@ -3921,7 +3005,7 @@ def _theta_horizontal_advection_theta_advective_cell_tendency_region(
     cell_owned_vertical_velocity_horizontal_advection_theta_horizontal_advection_ab: bool = False,
     coef_3rd_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Compute dynamics-tendency theta-horizontal-advection horizontal theta advection as one PyTorch regional helper."""
+    """Compute horizontal theta advection as one PyTorch regional helper."""
     ru_edge = ru_solve[:, :n_vert_levels]
     sign_ru = fct_sign_pm(ru_edge)
     if cell_owned_vertical_velocity_horizontal_advection_theta_horizontal_advection_ab:
@@ -3963,7 +3047,7 @@ def _theta_horizontal_advection_theta_hadv_section_region(
     cell_owned_vertical_velocity_horizontal_advection_theta_horizontal_advection_ab: bool = False,
     coef_3rd_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Compute dynamics-tendency theta-horizontal-advection horizontal theta advection and RK perturbation flux."""
+    """Compute horizontal theta advection and the RK perturbation flux."""
     tend_theta_patch = _theta_horizontal_advection_theta_advective_cell_tendency_region(
         theta_m=theta_m,
         ru_solve=ru_solve,
@@ -4033,7 +3117,7 @@ def _vertical_velocity_vertical_transport_w_vertical_flux_delta_region(
     last_flux: torch.Tensor | None = None,
     flux_divisor: torch.Tensor | float = 12.0,
 ) -> torch.Tensor:
-    """Compute dynamics-tendency vertical-velocity-vertical-transport vertical w-flux divergence on solve-cell rows."""
+    """Compute the vertical w-flux divergence on solve-cell rows."""
     n_solve_cells = w_solve.shape[0]
     if n_vert_levels > 1:
         if first_flux is None or (n_vert_levels > 2 and last_flux is None):
@@ -4078,7 +3162,7 @@ def _vertical_velocity_vertical_transport_w_vertical_boundary_fluxes_region(
     rw_solve: torch.Tensor,
     n_vert_levels: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute only the vertical-velocity-vertical-transport vertical boundary fluxes with no interior reassociation."""
+    """Compute only the vertical w-transport boundary fluxes with no interior reassociation."""
     n_solve_cells = w_solve.shape[0]
     if n_vert_levels <= 1:
         zeros = w_solve.new_zeros((n_solve_cells,))
@@ -4183,7 +3267,7 @@ def _vertical_velocity_vertical_transport_w_vertical_section_region(
     v_mom_eddy_visc2: float,
     flux_divisor: torch.Tensor | float = 12.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute dynamics-tendency vertical-velocity-vertical-transport w vertical tendency/finalization as one numeric region."""
+    """Compute the vertical w tendency and finalization as one numeric region."""
     wdwz_delta = _vertical_velocity_vertical_transport_w_vertical_flux_delta_region(
         w_solve=w_solve,
         rw_solve=rw_solve,
@@ -4327,7 +3411,7 @@ def _theta_vertical_advection_diabatic_theta_vertical_flux_delta_region(
     flux_divisor: torch.Tensor | float = 12.0,
     coef_3rd_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Compute dynamics-tendency theta-vertical-advection-diabatic vertical theta-flux divergence on solve-cell rows."""
+    """Compute the vertical theta-flux divergence on solve-cell rows."""
     if n_vert_levels > 1:
         if first_flux is None or (n_vert_levels > 2 and last_flux is None):
             first_flux, last_flux = (
@@ -4390,7 +3474,7 @@ def _theta_vertical_advection_diabatic_theta_vertical_boundary_fluxes_region(
     fzp: torch.Tensor,
     n_vert_levels: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute only the theta-vertical-advection-diabatic vertical boundary fluxes with no interior reassociation."""
+    """Compute only the vertical theta-transport boundary fluxes with no interior reassociation."""
     n_solve_cells = theta_m_solve.shape[0]
     if n_vert_levels <= 1:
         zeros = theta_m_solve.new_zeros((n_solve_cells,))
@@ -4424,7 +3508,7 @@ def _theta_vertical_advection_diabatic_theta_pointwise_update_region(
     rdzw: torch.Tensor,
     n_vert_levels: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Apply dynamics-tendency theta-vertical-advection-diabatic pointwise theta update from a precomputed flux delta."""
+    """Apply the pointwise theta update of vertical advection from a precomputed flux delta."""
     tend_theta_base = (
         tend_theta_solve * inv_area_cell_solve.unsqueeze(1) - rdzw[:] * wdtz_delta
     )
@@ -4452,7 +3536,7 @@ def _theta_vertical_advection_diabatic_theta_vertical_section_region(
     flux_divisor: torch.Tensor | float = 12.0,
     coef_3rd_scale: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute dynamics-tendency theta-vertical-advection-diabatic theta vertical tendency and diagnostic as one region."""
+    """Compute the vertical theta tendency and diagnostic as one region."""
     wdtz_delta = _theta_vertical_advection_diabatic_theta_vertical_flux_delta_region(
         theta_m_solve=theta_m_solve,
         theta_m_save_solve=theta_m_save_solve,
@@ -4488,7 +3572,7 @@ def _theta_vertical_mixing_theta_vertical_mix_update_region(
     prandtl_inv: float,
     n_vert_levels: int,
 ) -> torch.Tensor:
-    """Apply dynamics-tendency theta-vertical-mixing vertical theta-mixing on active solve-cell columns."""
+    """Apply vertical theta-mixing on active solve-cell columns."""
     if n_vert_levels <= 2:
         return tend_theta_euler_solve_inner[:, 0:0]
 
@@ -4547,7 +3631,7 @@ def _theta_vertical_mixing_theta_finalization_theta_final_section_region(
     prandtl_inv: float,
     n_vert_levels: int,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Apply optional theta-vertical-mixing mixing and complete the theta-finalization theta tendency."""
+    """Apply optional vertical theta mixing and complete the theta tendency."""
     if apply_vertical_mix:
         if tend_theta_euler_cell_patch is None:
             tend_theta_euler_cell_patch = tend_theta_euler_cell_base
@@ -4558,7 +3642,7 @@ def _theta_vertical_mixing_theta_finalization_theta_final_section_region(
             or zgrid_solve is None
         ):
             raise ValueError(
-                "dynamics-tendency theta-vertical-mixing vertical mixing requires complete cell fields"
+                "theta vertical mixing requires complete cell fields"
             )
         theta_mix_patch = _theta_vertical_mixing_theta_vertical_mix_update_region(
             theta_work_solve=theta_work_solve,
@@ -4650,7 +3734,7 @@ def _theta_horizontal_advection_theta_finalization_theta_tendency_region(
     flux_divisor: torch.Tensor | float = 12.0,
     coef_3rd_scale: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
-    """Fuse the contiguous theta-horizontal-advection-theta-finalization theta chain around its three live outputs."""
+    """Fuse the contiguous theta chain from horizontal advection to finalization around its three live outputs."""
     tend_theta_solve = _theta_horizontal_advection_theta_hadv_owned_section_region(
         theta_m=theta_m,
         ru=ru,
@@ -4677,7 +3761,7 @@ def _theta_horizontal_advection_theta_finalization_theta_tendency_region(
             or pr_scale is None
         ):
             raise ValueError(
-                "theta-horizontal-advection-theta-finalization horizontal mixing requires its static relations and weights"
+                "theta horizontal mixing requires its static relations and weights"
             )
         tend_theta_euler_cell_patch = (
             _theta_horizontal_mixing_theta_horizontal_mix_section_region(
@@ -5106,7 +4190,7 @@ def _vertical_velocity_horizontal_mixing_w_horizontal_mix_section_region(
     mesh_scaling_del2: torch.Tensor | None = None,
     mesh_scaling_del2_slots: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Compute the complete active-cell dynamics-tendency vertical-velocity-horizontal-mixing horizontal w-mixing section."""
+    """Compute the complete active-cell horizontal w-mixing section."""
     delsq_w_patch, w_turb_tend_sum = _sum_w_mix_slots(
         cell_edge_relation=cell_edge_relation,
         edge_cell_relation=edge_cell_relation,
@@ -5167,7 +4251,7 @@ def _theta_horizontal_mixing_theta_horizontal_mix_section_region(
     solve_flux_valid_all_by_slot: tuple[bool, ...] | None,
     kdiff_patch: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Compute the complete active-cell dynamics-tendency theta-horizontal-mixing horizontal theta-mixing section."""
+    """Compute the complete active-cell horizontal theta-mixing section."""
     delsq_theta_patch, theta_turb_tend_sum = _sum_theta_mix_slots(
         cell_edge_relation=cell_edge_relation,
         edge_cell_relation=edge_cell_relation,
@@ -5362,7 +4446,7 @@ def _subtract_weighted_pair_delta_slots_fortran_order(
     The upstream MPAS loop starts with the accumulated del2 tendency and
     subtracts each edge contribution immediately.  Summing the edge terms first
     and subtracting the total changes the binary64 association and is therefore
-    not bitwise equivalent.
+    not numerically equivalent under the release contract.
     """
     cell1 = _dynamics_tendency_pair_field(cell_pair_relation, 0, "first")
     flux_valid = _dynamics_tendency_pair_field(cell_pair_relation, 2, "valid")
@@ -5399,17 +4483,11 @@ def _subtract_weighted_pair_delta_slots_fortran_order(
                 field_cell2_batch[:, local_slot, :]
                 - field_cell1_batch[:, local_slot, :]
             )
-            valid_all = (
-                flux_valid_all_by_slot is not None and flux_valid_all_by_slot[slot]
+            result = torch.where(
+                flux_valid[:, slot].view(cell1.shape[0], 1),
+                result - contribution,
+                result,
             )
-            if valid_all:
-                result = result - contribution
-            else:
-                result = torch.where(
-                    flux_valid[:, slot].view(cell1.shape[0], 1),
-                    result - contribution,
-                    result,
-                )
     return result
 
 
@@ -5606,8 +4684,6 @@ def _dynamics_tendency_connectivity_payload_cache_key(
         kwargs.get("vertex_start"),
         kwargs.get("vertex_end"),
         kwargs.get("vertexDegree"),
-        bool(kwargs.get("build_ordered_ad_transpose", False)),
-        bool(kwargs.get("build_edge_advective_ordered_ad_transpose", False)),
         kwargs.get("advection_edge_end"),
         *tensor_keys,
     )
@@ -5722,8 +4798,6 @@ def _build_dynamics_tendency_connectivity_payload(
     invAreaTriangle: torch.Tensor | None = None,
     meshScalingDel2: torch.Tensor | None = None,
     meshScalingDel4: torch.Tensor | None = None,
-    build_ordered_ad_transpose: bool = False,
-    build_edge_advective_ordered_ad_transpose: bool = False,
     advection_edge_end: int | None = None,
 ) -> dict[str, Any]:
     """Build reusable dynamics-tendency connectivity scaffolding for one mesh/domain slice."""
@@ -6183,60 +5257,6 @@ def _build_dynamics_tendency_connectivity_payload(
                 row_end=edge_end,
             )
         )
-    if build_ordered_ad_transpose:
-        edge_neighbor_transpose_destinations, edge_neighbor_transpose_valid = (
-            build_ordered_output_transpose(
-                edge_eoe_safe,
-                nEdges + 1,
-                valid=edge_eoe_valid,
-                max_duplicates=maxEdges2,
-            )
-        )
-        edge_c1_transpose_destinations, edge_c1_transpose_valid = (
-            build_ordered_output_transpose(
-                edge_c1,
-                nCells + 1,
-                valid=solve_edge_pair_valid,
-                max_duplicates=maxEdges,
-            )
-        )
-        edge_c2_transpose_destinations, edge_c2_transpose_valid = (
-            build_ordered_output_transpose(
-                edge_c2,
-                nCells + 1,
-                valid=solve_edge_pair_valid,
-                max_duplicates=maxEdges,
-            )
-        )
-    else:
-        edge_neighbor_transpose_destinations = None
-        edge_neighbor_transpose_valid = None
-        edge_c1_transpose_destinations = None
-        edge_c1_transpose_valid = None
-        edge_c2_transpose_destinations = None
-        edge_c2_transpose_valid = None
-    if build_edge_advective_ordered_ad_transpose:
-        edge_adv_transpose_destinations, edge_adv_transpose_valid = (
-            build_ordered_output_transpose(
-                edge_safe_adv_cells,
-                nCells + 1,
-                valid=adv_valid,
-                max_duplicates=maxEdges*maxEdges,
-            )
-        )
-        solve_local_transpose_destinations, solve_local_transpose_valid = (
-            build_ordered_output_transpose(
-                solve_local_edges,
-                flux_end - flux_start,
-                valid=solve_edge_local_valid,
-                max_duplicates=2,
-            )
-        )
-    else:
-        edge_adv_transpose_destinations = None
-        edge_adv_transpose_valid = None
-        solve_local_transpose_destinations = None
-        solve_local_transpose_valid = None
     cell_edge_relation = StaticSlotRelation(
         "dynamics_tendency.cell_edges",
         indices=safe_cell_edges,
@@ -6276,8 +5296,6 @@ def _build_dynamics_tendency_connectivity_payload(
         sign=solve_edge_sign,
         valid_all_by_slot=solve_edge_local_valid_all_by_slot,
         valid_weight=solve_edge_valid_weight,
-        transpose_destinations=solve_local_transpose_destinations,
-        transpose_valid=solve_local_transpose_valid,
     )
     edge_adv_cell_relation = StaticSlotRelation(
         "dynamics_tendency.edge_adv_cells",
@@ -6287,8 +5305,6 @@ def _build_dynamics_tendency_connectivity_payload(
         coefficients_3rd=edge_adv_coef_3rd,
         valid_all_by_slot=edge_adv_valid_all_by_slot,
         valid_weight=adv_valid_weight,
-        transpose_destinations=edge_adv_transpose_destinations,
-        transpose_valid=edge_adv_transpose_valid,
     )
     edge_neighbor_relation = StaticSlotRelation(
         "dynamics_tendency.edge_neighbors",
@@ -6296,8 +5312,6 @@ def _build_dynamics_tendency_connectivity_payload(
         valid=edge_eoe_valid,
         weights=edge_eoe_weights,
         valid_all_by_slot=edge_eoe_valid_all_by_slot,
-        transpose_destinations=edge_neighbor_transpose_destinations,
-        transpose_valid=edge_neighbor_transpose_valid,
     )
     solve_flux_cell_relation = StaticPairRelation(
         "dynamics_tendency.solve_flux_cells",
@@ -6364,10 +5378,6 @@ def _build_dynamics_tendency_connectivity_payload(
         second_local_valid=edge_c2_local_valid,
         first_local_all=edge_c1_local_all,
         second_local_all=edge_c2_local_all,
-        first_transpose_destinations=edge_c1_transpose_destinations,
-        first_transpose_valid=edge_c1_transpose_valid,
-        second_transpose_destinations=edge_c2_transpose_destinations,
-        second_transpose_valid=edge_c2_transpose_valid,
     )
     solve_edge_vertex_relation = StaticPairRelation(
         "dynamics_tendency.solve_edge_vertices",
@@ -6662,8 +5672,47 @@ def _theta_horizontal_advection_theta_finalization_theta_tendency_padded_region(
     )
 
 
+def _normal_velocity_tendency_normal_velocity_finalization_u_final_padded_region(
+    *,
+    output_pads: tuple[Any, ...],
+    tend_u_euler_solve: torch.Tensor,
+    rho_edge_solve: torch.Tensor | None,
+    u_solve: torch.Tensor | None,
+    tend_ru_physics_solve: torch.Tensor | None,
+    apply_rayleigh: bool,
+    rayleigh_coef_inverse: float,
+    rayleigh_damp_level_count: int,
+    **arguments: Any,
+) -> tuple[Any, ...]:
+    """Later RK stages: the normal-velocity-tendency section, its finalization and the public padding in one
+    region, so the section's tendency patch is not stored and read back by a second region. The two
+    sections' own expressions, in the order the eager composition calls them."""
+    tend_u_patch, _ = _normal_velocity_tendency_normal_velocity_owned_section_region(
+        **arguments
+    )
+    return _dynamics_tendency_pad_outputs(
+        _normal_velocity_finalization_u_final_section_region(
+            tend_u_solve=tend_u_patch,
+            tend_u_euler_solve=tend_u_euler_solve,
+            rho_edge_solve=rho_edge_solve,
+            u_solve=u_solve,
+            tend_ru_physics_solve=tend_ru_physics_solve,
+            apply_rayleigh=apply_rayleigh,
+            rayleigh_coef_inverse=rayleigh_coef_inverse,
+            rayleigh_damp_level_count=rayleigh_damp_level_count,
+            n_vert_levels=arguments["n_vert_levels"],
+        ),
+        output_pads,
+    )
+
+
+_LATER_STAGE_NORMAL_VELOCITY_FINALIZATION = (
+    "normal_velocity_tendency_normal_velocity_finalization_u_final"
+)
+
 # Section field -> (padded region, its internal compile name). Each compiles
-# when its section is compiled.
+# when its section is compiled (precedent: the monotonic streaming-tile
+# internal regions).
 _DYNAMICS_TENDENCY_PADDED_SECTIONS = MappingProxyType(
     {
         "mixing_initialization_mixing_initialization": (
@@ -6693,6 +5742,11 @@ _DYNAMICS_TENDENCY_PADDED_SECTIONS = MappingProxyType(
         "theta_horizontal_advection_theta_finalization_theta_tendency": (
             _theta_horizontal_advection_theta_finalization_theta_tendency_padded_region,
             "dynamics_tendency_theta_horizontal_advection_theta_finalization_theta_tendency_padded_region",
+        ),
+        # Compiled when both later-stage sections are (RK stages 2 and 3 only).
+        _LATER_STAGE_NORMAL_VELOCITY_FINALIZATION: (
+            _normal_velocity_tendency_normal_velocity_finalization_u_final_padded_region,
+            "dynamics_tendency_normal_velocity_tendency_normal_velocity_finalization_u_final_padded_region",
         ),
     }
 )
@@ -7067,6 +6121,13 @@ def build_dynamics_tendency_section_ops(
             "theta_horizontal_advection_theta_finalization_theta_tendency": (
                 compile_theta_horizontal_advection_theta_finalization
             ),
+            _LATER_STAGE_NORMAL_VELOCITY_FINALIZATION: all(
+                _DYNAMICS_TENDENCY_SECTION_COMPILE_NAMES[name] in requested
+                for name in (
+                    "normal_velocity_tendency_normal_velocity",
+                    "normal_velocity_finalization_u_final",
+                )
+            ),
         }
         for field_name, compiled in section_compiled.items():
             if not compiled:
@@ -7302,8 +6363,8 @@ def _dynamics_tendency_canonical_composition(
     rt_diabatic_tend: torch.Tensor,  # (nCells+1, nVertLevels)
     scalars: torch.Tensor,  # (nCells+1, nVertLevels, num_scalars)
     t_init: torch.Tensor,  # (nCells+1, nVertLevels)
-    tend_w_pgf: torch.Tensor | None,  # unused
-    tend_w_buoy: torch.Tensor | None,  # unused
+    tend_w_pgf: torch.Tensor | None,  # legacy, currently unused
+    tend_w_buoy: torch.Tensor | None,  # legacy, currently unused
     ur_cell: torch.Tensor,  # (nCells+1, nVertLevels)
     vr_cell: torch.Tensor,  # (nCells+1, nVertLevels)
     qtot: torch.Tensor,  # (nCells+1, nVertLevels) Pre-computed by the caller
@@ -7836,7 +6897,14 @@ def _dynamics_tendency_canonical_composition(
         section_ops.normal_velocity_tendency_normal_velocity
     )
 
-    tend_u_patch, tend_u_euler_patch = normal_velocity_tendency_normal_velocity_section(
+    apply_rayleigh = config_rayleigh_damp_u == 1
+    rayleigh_coef_inverse = 0.0
+    if apply_rayleigh:
+        rayleigh_coef_inverse = 1.0 / (
+            float(config_number_rayleigh_damp_u_levels)
+            * (config_rayleigh_damp_u_timescale_days * seconds_per_day)
+        )
+    normal_velocity_tendency_arguments: dict[str, Any] = dict(
         edge_cell_relation=solve_edge_pair_relation,
         edge_neighbor_relation=edge_neighbor_relation,
         edge_solve_start=edge_solve_start,
@@ -7880,6 +6948,44 @@ def _dynamics_tendency_canonical_composition(
         inv_r_earth=inv_r_earth,
         flux_divisor=flux_divisor,
     )
+    # Later RK stages finalize the tendency in the section's own compiled region when one is built
+    # (compiled forward-only plans): the section's tendency patch is not stored and read back.
+    later_stage_normal_velocity_finalization = (
+        section_ops.padded.get(_LATER_STAGE_NORMAL_VELOCITY_FINALIZATION)
+        if rk_step != 1
+        else None
+    )
+    normal_velocity_mixing_normal_velocity_finalization_completed = False
+    if later_stage_normal_velocity_finalization is not None:
+        (public_outputs["tend_u"],) = later_stage_normal_velocity_finalization(
+            output_pads=((edge_solve_start, nEdges + 1, None),),
+            tend_u_euler_solve=(
+                tend_u_euler_edge_patch[
+                    edge_solve_start - edge_start : edge_solve_end - edge_start, :
+                ]
+                if tend_u_euler_edge_patch is not None
+                else tend_u_euler[edge_solve_start:edge_solve_end, :]
+            ),
+            rho_edge_solve=(rho_edge[solve_edge_slice, :] if apply_rayleigh else None),
+            u_solve=(u[solve_edge_slice, :] if apply_rayleigh else None),
+            tend_ru_physics_solve=(
+                tend_ru_physics[solve_edge_slice, :]
+                if tend_ru_physics is not None
+                else None
+            ),
+            apply_rayleigh=apply_rayleigh,
+            rayleigh_coef_inverse=rayleigh_coef_inverse,
+            rayleigh_damp_level_count=(
+                config_number_rayleigh_damp_u_levels if apply_rayleigh else 0
+            ),
+            **normal_velocity_tendency_arguments,
+        )
+        tend_u_patch = tend_u_euler_patch = None
+        normal_velocity_mixing_normal_velocity_finalization_completed = True
+    else:
+        tend_u_patch, tend_u_euler_patch = normal_velocity_tendency_normal_velocity_section(
+            **normal_velocity_tendency_arguments
+        )
 
     if rk_step == 1:
         if tend_u_euler_edge_patch is None:
@@ -7899,14 +7005,6 @@ def _dynamics_tendency_canonical_composition(
             tend_u_euler_edge_patch = updated_tend_u_euler_edge_patch
 
     tend_u_solve_patch = tend_u_patch
-    apply_rayleigh = config_rayleigh_damp_u == 1
-    rayleigh_coef_inverse = 0.0
-    if apply_rayleigh:
-        rayleigh_coef_inverse = 1.0 / (
-            float(config_number_rayleigh_damp_u_levels)
-            * (config_rayleigh_damp_u_timescale_days * seconds_per_day)
-        )
-    normal_velocity_mixing_normal_velocity_finalization_completed = False
     # =========================================================================
     # SECTION 4: Horizontal mixing for u (del2 and del4)
 
@@ -8209,7 +7307,7 @@ def _dynamics_tendency_canonical_composition(
 
     # =========================================================================
 
-    # Add Euler tendency to tend_u
+    # Add Euler tendency to tend_u (no physics tendency in checkpoint)
 
     if not normal_velocity_mixing_normal_velocity_finalization_completed:
         if tend_u_solve_patch is None:
@@ -8770,7 +7868,7 @@ def _dynamics_tendency_canonical_composition(
         else:
             theta_work_solve = theta_m[cell_slice, :] - t_init[cell_slice, :]
 
-    # Add Euler tendency to tend_theta
+    # Add Euler tendency to tend_theta (no physics tendency in checkpoint)
 
     if tend_theta_solve_patch is None:
         tend_theta_solve_patch = tend_theta[cell_solve_start:cell_solve_end, :]
@@ -8879,7 +7977,7 @@ _DYNAMICS_TENDENCY_WORK_ARGUMENT_NAMES = tuple(
 def _validate_dynamics_tendency_numeric_plan_inputs(
     call_arguments: Mapping[str, Any],
 ) -> None:
-    """Validate runner contracts once, before entering compiled math."""
+    """Validate orchestration contracts once, before entering compiled math."""
     tensor_names = (
         "u",
         "v",

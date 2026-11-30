@@ -305,8 +305,10 @@ def _infer_cell_padding_offset(
     if (not eoc_last_nonzero) and eoc0_nonzero:
         return _cache_and_return(0)
 
-    # Default to the trailing-padding convention used by baroclinic checkpoints.
-    return _cache_and_return(0)
+    raise ValueError(
+        "cannot tell leading from trailing padding of the nCells+1 rows of edgesOnCell and "
+        f"nEdgesOnCell; pass cell_padding_offset or set {CELL_PADDING_OFFSET_KEY!r} in the state"
+    )
 
 
 def mpas_reconstruct_2d(
@@ -417,7 +419,7 @@ def _vector_reconstruction_numeric(
     """Reconstruction arithmetic and padding (also the compile region)."""
     compute_dtype = u.dtype
     device = u.device
-    # Keep the append-padding convention used throughout the dycore.
+    # Keep append-padding convention used throughout dycore orchestration.
     u_reconstruct_x = torch.zeros(
         (nCells + 1, nVertLevels), dtype=compute_dtype, device=device
     )

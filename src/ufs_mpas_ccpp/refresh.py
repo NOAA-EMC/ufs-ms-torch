@@ -19,7 +19,7 @@ from .projection import _working_on_device
 
 @dataclass(frozen=True)
 class ReconstructionMesh:
-    """Initialized MPAS geometry, not the stale coefficients stored in the IC."""
+    """Initialized MPAS geometry (the coefficients stored in the IC can be stale)."""
 
     n_cells: int
     n_edges: int
@@ -61,8 +61,8 @@ def refresh_host_diagnostics(
 
     Output thermodynamics cover nCells. Wind reconstruction covers nCellsSolve:
     the source does not supply includeHalos to mpas_reconstruct. This function
-    does not perform transport or replace halo primaries with saved outputs.
-    The selected R4 native water-vapor index is zero, as in the canonical helper.
+    does not perform transport or replace halo primaries with captured outputs.
+    The selected native water-vapor index is zero, as in the canonical helper.
     """
     mesh = reconstruction_mesh
     nc, ne, owned = mesh.n_cells, mesh.n_edges, native.n_cells_solve

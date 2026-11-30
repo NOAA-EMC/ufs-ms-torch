@@ -28,9 +28,15 @@ def _freeze(values):
     return tuple(_freeze(v) for v in values) if isinstance(values, (list, tuple)) else values
 
 
+def device_message(message: str, device: torch.device) -> str:
+    """``message`` for a device assertion on ``device``: CUDA rejects messages of 255 characters or more, so there
+    a longer one keeps its first 250 characters and ends with "...)"."""
+    return message[:250] + "...)" if device.type == "cuda" and len(message) >= 255 else message
+
+
 def _finite_flags(primals):
     # Return row flags across the compiled boundary. A fused global reduction
-    # otherwise scans every field with one CUDA block on large meshes.
+    # otherwise scans every field with one CUDA block on the 60km workload.
     return tuple(torch.isfinite(value).all(dim=tuple(range(1, value.ndim)))
                  if value.ndim > 1 else torch.isfinite(value).reshape(-1)
                  for value in primals)
@@ -41,8 +47,7 @@ def assert_all_finite(values: Mapping[str, torch.Tensor], label: str, *, exclude
     """One device assertion for many fields; the message lists the checked fields.
 
     ``exclude`` names fields not checked here (the pass-through ``dtend`` diagnostic array, whose
-    full read would dominate the check). CUDA rejects assertion messages of 255 characters or
-    more, so there the list is cut short.
+    full read would dominate the check). On CUDA a long list is cut short (``device_message``).
     """
     names = [name for name, value in values.items()
              if value.is_floating_point() and value.numel() and name not in exclude]
@@ -61,9 +66,8 @@ def assert_all_finite(values: Mapping[str, torch.Tensor], label: str, *, exclude
                 extrema = [bound for value in primals for bound in torch.aminmax(value)]
                 flags = torch.isfinite(torch.stack(extrema)).all()
         message = f"nonfinite {label} (one of: {', '.join(names)})"
-        cut = flags.is_cuda and len(message) >= 255
         # Keep the assertion outside the compiled predicate, independent of compiled-assert policy.
-        torch_compat.assert_async(flags, message[:250] + "...)" if cut else message)
+        torch_compat.assert_async(flags, device_message(message, flags.device))
 
 
 def _exact(values):
@@ -105,7 +109,7 @@ class NativeAtmosphere:
     def from_mpas_state(
         cls, state: Mapping[str, torch.Tensor], *, n_cells_solve: int
     ) -> NativeAtmosphere:
-        """Bind live canonical fields; never use the potentially stale qv alias."""
+        """Bind live canonical fields; the qv alias can be stale and is not read."""
         return cls(
             n_cells_solve=n_cells_solve,
             rho_zz=state["rho_zz"],

@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Selected R4 surface composites (nonfractional and frac_grid), diagnostics and generic post."""
+"""Selected surface composites (nonfractional and frac_grid), diagnostics and generic post."""
 
 from __future__ import annotations
 
@@ -77,7 +77,7 @@ class SurfacePostControl:
             )
         ):
             raise NotImplementedError(
-                "only the selected R4 uncoupled surface post is ported (frac_grid either way)"
+                "only the selected uncoupled surface post is ported (frac_grid either way)"
             )
         if any(
             type(getattr(self, n)) is not int
@@ -193,7 +193,7 @@ def surface_composites_post(f, *, huge: float):
     out["tisfc"] = torch.where(ice, f["tisfc"], out["tsfc"])
     out["hice"] = torch.where(ice, f["hice"], 0.0)
     out["cice"] = torch.where(ice, f["cice"], 0.0)
-    # A huge inactive roughness is an omitted logarithm, not log(huge).
+    # Huge inactive roughness is an omitted logarithm, not log(huge).
     ln_ice = torch.log(torch.where(ice & (f["zorli"] != huge), f["zorli"], 1.0))
     ln_water = torch.log(torch.where(ice & (f["zorlo"] != huge), f["zorlo"], 1.0))
     txi, txo = f["cice"], 1.0 - f["cice"]
@@ -394,10 +394,8 @@ def apply_surface_diagnostics(statein, grid, prefix, table, config):
         wind=prefix.interstitial["wind"],
     )
     out = sfc_diag_run(f, config, fpvs_table=table)
+    # sfc_diag (no RUC land surface) does not assign dpt2m; the following post owns its write.
     diag = {**prefix.carry.intdiag, "u10m": out["u10m_diag"], "v10m": out["v10m_diag"]}
-    # Non-RUC source does not assign dpt2m. The following post owns its write.
-    if config.lsm == config.lsm_ruc:
-        diag["dpt2m"] = out["dpt2m"]
     return replace(
         prefix,
         sfcprop=replace(prefix.sfcprop, **{n: out[n] for n in ("f10m", "t2m", "q2m")}),
@@ -615,7 +613,7 @@ def run_surface_sequence(
     charnock_scale=None,
     noahmp_scales=None,
 ):
-    """Exactly two live passes, followed by the four selected R4 post calls.
+    """Exactly two live passes, followed by the four selected post calls.
 
     The surface layer, NSST and sea ice compile (``scheme``) as regions that return only the fields
     they write (``surface_layer_writes``, ``nsst_writes``, ``sea_ice_writes``). ``charnock_scale``: the

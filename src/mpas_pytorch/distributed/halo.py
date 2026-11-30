@@ -5,8 +5,8 @@
 
 Communication is a policy around the same tensor arithmetic. It does not
 average gradients, replicate the global state, or implement numerical kernels.
-Each phase completes before it returns; communication does not overlap
-computation.
+The initial policy completes each phase before returning; overlap comes after
+complete distributed timestep correctness.
 """
 
 from __future__ import annotations

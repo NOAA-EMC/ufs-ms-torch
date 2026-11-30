@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Source-ordered R4 Sfcprop copyback to native MPAS surface buffers."""
+"""Source-ordered Sfcprop copyback to native MPAS surface buffers."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from .surface_containers import NativeSurface, Sfcprop
 
 @dataclass(frozen=True)
 class SurfaceMirrorInputs:
-    """Live view of the twelve allocated Sfcprop pointers consumed by R4."""
+    """Live view of the twelve allocated Sfcprop pointers that the coupling reads."""
 
     tsfcl: torch.Tensor
     tisfc: torch.Tensor
@@ -51,9 +51,9 @@ class SurfaceMirror:
 def mirror_surface(
     native: NativeSurface, sfcprop: SurfaceMirrorInputs, *, n_cells_solve: int
 ) -> SurfaceMirror:
-    """Match ufs_sfcprop_to_mpas for the allocated R4 Noah-MP/NSST members.
+    """Match ufs_sfcprop_to_mpas for the allocated Noah-MP/NSST members.
 
-    The source calls this after phase1, never after phase2. It preserves all
+    The source calls this after phase1 only. It preserves all
     unowned rows and unwritten fields. Source guards reject invalid selected
     skin, snow and soil values; they do not clip a returned physics result.
     """

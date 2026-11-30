@@ -182,8 +182,6 @@ def _feedback_increment_block(
     dellal: torch.Tensor,
     grav: torch.Tensor,
     hwrf_samfdeep: bool,
-    *,
-    conditioned_heat: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     KM = zi.shape[1]
     ncol = cnvflg.shape[0]
@@ -224,17 +222,13 @@ def _feedback_increment_block(
     tem1 = 0.5 * (xlamud[:, mid] + xlamud[:, : KM - 2])
     ptem1 = torch.where(mid_levels <= kd94[:, None], xlamd[:, None] + xlamddt[:, None], xlamddt[:, None])
     factor = grav / dp_mid
-    if conditioned_heat:
-        h_term = _conditioned_heat_feedback(heo, hcko, hcdo, eta, etad, aup, adw,
-            edto[:, None], tem, tem1, ptem1, xlamdet[:, None], dz_mid, factor)
-    else:
-        h_term = (
-            (aup * eta[:, mid] - adw * edto[:, None] * etad[:, mid]) * dv1h
-            - (aup * eta[:, : KM - 2] - adw * edto[:, None] * etad[:, : KM - 2]) * dv3h
-            - (aup * tem * eta[:, : KM - 2] + adw * edto[:, None] * xlamdet[:, None] * etad[:, mid]) * dv2h * dz_mid
-            + aup * tem1 * eta[:, : KM - 2] * 0.5 * (hcko[:, mid] + hcko[:, : KM - 2]) * dz_mid
-            + adw * edto[:, None] * ptem1 * etad[:, mid] * 0.5 * (hcdo[:, mid] + hcdo[:, : KM - 2]) * dz_mid
-        ) * factor
+    h_term = (
+        (aup * eta[:, mid] - adw * edto[:, None] * etad[:, mid]) * dv1h
+        - (aup * eta[:, : KM - 2] - adw * edto[:, None] * etad[:, : KM - 2]) * dv3h
+        - (aup * tem * eta[:, : KM - 2] + adw * edto[:, None] * xlamdet[:, None] * etad[:, mid]) * dv2h * dz_mid
+        + aup * tem1 * eta[:, : KM - 2] * 0.5 * (hcko[:, mid] + hcko[:, : KM - 2]) * dz_mid
+        + adw * edto[:, None] * ptem1 * etad[:, mid] * 0.5 * (hcdo[:, mid] + hcdo[:, : KM - 2]) * dz_mid
+    ) * factor
     mid_mask = torch.zeros((ncol, KM), dtype=torch.bool, device=device)
     mid_mask[:, mid] = layer_mid
     mid_update = torch.zeros_like(heo)
@@ -296,27 +290,3 @@ def _feedback_increment_block(
 
     zero_col = torch.zeros_like(cnvflg)
     return dellah, dellaq, dellau, dellav, dellae, dellal, zero_col.clone(), zero_col.clone()
-
-
-def _conditioned_heat_feedback(heo, hcko, hcdo, eta, etad, aup, adw, edto,
-                               entr, detr, down_det, down_entr, dz, factor):
-    """Optional shifted linear heat flux (``conditioned_heat``); the default path does not use it.
-
-    Substitute each heat H=A+(H-A), with A the lower environmental heat.
-    The coefficient sum multiplies A. Preserve its mass-flux residual: rounded
-    stored eta values do not satisfy an exact zero-residual identity.
-    """
-    upper, lower = slice(1, -1), slice(None, -2)
-    residual = aup * ((eta[:, upper] - eta[:, lower])
-        - entr * eta[:, lower] * dz + detr * eta[:, lower] * dz)
-    residual = residual + adw * edto * ((etad[:, lower] - etad[:, upper])
-        - down_entr * etad[:, upper] * dz + down_det * etad[:, upper] * dz)
-    anchor = heo[:, lower]
-    delta = heo[:, upper] - anchor
-    return ((aup * eta[:, upper] - adw * edto * etad[:, upper]) * delta
-        - (aup * entr * eta[:, lower] + adw * edto * down_entr * etad[:, upper]) * (.5 * delta) * dz
-        + aup * detr * eta[:, lower] * (.5 * ((hcko[:, upper] - anchor) + (hcko[:, lower] - anchor))) * dz
-        + adw * edto * down_det * etad[:, upper] * (.5 * ((hcdo[:, upper] - anchor) + (hcdo[:, lower] - anchor))) * dz
-        + anchor * residual) * factor
-
-

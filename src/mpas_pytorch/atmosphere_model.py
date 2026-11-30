@@ -87,6 +87,7 @@ from mpas_pytorch.state import (
     NATIVE_STATE_KEYS,
     STEP_FORCING_KEYS,
     _require_tensor_predicate,
+    boundary_guard,
     clone_tree,
     consume_ufs_physics_commit,
     dict_to_device,
@@ -487,9 +488,8 @@ _STATIC_BOUNDARY_SUPPORT_KEYS = (
     _STATIC_BOUNDARY_SUPPORT_KEYS | _FORWARD_INTERSTEP_STATIC_KEYS
 )
 
-# Public read-only ownership vocabulary used by benchmark runners. Keeping the
-# aliases here prevents performance harnesses from inventing a second, drifting
-# definition of the timestep boundary.
+# Public read-only ownership vocabulary used by benchmark runners, so that they
+# share one definition of the timestep boundary.
 INTER_STEP_PROGNOSTIC_KEYS = _INTER_STEP_PROGNOSTIC_KEYS
 INTER_STEP_EXACT_DIAGNOSTIC_KEYS = _INTER_STEP_EXACT_DIAGNOSTIC_KEYS
 FORWARD_INTERSTEP_STATIC_KEYS = _FORWARD_INTERSTEP_STATIC_KEYS
@@ -1123,13 +1123,13 @@ def _prepare_timestep_state(
         config=full_config,
         dt=dt if dt is not None else float(full_config["config_dt"]),
     ):
-        # The UFS physics commit synchronizes time levels; output/solve diagnostics are then refreshed.
+        # Synchronize time levels, then refresh output/solve diagnostics.
         # The integrator creates its saved time levels from these live primaries.
         # Cold initialization would replace source-owned rw and base fields.
         state["nVertLevels"] = _dimension_from_shape(
             {**mesh, **state}, "nVertLevels", state["u"].shape[1]
         )
-        # The UFS physics commit retains native topology. The merge verifies this
+        # The live UFS commit retains native topology. The merge verifies this
         # contract with tensor assertions instead of inferring a host policy.
         state["_edge_ordering_mismatch"] = False
         refresh_output_diagnostics(state, full_config)
@@ -1432,7 +1432,7 @@ def _init_coupled_diagnostics(
     recomputed from the current prognostic state.
 
     The function handles the index convention mismatch: atm_init_coupled_diagnostics
-    operates on 0-based arrays without padding, while the model state uses
+    operates on 0-based arrays without padding, while the orchestration state uses
     1-based arrays with +1 padding. Results are embedded into padded arrays.
 
     Args:
@@ -2335,8 +2335,8 @@ def run_simulation(
             before returning. Disable this for prognostic-only adjoint
             objectives to avoid rebuilding a large final diagnostic graph
             unnecessarily. This controls returned output fields, not the
-            five-field continuation used by global forecasts.
-        on_phase: Optional observation callback. Benchmark runners
+            five-field continuation used by qualified global forecasts.
+        on_phase: Optional observation callback. Production benchmark runners
             use ``forecast_integration_begin``/``forecast_integration_end`` to
             time the same post-initialization forecast interval as native MPAS.
 
@@ -2569,7 +2569,7 @@ def run_simulation(
                     )
                 # Ordinary forward continuation consumes the complete boundary
                 # snapshot directly. Re-deriving rho_p/rtheta_p/pressure_p here
-                # changes the next timestep by roundoff.
+                # was measured to change the next timestep by roundoff.
                 # Own preparation outputs before starting the recurring timestep
                 # root, independent of the preparation graph's recording phase.
                 state = cuda_graph_step_boundary(state)
@@ -2599,7 +2599,7 @@ def run_simulation(
                     and native_context is None
                 ):
                     # Only checkpointed reverse mode rematerializes from this
-                    # support; elsewhere it would keep step-0 diagnostics alive.
+                    # support; elsewhere it kept step-0 diagnostics alive.
                     boundary_static_support = profiled_call(
                         "mpas.static_boundary_capture",
                         full_config,
@@ -2832,8 +2832,8 @@ def run_simulation(
                         ) -> dict[str, Any]:
                             # A checkpoint boundary is an exact discrete-model
                             # boundary, not a compact restart. Rebuilding these
-                            # diagnostics changes the forward trajectory from
-                            # step two onward and differentiates a different map.
+                            # diagnostics changed the forward trajectory from
+                            # step two onward and differentiated a different map.
                             _checkpoint_exact_diagnostic_keys(sd)
                             working_state = dict(sd)
                             step_result = atm_srk3(
@@ -3218,7 +3218,9 @@ def _run_simulation_jvp(
                     f"Perturbation '{key}' is on {tangent.device}; expected {state_value.device}"
                 )
             dual_state[key] = forward_ad.make_dual(state_value, tangent)
-        out = run_simulation(dual_state, mesh, **kwargs)
+        # The API owns the dual state; its step boundaries need no device copy (stamps).
+        with boundary_guard("stamps"):
+            out = run_simulation(dual_state, mesh, **kwargs)
         result: dict[str, Any] = {}
         for key, val in out.items():
             if isinstance(val, torch.Tensor):
@@ -3227,6 +3229,28 @@ def _run_simulation_jvp(
                     result[key] = tangent_out
         _require_finite_model_fields(result, "JVP result", fields=result)
         return result
+
+
+def _vjp_leaves(state: dict[str, Any], track_keys: Iterable[str] | None) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The API's own copy of ``state`` with fresh leaves for the tracked keys, and those leaves."""
+    clone_state = _ordinary_ad_inputs(state)
+    tracked: dict[str, Any] = {}
+    if track_keys is None:
+        requested_keys = tuple(
+            key for key in _INTER_STEP_PROGNOSTIC_KEYS if key in clone_state
+        )
+    else:
+        requested_keys = tuple(track_keys)
+    for key in requested_keys:
+        if key not in clone_state:
+            raise KeyError(f"Tracked VJP key '{key}' is missing from state")
+        state_value = clone_state[key]
+        if not isinstance(state_value, torch.Tensor):
+            raise TypeError(f"Tracked VJP key '{key}' is not a tensor")
+        leaf = state_value.clone().requires_grad_(True)
+        clone_state[key] = leaf
+        tracked[key] = leaf
+    return clone_state, tracked
 
 
 def _run_simulation_vjp(
@@ -3255,24 +3279,10 @@ def _run_simulation_vjp(
     retained graph when memory is constrained.
     """
     kwargs.setdefault("differentiable", True)
-    clone_state = _ordinary_ad_inputs(state)
-    tracked: dict[str, Any] = {}
-    if track_keys is None:
-        requested_keys = tuple(
-            key for key in _INTER_STEP_PROGNOSTIC_KEYS if key in clone_state
-        )
-    else:
-        requested_keys = tuple(track_keys)
-    for key in requested_keys:
-        if key not in clone_state:
-            raise KeyError(f"Tracked VJP key '{key}' is missing from state")
-        state_value = clone_state[key]
-        if not isinstance(state_value, torch.Tensor):
-            raise TypeError(f"Tracked VJP key '{key}' is not a tensor")
-        leaf = state_value.clone().requires_grad_(True)
-        clone_state[key] = leaf
-        tracked[key] = leaf
-    out = run_simulation(clone_state, mesh, **kwargs)
+    clone_state, tracked = _vjp_leaves(state, track_keys)
+    # The API owns its state copy; its step boundaries need no device copy (stamps).
+    with boundary_guard("stamps"):
+        out = run_simulation(clone_state, mesh, **kwargs)
     loss = objective(out)
     if not isinstance(loss, torch.Tensor):
         raise TypeError(f"objective must return a tensor, got {type(loss).__name__}")
@@ -3285,5 +3295,46 @@ def _run_simulation_vjp(
     return result
 
 
+def _run_simulation_linearize(
+    state: dict[str, Any],
+    mesh: dict[str, Any],
+    track_keys: Iterable[str] | None = None,
+    **kwargs: Any,
+) -> tuple[dict[str, Any], Callable[[Mapping[str, torch.Tensor]], dict[str, Any]]]:
+    """Run the model once under reverse mode; return its output and a pullback for any number of cotangents.
+
+    ``pullback(cotangents)`` maps output keys to cotangent tensors (missing keys: zero) and returns the gradient
+    of ``sum_k <cotangents[k], output[k]>`` with respect to each tracked input key, as ``run_simulation.vjp`` with
+    that objective does (same bits). The graph stays alive while the pullback does, so memory is one forward
+    graph (as one ``vjp`` call) for as long as the pullback is kept; each call costs one backward pass. Use it for
+    several cotangents of one linearization (incremental 4D-Var inner loops) instead of repeating the forward.
+    """
+    kwargs.setdefault("differentiable", True)
+    clone_state, tracked = _vjp_leaves(state, track_keys)
+    with boundary_guard("stamps"):
+        out = run_simulation(clone_state, mesh, **kwargs)
+    leaves = list(tracked.values())
+
+    def pullback(cotangents: Mapping[str, torch.Tensor]) -> dict[str, Any]:
+        outputs, seeds = [], []
+        for key, cotangent in cotangents.items():
+            value = out.get(key)
+            if not isinstance(value, torch.Tensor) or value.grad_fn is None:
+                raise KeyError(f"Cotangent key '{key}' is not a differentiable output")
+            if cotangent.shape != value.shape or cotangent.dtype != value.dtype:
+                raise MpasConfigError(f"Cotangent '{key}' must match the output's shape and dtype")
+            outputs.append(value)
+            seeds.append(cotangent)
+        if not outputs:
+            raise MpasConfigError("pullback needs at least one cotangent")
+        grads = torch.autograd.grad(outputs, leaves, seeds, retain_graph=True, allow_unused=True)
+        result = {key: grad for key, grad in zip(tracked.keys(), grads) if grad is not None}
+        _require_finite_model_fields(result, "pullback result", fields=result)
+        return result
+
+    return out, pullback
+
+
 run_simulation.jvp = _run_simulation_jvp  # type: ignore[attr-defined]
 run_simulation.vjp = _run_simulation_vjp  # type: ignore[attr-defined]
+run_simulation.linearize = _run_simulation_linearize  # type: ignore[attr-defined]

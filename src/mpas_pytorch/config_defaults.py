@@ -77,7 +77,7 @@ FORTRAN_DEFAULTS: dict[str, Any] = {
     "config_apvm_upwinding": 0.5,
     "compute_diagnostics": False,
     "config_scalar_advection": True,
-    # monotonic-scalar-transport memory control. 0 transports all scalars at once;
+    # monotonic-scalar-transport memory control. 0 preserves the historical all-scalars-at-once path;
     # positive values tile monotonic scalar transport along the tracer dimension.
     "config_scalar_transport_chunk_size": 0,
     # Workspace reuse for pre-allocated scratch tensors.
@@ -107,7 +107,7 @@ FORTRAN_DEFAULTS: dict[str, Any] = {
     "config_mpas_cam_coef": 0.0,
     "config_number_cam_damping_levels": 4,
     "config_h_ScaleWithMesh": True,
-    # Vertical damping (runtime namelist defaults)
+    # Vertical damping (runtime namelist defaults for twin-readiness)
     "config_zd": 22000.0,
     "config_xnutr": 0.2,
     # dynamics-tendency mixing and curvature (Registry.xml defaults)
@@ -119,22 +119,13 @@ FORTRAN_DEFAULTS: dict[str, Any] = {
     "config_len_disp": 0.0,
     "config_monotonic": True,
     "config_positive_definite": False,
-    # Strict mode - controls validation behavior throughout the codebase:
-    # - True (default): Raise errors on missing checkpoint fields, invalid configs
-    # - False: Use synthetic approximations with warnings (testing/debugging only)
-    # Affects: initialize_from_state, vertical-implicit-coefficients fallback, etc.
-    # CRITICAL: Production runs MUST use strict=True for machine precision.
+    # strict=False replaces missing input fields by approximations, with a warning; the results then differ
+    # from Fortran.
     "strict": True,
-    # DANGER: Setting strict_indexing=False disables indexing convention validation.
-    # Kernels expect 1-based+padded arrays (shape N+1, values 1 to N, sentinel=0).
-    # Passing 0-based arrays (shape N, values 0 to N-1) causes SILENT DATA CORRUPTION.
-    # Only disable for debugging with extreme caution.
+    # Kernels expect connectivity of shape N+1 with values 1..N and 0 for no neighbour. strict_indexing=False
+    # skips that check, and 0-based connectivity then gives wrong results without an error.
     "strict_indexing": True,
-    # strict_initialization: Controls initialization field requirements.
-    # - True (default): Raise ValueError when CHECKPOINT_REQUIRED_FIELDS are missing
-    # - False: Use synthetic approximations (uniform scaling, dry adiabatic base state)
-    # Can override the global 'strict' setting for initialization specifically.
-    # Require complete initialization fields for strict execution.
+    # Overrides strict for initialize_from_state: False synthesizes missing mesh scaling and base state.
     "strict_initialization": True,
 }
 
@@ -465,12 +456,12 @@ HONORED_OPTIONS: dict[str, OptionMeta] = {
         "mpas_pytorch/config_defaults.py",
         tested_at="unsupported",
         identity_scope="execution_plan",
-        notes="Reserved control; distributed execution is not supported.",
+        notes="Not implemented; runs in several processes use mpas_pytorch.distributed.",
     ),
     "gradient_checkpointing": _meta(
         "mpas_pytorch/atmosphere_model.py",
         "mpas_pytorch/dynamics/time_integration.py",
-        tested_at="none",
+        tested_at="invariant",
         identity_scope="execution_plan",
     ),
     "config_rayleigh_damp_u": _meta(
@@ -816,7 +807,7 @@ def validate_config(user_config: Mapping[str, Any] | None = None) -> dict[str, A
             else ""
         )
         raise MpasUnsupportedCapabilityError(
-            f"Unsupported active MPAS settings: {unsupported}; this preview is dycore-only.{lbcs}",
+            f"Unsupported active MPAS settings: {unsupported}; the PyTorch dycore does not implement them.{lbcs}",
             capability="configuration",
             requested=tuple(unsupported),
         )
@@ -911,8 +902,8 @@ def validate_config(user_config: Mapping[str, Any] | None = None) -> dict[str, A
     _validate_parameter_scales(validated)
     if _config_bool(get_config_value_safe(validated, "config_enable_sharding", False)):
         raise MpasUnsupportedCapabilityError(
-            "config_enable_sharding is reserved and currently unsupported. "
-            "This preview supports single-process CPU execution only.",
+            "config_enable_sharding is not implemented. Runs in several processes partition the mesh with "
+            "mpas_pytorch.distributed (the coupled forecast under torchrun).",
             capability="process_model",
             requested="sharding",
         )

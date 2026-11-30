@@ -7,10 +7,8 @@ Scalar coefficient generation is setup, independent of atmospheric state.
 Runtime interpolation stays in torch. The scalar associations match the
 vendored fpvsx and gpvs implementations, including mixed-phase weighting.
 """
-from functools import lru_cache
-import math
-
 import torch
+from ufs_physics_common.thermo import fpvs_table_values
 
 
 def static_tensor(values, *, dtype: torch.dtype, device: torch.device | str) -> torch.Tensor:
@@ -53,34 +51,10 @@ C1 = 1.0 - XMIN * C2
 _TABLES = {}
 
 
-def _fpvsx(t):
-    ttp = 273.16
-    rv, hvap, hfus = 461.5, 2.5e6, 3.3358e5
-    cvap, cliq, csol, psat = 1846.0, 4185.5, 2106.0, 610.78
-    a = -(cvap - cliq) / rv
-    b = a + hvap / (rv * ttp)
-    ai = -(cvap - csol) / rv
-    bi = ai + (hvap + hfus) / (rv * ttp)
-    tr = ttp / t
-    if t >= ttp:
-        return psat * (tr ** a) * math.exp(b * (1.0 - tr))
-    if t < ttp - 20.0:
-        return psat * (tr ** ai) * math.exp(bi * (1.0 - tr))
-    liquid = psat * (tr ** a) * math.exp(b * (1.0 - tr))
-    ice = psat * (tr ** ai) * math.exp(bi * (1.0 - tr))
-    weight = (t - (ttp - 20.0)) / 20.0
-    return weight * liquid + (1.0 - weight) * ice
-
-
-@lru_cache(maxsize=1)
-def coefficients():
-    return tuple(_fpvsx(XMIN + j * XINC) for j in range(N))
-
-
 def fpvs_table_like(reference):
     key = (reference.device, reference.dtype)
     if key not in _TABLES:
-        _TABLES[key] = torch.tensor(coefficients(), device=reference.device, dtype=reference.dtype)
+        _TABLES[key] = torch.tensor(fpvs_table_values(), device=reference.device, dtype=reference.dtype)
     return _TABLES[key]
 
 

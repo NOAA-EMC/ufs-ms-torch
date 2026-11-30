@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Source-defined R4 controls and cold MPAS bridge from initialized buffers."""
+"""Source-defined controls and cold MPAS bridge from initialized buffers."""
 
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ from .ledger import _ordered_totals
 from .nsst import NSSTControl
 from .physics_prefix import PhysicsPrefixControl
 from .precision import WORKING_DTYPES
-from .projection import project_atmosphere, r4_tracer_contract
+from .projection import project_atmosphere, tracer_contract
 from .radiation_scaling import RadiationScalingControl
 from .refresh import OutputDiagnostics, ReconstructionMesh, refresh_host_diagnostics
 from .surface import initialize_surface
@@ -56,7 +56,14 @@ def _static_namelist_value(namelist, name, default):
     return result
 
 
-def prepare_r4_surface_controls(
+def _required_namelist_value(namelist, name):
+    """A static integer the namelist must set: the coupled model has no default for it."""
+    if name not in namelist:
+        raise ValueError(f"physics namelist does not set {name}")
+    return _static_namelist_value(namelist, name, 0)
+
+
+def prepare_surface_controls(
     physics_namelist: Mapping[str, Any], *, timestep: float
 ) -> SurfaceSchemeControls:
     """Selected Noah-MP/NSST setup (nonfractional or frac_grid) from static namelist values.
@@ -76,22 +83,22 @@ def prepare_r4_surface_controls(
     ivegsrc = value("ivegsrc", 2)
     isot = value("isot", 0)
     if (lsm, ivegsrc, isot) != (2, 1, 1):
-        raise NotImplementedError("R4 surface setup requires Noah-MP, IGBP and STATSGO")
+        raise NotImplementedError("surface setup requires Noah-MP, IGBP and STATSGO")
     if value("lsoil", 4) != 4 or value("lsoil_lsm", -1) not in (-1, 4) or value("lsnow_lsm", 3) != 3:
-        raise NotImplementedError("R4 surface setup requires four soil and three snow layers")
+        raise NotImplementedError("surface setup requires four soil and three snow layers")
     common = {n: value(n, False) for n in (
         "frac_grid", "cplflx", "cplice", "cplwav2atm", "cpl_fire", "cplaqm",
         "cplchm", "cplcat", "cplwav", "cpllnd", "cpllnd2atm", "use_cdeps_inline")}
     common["cplchm"] = common["cplchm"] or common["cplaqm"] or common["cplcat"]
     if common["cpllnd2atm"]:
-        raise NotImplementedError("R4 surface setup does not support mediator land coupling")
+        raise NotImplementedError("surface setup does not support mediator land coupling")
     composites = SurfaceCompositesControl(
         **{n: common[n] for n in ("frac_grid", "cplflx", "cplice")},
         use_cdeps_data=common["use_cdeps_inline"], lkm=value("lkm", 0), lsm=lsm, lsm_ruc=3,
         min_seaice=value("min_seaice", 1.e-11), min_lakeice=value("min_lakeice", .15),
         huge=value("huge", 9.9692099683868690e36))
     surface_layer = SurfaceCaseConfig(
-        case_id="r4_native_prefix", default_real_bytes=8, ivegsrc=ivegsrc,
+        case_id="native_prefix", default_real_bytes=8, ivegsrc=ivegsrc,
         sfc_z0_type=value("sfc_z0_type", 0), lsm=lsm, lsm_ruc=3,
         iopt_lake=value("iopt_lake", 2), iopt_lake_clm=2,
         **{n: value(n, False) for n in ("redrag", "use_oceanuv", "diag_flux", "diag_log", "use_lake2m")},
@@ -135,23 +142,23 @@ class DiagnosticIndices:
     ndtend: int
 
 
-def prepare_r4_diagnostic_indices(physics_namelist: Mapping[str, Any], *,
+def prepare_diagnostic_indices(physics_namelist: Mapping[str, Any], *,
     frozen_chemistry_rows: tuple[int, ...], device: torch.device | str) -> DiagnosticIndices:
-    """Follow GFS_typedefs fill_dtidx call order for the selected R4 layout.
+    """Follow GFS_typedefs fill_dtidx call order for the selected layout.
 
     The source leaves chemistry indices unset when ntchm=0, but consumes them
     during allocation. Require its frozen positive rows explicitly; these are
-    not portable chemistry defaults.
+    not portable chemistry defaults. No captured dtidx supplies the other rows.
     """
     def value(name, default):
         return _static_namelist_value(physics_namelist, name, default)
-    if (value("imp_physics", 99) != 88 or not value("satmedmf", False)
+    if (_required_namelist_value(physics_namelist, "imp_physics") != 88 or not value("satmedmf", False)
         or value("imfdeepcnv", 1) != 2 or value("imfshalcnv", 1) != 2
         or value("ldiag3d", False) != value("qdiag3d", False)
         or value("tend_opt_deep_conv", 1) not in (1, 3)
         or value("tend_opt_shal_conv", 1) not in (1, 3)
         or any(value(n, False) for n in ("cplchm", "cplaqm", "do_mynnedmf", "do_shoc"))):
-        raise NotImplementedError("diagnostic setup selects R4 SAMF/TEMPO/SATMEDMF with ldiag3d = qdiag3d")
+        raise NotImplementedError("diagnostic setup selects SAMF/TEMPO/SATMEDMF with ldiag3d = qdiag3d")
     if not value("ldiag3d", False):
         # GFS_typedefs fills dtidx only with ldiag3d: every slot stays -99 and nothing is allocated.
         return DiagnosticIndices(torch.full((110, 18), -99, dtype=torch.int32, device=device), 0)
@@ -167,9 +174,9 @@ def prepare_r4_diagnostic_indices(physics_namelist: Mapping[str, Any], *,
         raise TypeError("diagnostic selection requires static string patterns")
     if (not selection or selection[0] != "*"
         or any(s != " " and s != "" for s in selection[1:])):
-        raise NotImplementedError("R4 diagnostic setup selects all source tendency fields")
+        raise NotImplementedError("diagnostic setup selects all source tendency fields")
     if value("num_dfi_radar", 0) != 0:
-        raise NotImplementedError("R4 diagnostic setup excludes DFI radar")
+        raise NotImplementedError("diagnostic setup excludes DFI radar")
     rayleigh = not (value("lsidea", False) or value("ral_ts", 0.) <= 0.
                     or value("prslrd0", 0.) == 0.)
     slots = {}
@@ -210,9 +217,9 @@ def prepare_r4_diagnostic_indices(physics_namelist: Mapping[str, Any], *,
     return DiagnosticIndices(dtidx, len(slots))
 
 
-def prepare_r4_physics_controls(physics_namelist: Mapping[str, Any], *,
+def prepare_physics_controls(physics_namelist: Mapping[str, Any], *,
     dt_physics: float, dt_dycore: float, device: torch.device | str) -> PhysicsSchemeControls:
-    """Defined R4 surface/prefix/PBL setup, without host containers.
+    """Defined surface/prefix/PBL setup, without captured host containers.
 
     GFS_typedefs supplies defaults, indices and source-ordered area scaling.
     The selected TEMPO allocation has one phy_f2d field and no SHOC fields.
@@ -223,11 +230,11 @@ def prepare_r4_physics_controls(physics_namelist: Mapping[str, Any], *,
             raise ValueError("physics setup requires positive static timesteps")
     def value(name, default):
         return _static_namelist_value(physics_namelist, name, default)
-    if (value("imp_physics", 99) != 88 or not value("satmedmf", False)
+    if (_required_namelist_value(physics_namelist, "imp_physics") != 88 or not value("satmedmf", False)
         or value("isatmedmf", 0) != 1 or value("do_mynnedmf", False)
         or value("do_shoc", False) or value("hybedmf", False)):
-        raise NotImplementedError("R4 physics setup requires TEMPO and SATMEDMF isatmedmf=1")
-    surface = prepare_r4_surface_controls(physics_namelist, timestep=dt_dycore)
+        raise NotImplementedError("physics setup requires TEMPO and SATMEDMF isatmedmf=1")
+    surface = prepare_surface_controls(physics_namelist, timestep=dt_dycore)
     dimensions = tuple(value(n, default) for n, default in (
         ("max_lon", 5000), ("max_lat", 2000), ("min_lon", 192), ("min_lat", 94)))
     if any(v <= 0 for v in dimensions):
@@ -279,18 +286,17 @@ class ConvectionSchemeControls:
     coefficients: Mapping[str, torch.Tensor]
 
 
-def prepare_r4_convection_controls(physics_namelist: Mapping[str, Any], *,
+def prepare_convection_controls(physics_namelist: Mapping[str, Any], *,
     dt_physics: float, dt_dycore: float, ncol: int, device: torch.device | str,
     frozen_unassigned_indices: Mapping[str, int], step_index: int = 1) -> ConvectionSchemeControls:
-    """Selected nonrestart SAMF core/post setup without host containers.
+    """Selected nonrestart SAMF core/post setup without captured containers.
 
-    Reuse the frozen R4 tracer contract and source packing rule. Coefficients live on the numerical
+    Reuse the tracer contract and source packing rule. Coefficients live on the numerical
     device; step flags use the static scheduler index checked by the device clock.
-    Five cap indices are unassigned on the source MPAS/TEMPO path.
-    Require the frozen-build zeros explicitly, not as portable source defaults.
-    Source setup also reads unset ntccn/ntccna; the frozen packing contract
-    fixes its resulting transport flags, not those members' initialization.
-    This does not prepare dtidx, ozone forcing, cloud or TEMPO-tail controls.
+    Five cap indices are unassigned on the source MPAS/TEMPO path; the caller gives the reference
+    build's zeros explicitly. Source setup also reads unset ntccn/ntccna; the packing contract
+    fixes the resulting transport flags. This does not prepare dtidx, ozone forcing, cloud or
+    TEMPO-tail controls.
     """
     for timestep in (dt_physics,dt_dycore):
         if type(timestep) not in (int,float) or not math.isfinite(timestep) or timestep <= 0:
@@ -304,13 +310,13 @@ def prepare_r4_convection_controls(physics_namelist: Mapping[str, Any], *,
         "do_mynnedmf","progsigma","progomega","do_ca","ca_closure","ca_entr",
         "ca_trigger","hwrf_samfdeep","hwrf_samfshal","sigmab_coldstart",
         "cplchm","cplaqm","cplcat","cpl_fire","rrfs_sd")}
-    if (value("imp_physics",99) != 88 or value("imfdeepcnv",1) != 2
+    if (_required_namelist_value(physics_namelist, "imp_physics") != 88 or value("imfdeepcnv",1) != 2
         or value("imfshalcnv",1) != 2 or not value("shal_cnv",False)
         or not flags["satmedmf"] or any(flags[n] for n in
             ("ras","cscnv","do_shoc","do_mynnedmf","progsigma","progomega","do_ca",
              "cplchm","cplaqm","cplcat","cpl_fire","rrfs_sd"))
         or value("pdfcld",False) or not value("cnvcld",False)):
-        raise NotImplementedError("R4 convection setup requires selected deterministic SAMF/TEMPO/SATMEDMF")
+        raise NotImplementedError("convection setup requires selected deterministic SAMF/TEMPO/SATMEDMF")
     if flags["qdiag3d"] and not flags["ldiag3d"]:
         raise ValueError("convection qdiag3d requires ldiag3d")
     unassigned = ("ntclamt","nthv","ntrz","ntgz","nthz")
@@ -321,7 +327,7 @@ def prepare_r4_convection_controls(physics_namelist: Mapping[str, Any], *,
         if type(index) is not int:
             raise TypeError(f"convection setup requires static integer {name}")
         if index != 0:
-            raise NotImplementedError(f"R4 frozen convection layout requires {name}=0")
+            raise NotImplementedError(f"convection layout requires {name}=0")
     layout = mpas_tempo_layout(ntc=0)
     values = {n:value(n,default) for n,default in {
         "clam_deep":.1,"c0s_deep":.002,"c1_deep":.002,"betal_deep":.05,"betas_deep":.05,
@@ -377,15 +383,15 @@ class MicrophysicsSchemeControls:
     is_photochem: torch.Tensor
 
 
-def prepare_r4_microphysics_controls(physics_namelist: Mapping[str, Any], *,
+def prepare_microphysics_controls(physics_namelist: Mapping[str, Any], *,
     dt_physics: float, dt_dycore: float, ncol: int, device: torch.device | str,
     frozen_unassigned_indices: Mapping[str, int], tempo_initialized: bool,
     step_index: int = 1) -> MicrophysicsSchemeControls:
-    """Selected ozone/SAMF/cloud/TEMPO/post controls, not table or state initialization.
+    """Selected ozone/SAMF/cloud/TEMPO/post controls (tables and state are initialized elsewhere).
 
     The caller must complete TEMPO preparation before setting tempo_initialized.
     The frozen dtidx remains a separate input. Source-declared rows and chemistry
-    process flags do not need host buffers or host reads from device tensors.
+    process flags do not need captured buffers or host reads from device tensors.
     """
     unset = ("ntclamt","nthv","ntrz","ntgz","nthz","ntccn")
     if not isinstance(frozen_unassigned_indices, Mapping) or set(frozen_unassigned_indices) != set(unset):
@@ -393,12 +399,12 @@ def prepare_r4_microphysics_controls(physics_namelist: Mapping[str, Any], *,
     if type(frozen_unassigned_indices["ntccn"]) is not int:
         raise TypeError("microphysics setup requires static integer ntccn")
     if frozen_unassigned_indices["ntccn"] != 0:
-        raise NotImplementedError("R4 frozen microphysics layout requires ntccn=0")
+        raise NotImplementedError("microphysics layout requires ntccn=0")
     if type(tempo_initialized) is not bool:
         raise TypeError("TEMPO preparation status must be static")
     if not tempo_initialized:
         raise ValueError("complete TEMPO preparation before microphysics setup")
-    convection = prepare_r4_convection_controls(physics_namelist,
+    convection = prepare_convection_controls(physics_namelist,
         dt_physics=dt_physics,dt_dycore=dt_dycore,ncol=ncol,device=device,step_index=step_index,
         frozen_unassigned_indices={n:frozen_unassigned_indices[n] for n in unset[:-1]})
     c = convection.control
@@ -415,13 +421,13 @@ def prepare_r4_microphysics_controls(physics_namelist: Mapping[str, Any], *,
         or value("lsm",1) != 2 or value("lkm",0) != 0
         or value("iopt_lake",2) != 2 or value("oz_phys",False)
         or not flags["oz_phys_2015"]):
-        raise NotImplementedError("microphysics setup selects R4 TEMPO/Noah-MP with inactive optional schemes")
+        raise NotImplementedError("microphysics setup selects TEMPO/Noah-MP with inactive optional schemes")
     radar = physics_namelist.get("fh_dfi_radar",(-2.e10,)*5)
     if type(radar) not in (list,tuple) or len(radar) != 5:
         raise TypeError("radar intervals require five static endpoints")
     radar = tuple(_static_namelist_value({"fh_dfi_radar":v},"fh_dfi_radar",-2.e10) for v in radar)
     if any(a > -1.e10 and b > -1.e10 for a,b in zip(radar,radar[1:])):
-        raise NotImplementedError("R4 microphysics does not activate radar-assimilation intervals")
+        raise NotImplementedError("microphysics does not activate radar-assimilation intervals")
     avg = value("avg_max_length",3600.)
     ratio = avg/dt_physics
     integral = math.floor(ratio)
@@ -486,18 +492,19 @@ def prepare_r4_microphysics_controls(physics_namelist: Mapping[str, Any], *,
 
 
 V17_DATA_YEARS = 2  # the initial year and the next: a run may cross one new year
+RADIATION_DATA_HOURS = 384.0  # the lead whose MERRA-2 months a case prepares
 
 
-def prepare_r4_radiation_config(physics_namelist: Mapping[str, Any], *,
+def prepare_radiation_config(physics_namelist: Mapping[str, Any], *,
     dt_physics: float, dt_dycore: float, initial_year: int, initial_month: int,
     jdat: torch.Tensor, solhr: torch.Tensor, frozen_smearclds: bool,
     input_dir=None, grid: Grid | None = None, aer_jdat: torch.Tensor | None = None,
-    forecast_hours: float = 384.0) -> RadiationConfig:
+    forecast_hours: float = RADIATION_DATA_HOURS) -> RadiationConfig:
     """Defined selected radiation controls with live device calendar inputs.
 
     GFS_typedefs leaves doGP_smearclds unassigned on the implicit-cloud path.
-    Require its frozen-build value explicitly; never invent a portable default.
-    This does not prepare gas/cloud tables or select a different source configuration.
+    The caller gives the reference build's value explicitly.
+    This does not prepare gas or cloud tables.
 
     The GFS v17 options read data files in ``input_dir`` (the run folder, the names the Fortran
     opens) during this host preparation: ``isol = 2`` (``solarconstant_noaa_an.txt``),
@@ -523,22 +530,22 @@ def prepare_r4_radiation_config(physics_namelist: Mapping[str, Any], *,
         "invalid radiation solar hour")
     def value(name, default):
         return _static_namelist_value(physics_namelist,name.lower(),default)
-    if (not value("do_rrtmgp",False) or value("imp_physics",99) != 88
+    if (not value("do_rrtmgp",False) or _required_namelist_value(physics_namelist, "imp_physics") != 88
         or not value("effr_in",False) or value("lsm",1) != 2
         or value("isol",0) not in (0, 2) or value("ictm",1) != 1 or value("ico2",0) not in (0, 2)
         or value("do_gpsw_glw",False) or value("do_mynnedmf",False)
         or value("dogp_sgs_cnv",False) or value("dogp_sgs_mynn",False)
         or (value("levr",-99) >= 0 and value("levr",-99) != 55)):
-        raise NotImplementedError("R4 radiation setup requires selected TEMPO/Noah-MP implicit-cloud RRTMGP")
+        raise NotImplementedError("radiation setup requires selected TEMPO/Noah-MP implicit-cloud RRTMGP")
     dimensions = {n:value(n,-999) for n in (
         "rrtmgp_ngptssw","rrtmgp_ngptslw","rrtmgp_nbandssw","rrtmgp_nbandslw")}
     if tuple(dimensions.values()) != (112,128,14,16):
-        raise NotImplementedError("R4 radiation setup requires the selected spectral tables")
+        raise NotImplementedError("radiation setup requires the selected spectral tables")
     gases = physics_namelist.get("active_gases","")
     if type(gases) is not str:
         raise TypeError("radiation setup requires static active_gases")
     if value("ngases",-999) != 6 or gases != "h2o_co2_o3_n2o_ch4_o2":
-        raise NotImplementedError("R4 radiation setup requires the selected six gases")
+        raise NotImplementedError("radiation setup requires the selected six gases")
     for name, selected in {
         "lw_file_gas":"rrtmgp-data-lw-g128-210809.nc",
         "sw_file_gas":"rrtmgp-data-sw-g112-210809.nc",
@@ -549,7 +556,7 @@ def prepare_r4_radiation_config(physics_namelist: Mapping[str, Any], *,
         if type(filename) is not str:
             raise TypeError(f"radiation setup requires static {name}")
         if filename != selected:
-            raise NotImplementedError(f"R4 radiation setup requires selected {name}")
+            raise NotImplementedError(f"radiation setup requires selected {name}")
     r1, slag, sdec, cdec = _solar_state(jdat,con_pi=UFS_CONSTANTS.PI,device=jdat.device)
     config = RadiationConfig(
         imp_physics=88,ntcw=2,ntiw=4,ntrw=3,ntsw=5,ntgl=6,ntinc=7,ntoz=10,ntrac=10,
@@ -632,13 +639,13 @@ class GWDSchemeControls:
     alpha_fd: torch.Tensor
 
 
-def prepare_r4_gwd_controls(physics_namelist: Mapping[str, Any],
+def prepare_gwd_controls(physics_namelist: Mapping[str, Any],
     ugwp_namelist: Mapping[str, Any], *, geometry: ReferenceGeometry,
     input_dir=None) -> GWDSchemeControls:
-    """Selected UGWP-v0/PSL (R4) or UGWP-v1/GSL (GFS v17) controls from source namelists.
+    """Selected UGWP-v0/PSL or UGWP-v1/GSL (GFS v17) controls from source namelists.
 
     Resolution stays the device integer from native reference geometry.
-    The nonstationary runtime implements the declared R4 launch/spectrum.
+    The current nonstationary runtime implements the declared launch/spectrum.
     Reject other initialization knobs rather than silently use those constants.
     UGWP v1 (do_ugwp_v1 without do_ugwp_v0) reads ugwp_limb_tau.nc from ``input_dir``.
     """
@@ -658,14 +665,14 @@ def prepare_r4_gwd_controls(physics_namelist: Mapping[str, Any],
         or any(value(n,False) for n in ("do_ugwp_v0_orog_only", "do_ugwp_v0_nst_only",
             "do_ugwp_v1", "do_ugwp_v1_orog_only", "do_ugwp_v1_w_gsldrag", "do_ngw_ec"))
         or value("spp_gwd",0) != 0):
-        raise NotImplementedError("R4 GWD setup requires deterministic UGWP-v0 and PSL SS/TOFD")
+        raise NotImplementedError("GWD setup requires deterministic UGWP-v0 and PSL SS/TOFD")
     for name, default, selected in (
         ("knob_ugwp_solver",1,2), ("knob_ugwp_doaxyz",1,1), ("knob_ugwp_doheat",1,1),
         ("knob_ugwp_dokdis",0,1), ("knob_ugwp_ndx4lh",2,1),
         ("knob_ugwp_version",0,0), ("launch_level",55,54),
     ):
         if _static_namelist_value(ugwp_namelist,name,default) != selected:
-            raise NotImplementedError(f"R4 UGWP initialization requires selected {name}={selected}")
+            raise NotImplementedError(f"UGWP initialization requires selected {name}={selected}")
     for name, default, selected in (
         ("knob_ugwp_source",(1,0,1,0),(1,1,0,0)),
         ("knob_ugwp_wvspec",(1,32,32,32),(1,25,25,25)),
@@ -678,12 +685,12 @@ def prepare_r4_gwd_controls(physics_namelist: Mapping[str, Any],
             raise TypeError(f"UGWP namelist {name} requires four static values")
         actual = tuple(_static_namelist_value({name:v},name,d) for v,d in zip(actual,default))
         if actual != selected:
-            raise NotImplementedError(f"R4 UGWP initialization requires selected {name}")
+            raise NotImplementedError(f"UGWP initialization requires selected {name}")
     resolution = geometry.lonr
     if (not isinstance(resolution,torch.Tensor) or resolution.shape != () or resolution.dtype not in (torch.int32,torch.int64)
         or geometry.ak.shape != (56,) or geometry.ak.dtype != torch.float64
         or resolution.device != geometry.ak.device):
-        raise ValueError("R4 GWD setup requires device-local 55-level reference geometry")
+        raise ValueError("GWD setup requires device-local 55-level reference geometry")
     torch_compat.assert_async(resolution > 0, "nonpositive GWD reference resolution")
     coefficients = physics_namelist.get("cdmbgwd",(2.,.25,1.,1.))
     if type(coefficients) not in (list,tuple) or len(coefficients) != 4:
@@ -837,7 +844,7 @@ def initialize_bridge(
 
     MPAS dynamics initialization must precede this call. CCPP lifecycle containers
     outside this bridge remain separate work; this does not execute physics_init.
-    The second surface mapping must consume actual lifecycle carries, not repeat
+    The second surface mapping reads the lifecycle carries and does not repeat
     this allocation. Stateout stays at its source allocation value until seeding.
     """
     if config.get("physical_constants_profile") != "ufs":
@@ -856,14 +863,14 @@ def initialize_bridge(
         or (halo is None and (n_cells_global != nc or mpi_size != 1))
         or (halo is not None and (mpi_size < 2 or n_cells_global <= nc))
     ):
-        raise ValueError("first R4 bridge requires a fully owned one-rank domain or a partition with its halo exchanger")
+        raise ValueError("first bridge requires a fully owned one-rank domain or a partition with its halo exchanger")
     if type(owned) is not int or owned != nc or type(values.get("nCells")) is not int:
         raise ValueError(
-            "first R4 bridge requires static owned native cell metadata"
+            "first bridge requires static owned native cell metadata"
         )
     if values["scalars"].shape[2] != 10 or surface_control.ntqv != 1:
         raise ValueError(
-            "first R4 bridge requires its ten-tracer layout and vapor slot one"
+            "first bridge requires its ten-tracer layout and vapor slot one"
         )
     device, dtype = values["rho_zz"].device, values["rho_zz"].dtype
     # Owned surface-pressure storage is overwritten by the native projection.
@@ -897,12 +904,12 @@ def initialize_bridge(
         atmosphere,
         ProjectionMesh.from_mpas_state(values),
         target,
-        tracers=r4_tracer_contract(),
+        tracers=tracer_contract(),
     )
     atmosphere = replace(atmosphere, surface_pressure=projected.surface_pressure)
     values["surface_pressure"] = projected.surface_pressure
     grid = project_grid(
-        Grid.allocate_r4(ncol=nc, device=device, dtype=dtype),
+        Grid.allocate(ncol=nc, device=device, dtype=dtype),
         n_cells_solve=nc,
         lat_cell=values["latCell"],
         lon_cell=values["lonCell"],
@@ -915,7 +922,7 @@ def initialize_bridge(
     initialized_surface = initialize_surface(
         surface,
         projected.statein,
-        Sfcprop.allocate_r4(ncol=nc, device=device, dtype=dtype),
+        Sfcprop.allocate(ncol=nc, device=device, dtype=dtype),
         torch.zeros(nc, dtype=dtype, device=device),
         surface_control,
         soil,

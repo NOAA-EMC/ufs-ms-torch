@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Coupled steps replayed as CUDA graphs, one graph per step variant (``cycle.step_variant``).
 
-An execution policy around ``run_coupled_cycle``, not a second numerical path: each graph records
+An execution policy around ``run_coupled_cycle`` with the same numerics: each graph records
 one ordinary step and copies its boundary back into the recorded inputs
 (``mpas_pytorch.cuda_graph_timestep.TimestepGraph``), so every replay advances the same tensors.
 The boundary is the coupled state flattened to path -> leaf, without the static step index, which
@@ -19,7 +19,7 @@ pass through unchanged.
 
 A replay records no autograd graph and no forward-mode tangents. Under a derivative request (grad
 mode or an active dual level) the driver therefore advances with ordinary steps
-(``run_coupled_interval``), the differentiable path.
+(``run_coupled_interval``).
 
 Replays accumulate the compaction overflow flag; the driver reads it every
 ``runtime_policy.overflow_check_steps()`` replays (one host sync per window). On overflow it restores
@@ -30,8 +30,9 @@ step before it records again, so compiled regions that read the raised capacity 
 CUDA-graph capture. Every ordinary step drops the recorded graphs first: a graph keeps its private
 memory pool reserved, so no ordinary step runs beside one (each variant records once more after it).
 The restore point holds only the boundary tensors the steady variants' ordinary steps wrote (the mesh
-and other read-only tensors are left out), in buffers kept across windows (pinned host memory on
-CUDA, filled and read back with stream-ordered copies).
+and other read-only tensors are left out), in device memory taken per window from the caching allocator,
+filled and read back with one stream-ordered ``_foreach_copy_`` each (pinned host memory under
+``runtime_policy.set_restore_point_on_host``, for meshes whose restore point does not fit the device).
 
 ``StepGraphRunner`` keeps the graphs, the steady variants and the boundary across calls, so a
 forecast advanced interval by interval records each variant once.
@@ -61,11 +62,24 @@ from ufs_physics_common.compaction import overflowed_regions, reset_overflow
 from .cycle import (COMPACTION_LOG, CoupledCycleState, frozen_seed_stream, prepare_step, run_coupled_cycle,
     run_coupled_interval, step_variant)
 from .distributed import all_ranks, consensus_regions
-from .runtime_policy import overflow_check_steps, raise_compaction, step_graphs_enabled
+from .runtime_policy import overflow_check_steps, raise_compaction, restore_point_on_host, step_graphs_enabled
 
 _PLAIN = (type(None), bool, int, float, str, bytes)
-# Steps run as ordinary steps, graphs recorded and replays, over the process.
-COUNTS = {"ordinary": 0, "recorded": 0, "replayed": 0}
+# Steps run as ordinary steps, graphs recorded and replays, over the process (evidence of use).
+COUNTS = {"ordinary": 0, "recorded": 0, "replayed": 0, "capture_compiles": 0}
+# Dynamo's refusal to compile while a CUDA graph records (torch 2.15 ``convert_frame.trace_frame``).
+CAPTURE_COMPILE_MESSAGE = "cannot JIT compile during CUDA graph capture"
+
+
+def compiles_during_capture(error: BaseException) -> bool:
+    """Whether ``error`` (or an error it was raised from) is Dynamo refusing to compile inside a capture."""
+    seen = set()
+    while error is not None and id(error) not in seen:
+        if CAPTURE_COMPILE_MESSAGE in str(error):
+            return True
+        seen.add(id(error))
+        error = error.__cause__ or error.__context__
+    return False
 
 
 def flatten_state(state: CoupledCycleState) -> tuple[dict[str, Any], dict[str, _TensorStamp]]:
@@ -274,8 +288,9 @@ class StepGraphRunner:
     ``graph`` builds a recorder with TimestepGraph's interface (default: TimestepGraph on CUDA, the
     eager emulator elsewhere). ``donated`` names tensors of the input state that the caller hands over:
     the runner writes them in place. Every other input tensor belongs to the caller and is copied before
-    its first write. The runner keeps no reference to the donated tensors beyond its boundary. ``events`` lists (step, action) with action ordinary, recorded, replayed
-    or overflow (the window of that step reruns); ``restore`` counts the bytes the window restore points
+    its first write. The runner keeps no reference to the donated tensors beyond its boundary. ``events`` lists (step, action) with action ordinary, recorded, replayed,
+    capture-compile (a recording met an uncompiled region: the step reruns ordinarily) or overflow (the window of
+    that step reruns); ``restore`` counts the bytes the window restore points
     copy and the bytes a copy of every boundary tensor would take.
     """
 
@@ -352,23 +367,23 @@ class StepGraphRunner:
 
     def _open_window(self, step: int, key: tuple, device: torch.device) -> None:
         reset_overflow(device)
-        cuda = device.type == "cuda"
-        paths = self._restore_paths()
-        saved = {}
-        for k in paths:
-            value, buffer = self.boundary[k], self._saved.get(k)
-            if buffer is None or buffer.size() != value.size() or buffer.dtype != value.dtype:
-                # On CUDA the restore point is pinned host memory (device memory of large meshes).
-                buffer = torch.empty(value.size(), dtype=value.dtype, device="cpu" if cuda else value.device,
-                                     pin_memory=cuda)
-            saved[k] = buffer.copy_(value, non_blocking=cuda)
+        host = restore_point_on_host()
+        # The previous window's buffers are released first: the caching allocators (device, and pinned host) hand
+        # the same blocks to the new ones, so no window holds two restore points.
+        self._saved = {}
+        saved = {k: torch.empty(self.boundary[k].size(), dtype=self.boundary[k].dtype,
+                                device="cpu" if host else self.boundary[k].device,
+                                pin_memory=host and self.boundary[k].is_cuda)
+                 for k in self._restore_paths()}
+        if saved:
+            torch._foreach_copy_(list(saved.values()), [self.boundary[k] for k in saved], non_blocking=host)
         self._saved = saved
         # Tensors outside the restore point (no saved path holds them or their base): no replay may write them.
         held = {id(self.boundary[k]) for k in saved}
         excluded = {k: v for k, v in self.boundary.items() if isinstance(v, torch.Tensor) and id(v) not in held
                     and (v._base is None or id(v._base) not in held)}
         self.window = {"step": step, "key": key, "excluded": excluded, "versions": _versions(excluded),
-                       "finite": _finite_paths(self.boundary)}
+                       "finite": _finite_paths(self.boundary), "host": host}
         self.restore["windows"] += 1
         self.restore["bytes"] += sum(b.numel() * b.element_size() for b in saved.values())
         self.restore["full_bytes"] += sum(v.numel() * v.element_size() for v in self.boundary.values()
@@ -385,9 +400,9 @@ class StepGraphRunner:
             return False
         for name in regions:
             COMPACTION_LOG.append((start["step"], raise_compaction(name)))
-        cuda = device.type == "cuda"
-        for k, v in self._saved.items():
-            self.boundary[k].copy_(v, non_blocking=cuda)
+        if self._saved:
+            torch._foreach_copy_([self.boundary[k] for k in self._saved], list(self._saved.values()),
+                                 non_blocking=start["host"])
         _restamp_finite(self.boundary, start["finite"])
         self.stamps = self.live["stamps"] = restamp(self.boundary, self.named[start["key"]])  # new versions
         self._capacity_raised()
@@ -507,8 +522,28 @@ class StepGraphRunner:
                 self._open_window(step, key, device)
                 replays = 0
             # cost_meter: the replay is timed whole (the first one also records); off, a null context.
-            with frozen_seed_stream(), cost_meter.replay(step, recorded=self.events[-1:] == [(step, "recorded")]):
-                self.boundary = self.graphs[key](self.boundary)
+            recording = self.events[-1:] == [(step, "recorded")]
+            try:
+                with frozen_seed_stream(), cost_meter.replay(step, recorded=recording):
+                    self.boundary = self.graphs[key](self.boundary)
+            except Exception as error:
+                if not (recording and compiles_during_capture(error)):
+                    raise
+                # A compiled region met inputs it has not compiled for (a compacted shape or a set of falling
+                # hydrometeors first seen in this step), and a capture cannot compile. A capture runs no kernels,
+                # so the boundary is unchanged: the recording is dropped, the step runs ordinarily (compiling
+                # them) and the variant records again at a later step.
+                del self.graphs[key]
+                if device.type == "cuda":
+                    if torch.cuda.is_current_stream_capturing():
+                        raise RuntimeError("a refused step-graph recording left the stream capturing") from error
+                    torch.cuda.synchronize(device)
+                error = None  # the traceback holds the attempt's tensors (graph-pool memory)
+                self._drop_graphs(device)  # frees the pool before the ordinary step
+                self.steady.discard(key)
+                COUNTS["capture_compiles"] += 1
+                self.events.append((step, "capture-compile"))
+                continue
             _restamp_finite(self.boundary, self.finite[key])
             COUNTS["replayed"] += 1
             self.events.append((step, "replayed"))

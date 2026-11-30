@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Selected R4 PSL small-scale gravity-wave drag and turbulent form drag."""
+"""Selected PSL small-scale gravity-wave drag and turbulent form drag."""
 
 import math
 from collections.abc import Mapping
@@ -11,37 +11,8 @@ from mpas_pytorch import _torch_compat as torch_compat
 from gfs_surface_layer_torch.driver import CP, GRAV, RD, RVRDM1
 from sa_tke_edmf_torch.diagnostics import add_diagnostic_
 
-from .containers import Statein, static_tensor
-from .grid import Grid
-from .physics_prefix import PhysicsPrefixResult
+from .containers import static_tensor
 from .precision import WORKING_DTYPES
-
-
-def small_scale_gwd_inputs(
-    statein: Statein, grid: Grid, prefix: PhysicsPrefixResult,
-    legacy: Mapping[str, torch.Tensor], hpbl: torch.Tensor, *,
-    dtp: torch.Tensor, control: Mapping[str, object],
-) -> dict[str, torch.Tensor]:
-    """Bind PSL after legacy drag without reinitializing its updated elevation.
-
-    Sequential updating, when selected, applies legacy drag once to private
-    winds. The next solver always consumes legacy's inout elvmax.
-    """
-    work = prefix.interstitial
-    u, v = statein.ugrs, statein.vgrs
-    if control["ugwp_seq_update"] and (control["do_gsl_drag_ss"] or control["do_gsl_drag_tofd"]):
-        u = u + legacy["b"] * dtp
-        v = v + legacy["a"] * dtp
-    return {
-        "u1": u, "v1": v, "t1": statein.tgrs,
-        "q1": statein.qgrs[:, :, 0], "hpbl": hpbl, "br1": work["rb"],
-        "slmsk": prefix.sfcprop.slmsk, "vtype": prefix.sfcprop.vtype,
-        "dx": grid.dx, "var": prefix.sfcprop.hprime[:, 0],
-        "elvmax": legacy["elvmax"],
-        **{n: getattr(statein, n) for n in ("prsi", "prsl", "prslk", "phil", "phii")},
-        **{n: work[n] for n in ("del", "kpbl", "varss", "oa4ss", "clxss")},
-        "dtend": prefix.carry.intdiag["dtend"],
-    }
 
 
 def drag_suite_psl(
@@ -50,7 +21,7 @@ def drag_suite_psl(
 ) -> dict[str, torch.Tensor]:
     """Port drag_suite_psl: SS, then TOFD, then large-scale GWD plus blocking (LS/BL).
 
-    R4 (unified_ugwp) runs SS/TOFD after legacy gwdps; GFS v17 (ugwpv1_gsldrag) runs
+    UGWP v0 (unified_ugwp) runs SS/TOFD after legacy gwdps; GFS v17 (ugwpv1_gsldrag) runs
     LS/BL and TOFD here. The source's gsd_diss_ht_opt=0 leaves temperature tendency at zero.
     dx_factor_scale (parameter scale gwd.dx_factor, a device-local scalar in the working dtype, or its 1-element
     view as a compiled region's argument) multiplies the LS effective length cleff = psl_gwd_dx_factor*dx; None

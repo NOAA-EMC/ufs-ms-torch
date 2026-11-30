@@ -25,7 +25,6 @@ class TableArraySpec:
     filename: str
     shape: tuple[int, ...]
     dtype: np.dtype[Any]
-    offset: int = 0
 
     @property
     def entries(self) -> int:
@@ -52,16 +51,7 @@ class TempoFrozenTables:
     mmap_enabled: bool
 
 
-    def native_array(self, name: str) -> np.ndarray:
-        return np.asarray(
-            self.arrays[name], dtype=self.arrays[name].dtype.newbyteorder("=")
-        )
-
-
 F64 = np.dtype(">f8")
-
-
-F32 = np.dtype(">f4")
 
 
 FREEZE_QR_SHAPE = (37, 37, 45, 55)
@@ -74,9 +64,6 @@ QR_ACR_QS_SHAPE = (37, 9, 37, 37)
 
 
 QR_ACR_QG_SHAPE = (37, 37, 9, 37, 37)
-
-
-CCN_SHAPE = (7, 9, 7, 5, 4)
 
 
 TABLE_SPECS: tuple[TableArraySpec, ...] = (
@@ -103,16 +90,13 @@ TABLE_SPECS: tuple[TableArraySpec, ...] = (
     TableArraySpec("tcr_gacr", "qr_acr_qg_data_tempo_v3", QR_ACR_QG_SHAPE, F64),
     TableArraySpec("tnr_racg", "qr_acr_qg_data_tempo_v3", QR_ACR_QG_SHAPE, F64),
     TableArraySpec("tnr_gacr", "qr_acr_qg_data_tempo_v3", QR_ACR_QG_SHAPE, F64),
-    TableArraySpec("tnccn_act", "ccn_activate.bin", CCN_SHAPE, F32, offset=4),
 )
 
 
 def table_file_expected_bytes() -> dict[str, int]:
     totals: dict[str, int] = {}
     for spec in TABLE_SPECS:
-        totals[spec.filename] = max(totals.get(spec.filename, 0), spec.offset)
-        totals[spec.filename] += spec.byte_count
-    totals["ccn_activate.bin"] += 4
+        totals[spec.filename] = totals.get(spec.filename, 0) + spec.byte_count
     return totals
 
 
@@ -126,7 +110,6 @@ def load_tables(
     file_records: list[TableFileRecord] = []
     arrays: dict[str, np.ndarray] = {}
     offsets = {filename: 0 for filename in expected_sizes}
-    offsets["ccn_activate.bin"] = 4
 
     for filename, expected in expected_sizes.items():
         path = root / filename
@@ -139,9 +122,7 @@ def load_tables(
                 filename=filename,
                 expected_bytes=expected,
                 observed_bytes=observed,
-                access="sequential_record"
-                if filename == "ccn_activate.bin"
-                else "stream",
+                access="stream",
                 status=status,
             )
         )
@@ -151,12 +132,11 @@ def load_tables(
             )
 
     for spec in TABLE_SPECS:
-        offset = spec.offset if spec.offset else offsets[spec.filename]
+        offset = offsets[spec.filename]
         path = root / spec.filename
         arrays[spec.name] = read_table_array(path, spec, offset=offset, mmap=mmap)
         offsets[spec.filename] = offset + spec.byte_count
 
-    validate_ccn_record_markers(root / "ccn_activate.bin", TABLE_SPECS[-1].byte_count)
     return TempoFrozenTables(
         arrays=arrays,
         file_records=tuple(file_records),
@@ -188,17 +168,6 @@ def read_table_array(
     return np.array(
         data.reshape(spec.shape, order="F"), dtype=spec.dtype.newbyteorder("=")
     )
-
-
-def validate_ccn_record_markers(path: Path, payload_bytes: int) -> None:
-    with path.open("rb") as handle:
-        head = int.from_bytes(handle.read(4), byteorder="big", signed=False)
-        handle.seek(4 + payload_bytes)
-        tail = int.from_bytes(handle.read(4), byteorder="big", signed=False)
-    if head != payload_bytes or tail != payload_bytes:
-        raise ValueError(
-            f"CCN record markers are {head}/{tail}, expected {payload_bytes}"
-        )
 
 
 CHECKPOINT_FIELDS = (
@@ -295,12 +264,6 @@ TEND_WORK_FIELDS = (
     "pnc_wcd",
     "prv_rev",
     "pnr_rev",
-    "pna_rca",
-    "pna_sca",
-    "pna_gca",
-    "pnd_rcd",
-    "pnd_scd",
-    "pnd_gcd",
 )
 
 
@@ -317,8 +280,6 @@ TENDENCY_FIELDS = (
     "nrten",
     "ncten",
     "ngten",
-    "nwfaten",
-    "nifaten",
 )
 
 
@@ -360,27 +321,6 @@ PRECIP_DIAG_FIELDS = (
 
 
 EPS = np.float64(1.0e-15)
-
-
-NACCN0 = np.float64(300.0e6)
-
-
-NACCN1 = np.float64(50.0e6)
-
-
-NAIN0 = np.float64(1.5e6)
-
-
-NAIN1 = np.float64(0.5e6)
-
-
-NWFA_DEFAULT = np.float64(11.1e6)
-
-
-NIFA_DEFAULT = np.float64(0.5e6 * 0.01)
-
-
-AERO_MAX = np.float64(9999.0e6)
 
 
 PI = _HOST.pi
@@ -592,9 +532,6 @@ CSE = np.array(
 
 
 CSG = np.array([math.gamma(float(value)) for value in CSE], dtype=np.float64)
-
-
-NT_C_MAX = np.float64(1999.0e6)
 
 
 NT_C_MIN = np.float64(2.0)
@@ -973,17 +910,6 @@ DEMOTT_NUC_SSATI = np.float64(0.25)
 DEMOTT_NUC_TEMPC = np.float64(-20.0)
 
 
-R_UNI = _HOST.r_uni
-
-
-RHO_NOT0 = np.float64(101325.0) / (RDRY * T0)
-
-
-AR_VOLUME = (
-    np.float64(4.0) / np.float64(3.0) * PI * np.float64(2.5e-6) ** np.float64(3.0)
-)
-
-
 R_C = np.array(R_R, dtype=np.float64, copy=True)
 
 
@@ -1244,32 +1170,7 @@ T1_QG_ME = PI * np.float64(4.0) * C_CUBE * OLFUS * np.float64(0.86) * CGG[9, 0]
 TIMESTEP_CONVERSION_RIME_TO_RAIN = np.float64(120.0)
 
 
-WF_AEROSOL_SIZE = np.float64(0.04e-6)
-
-
-IF_AEROSOL_SIZE = np.float64(0.8e-6)
-
-
-BOLTZMAN = np.float64(1.3806503e-23)
-
-
-MEANPATH = np.float64(0.0256e-6)
-
-
 LFUS = LSUB - LVAP0
-
-
-TA_NA = np.array([10.0, 31.6, 100.0, 316.0, 1000.0, 3160.0, 10000.0], dtype=np.float64)
-
-
-TA_WW = np.array(
-    [0.01, 0.0316, 0.1, 0.316, 1.0, 3.16, 10.0, 31.6, 100.0], dtype=np.float64
-)
-
-
-TA_TK = np.array(
-    [243.15, 253.15, 263.15, 273.15, 283.15, 293.15, 303.15], dtype=np.float64
-)
 
 
 T1_QR_EV = np.float64(0.78) * CRG[9]
@@ -1321,15 +1222,6 @@ AV_G_OLD = np.float64(442.0)
 BV_G_OLD = np.float64(0.89)
 
 
-A_COEFF = np.float64(0.47244157)
-
-
-B_COEFF = np.float64(0.54698726)
-
-
-EARTH_GRAVITY = np.float64(9.8)
-
-
 AV_I = np.float64(1493.9)
 
 
@@ -1340,113 +1232,3 @@ def segment_i_hgfrz() -> np.float64:
     return np.float64(235.16)
 
 
-NHBINS = 50
-
-
-HAIL_CONC_THRESHOLD = np.float64(0.0005)
-
-
-def _hail_bins() -> tuple[np.ndarray, np.ndarray]:
-    edges = np.empty(NHBINS + 1, dtype=np.float64)
-    edges[0] = 500.0e-6
-    edges[-1] = 0.075
-    for index in range(1, NHBINS):
-        edges[index] = np.exp(
-            (index / NHBINS) * np.log(edges[-1] / edges[0]) + np.log(edges[0])
-        )
-    bins = np.sqrt(edges[:-1] * edges[1:])
-    widths = edges[1:] - edges[:-1]
-    return bins, widths
-
-
-RADAR_BINS = 50
-
-
-MELT_OUTSIDE = np.float64(0.9)
-
-
-LAMBDA_RADAR = np.float64(0.10)
-
-
-_OBMS = np.float64(1.0) / BM_S
-
-
-_OCMS = OAMS**_OBMS
-
-
-def complex_water_ray(lambda_radar: float, temperature_celsius: float) -> np.complex128:
-    """Complex refractive index of water from Ray (1972)."""
-
-    wavelength = np.float64(lambda_radar)
-    temp = np.float64(temperature_celsius)
-    epsinf = 5.27137 + 0.02164740 * temp - 0.00131198 * temp * temp
-    epss = 78.54 * (
-        1.0
-        - 4.579e-3 * (temp - 25.0)
-        + 1.190e-5 * (temp - 25.0) * (temp - 25.0)
-        - 2.800e-8 * (temp - 25.0) * (temp - 25.0) * (temp - 25.0)
-    )
-    alpha = -16.8129 / (temp + 273.16) + 0.0609265
-    lambdas = 0.00033836 * np.exp(2513.98 / (temp + 273.16)) * 1.0e-2
-    ratio = lambdas / wavelength
-    nenner = 1.0 + 2.0 * ratio ** (1.0 - alpha) * np.sin(alpha * PI * 0.5)
-    nenner = nenner + ratio ** (2.0 - 2.0 * alpha)
-    epsr = (
-        epsinf
-        + ((epss - epsinf) * (ratio ** (1.0 - alpha) * np.sin(alpha * PI * 0.5) + 1.0))
-        / nenner
-    )
-    epsi = (
-        (epss - epsinf) * (ratio ** (1.0 - alpha) * np.cos(alpha * PI * 0.5))
-    ) / nenner
-    epsi = epsi + wavelength * 1.25664 / 1.88496
-    return np.complex128(np.sqrt(np.complex128(complex(epsr, -epsi))))
-
-
-def complex_ice_maetzler(
-    lambda_radar: float, temperature_celsius: float
-) -> np.complex128:
-    """Complex refractive index of ice from Maetzler (1998)."""
-
-    wavelength = np.float64(lambda_radar)
-    temp = np.float64(temperature_celsius)
-    c_light = 2.99e8
-    tk = temp + 273.16
-    frequency = c_light / wavelength * 1.0e-9
-    b1 = 0.0207
-    b2 = 1.16e-11
-    b = 335.0
-    exp_b = np.exp(b / tk)
-    deltabeta = np.exp(-10.02 + 0.0364 * (tk - 273.16))
-    betam = (b1 / tk) * (exp_b / ((exp_b - 1.0) ** 2.0)) + b2 * frequency * frequency
-    beta = betam + deltabeta
-    theta = 300.0 / tk - 1.0
-    alfa = (0.00504 + 0.0062 * theta) * np.exp(-22.1 * theta)
-    refractive_index = complex(
-        3.1884 + 9.1e-4 * (tk - 273.16), alfa / frequency + beta * frequency
-    )
-    return np.complex128(np.sqrt(np.conj(np.complex128(refractive_index))))
-
-
-def _create_bins_with_widths(
-    numbins: int, lowbin: float, highbin: float
-) -> tuple[np.ndarray, np.ndarray]:
-    xdx = np.empty(numbins + 1, dtype=np.float64)
-    xdx[0] = lowbin
-    xdx[numbins] = highbin
-    for n in range(1, numbins):
-        xdx[n] = np.exp(
-            float(n) / float(numbins) * np.log(xdx[numbins] / xdx[0]) + np.log(xdx[0])
-        )
-    bins = np.sqrt(xdx[:-1] * xdx[1:])
-    widths = xdx[1:] - xdx[:-1]
-    return bins, widths
-
-
-def _simpson_weights(numbins: int) -> np.ndarray:
-    weights = np.zeros(numbins + 1, dtype=np.float64)
-    for n in range(0, numbins - 1, 2):
-        weights[n] = weights[n] + 1.0 / 3.0
-        weights[n + 1] = weights[n + 1] + 4.0 / 3.0
-        weights[n + 2] = weights[n + 2] + 1.0 / 3.0
-    return weights[:numbins]

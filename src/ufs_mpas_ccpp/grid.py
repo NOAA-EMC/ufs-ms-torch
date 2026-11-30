@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Selected R4 grid allocation and MPAS-to-CCPP geometry mapping."""
+"""Selected grid allocation and MPAS-to-CCPP geometry mapping."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from .precision import WORKING_DTYPES
 
 @dataclass(frozen=True)
 class Grid:
-    """GFS_grid_type pointers allocated in R4, including ozone lifecycle carries."""
+    """GFS_grid_type pointers, including ozone lifecycle carries."""
 
     xlon: torch.Tensor
     xlat: torch.Tensor
@@ -31,7 +31,7 @@ class Grid:
     jindx2_o3: torch.Tensor
 
     @classmethod
-    def allocate_r4(cls, *, ncol: int, device: torch.device | str, dtype: torch.dtype = torch.float64) -> Grid:
+    def allocate(cls, *, ncol: int, device: torch.device | str, dtype: torch.dtype = torch.float64) -> Grid:
         if type(ncol) is not int or ncol <= 0:
             raise ValueError("Grid allocation requires a positive integer ncol")
         return cls(

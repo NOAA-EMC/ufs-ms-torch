@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Live R4 NSST surface update, with source-ordered masks and guess restoration."""
+"""Live NSST surface update, with source-ordered masks and guess restoration."""
 
 from __future__ import annotations
 
@@ -52,7 +52,7 @@ class NSSTControl:
         ):
             raise TypeError("NSST control vector must contain static integers")
         if self.nstf_name != (2, 1, 0, 0, 0):
-            raise NotImplementedError("NSST requires the selected R4 control vector")
+            raise NotImplementedError("NSST requires the selected control vector")
         if self.cplflx:
             raise NotImplementedError("mediator-coupled NSST pre-call is not ported")
         if (

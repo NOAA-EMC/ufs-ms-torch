@@ -39,7 +39,7 @@ from .dynamics import (
 )
 from .grid import Grid, GridProjection, project_grid
 from .gwd import apply_gwd_pre, orographic_gwd_inputs, gwdps
-from .gwd_small_scale import drag_suite_psl, small_scale_gwd_inputs
+from .gwd_small_scale import drag_suite_psl
 from .gwd_nonstationary import latitude_wave_stress, nonstationary_gwd, wave_spectrum
 from .gwd_unified import apply_unified_gwd, unified_gwd
 from .gwd_post import apply_gwd_post, generic_gwd_post, unified_gwd_post
@@ -54,14 +54,14 @@ from .initialization import (
     MicrophysicsSchemeControls,
     initialize_bridge,
     initialize_reference_geometry,
-    prepare_r4_surface_controls,
-    prepare_r4_physics_controls,
+    prepare_surface_controls,
+    prepare_physics_controls,
     DiagnosticIndices,
-    prepare_r4_diagnostic_indices,
-    prepare_r4_gwd_controls,
-    prepare_r4_radiation_config,
-    prepare_r4_convection_controls,
-    prepare_r4_microphysics_controls,
+    prepare_diagnostic_indices,
+    prepare_gwd_controls,
+    prepare_radiation_config,
+    prepare_convection_controls,
+    prepare_microphysics_controls,
 )
 from .land import (
     apply_noahmp,
@@ -120,7 +120,7 @@ from .projection import (
     TracerContract,
     hydrostatic_pressure,
     project_atmosphere,
-    r4_tracer_contract,
+    tracer_contract,
 )
 from .radiation import (
     NativeRadiationResult,
@@ -139,9 +139,7 @@ from .radiation_scaling import (
 from .radiation_seeds import (
     RadiationSeeds,
     advance_mpas_radiation_seeds,
-    radiation_permutation_seed,
     radiation_seed_offset,
-    random_index,
 )
 from .refresh import (
     DiagnosticRefresh,
@@ -173,15 +171,15 @@ __all__ = [
     "GWDSchemeControls",
     "ConvectionSchemeControls",
     "MicrophysicsSchemeControls",
-    "prepare_r4_physics_controls",
+    "prepare_physics_controls",
     "DiagnosticIndices",
-    "prepare_r4_diagnostic_indices",
-    "prepare_r4_gwd_controls",
-    "prepare_r4_radiation_config",
-    "prepare_r4_convection_controls",
-    "prepare_r4_microphysics_controls",
+    "prepare_diagnostic_indices",
+    "prepare_gwd_controls",
+    "prepare_radiation_config",
+    "prepare_convection_controls",
+    "prepare_microphysics_controls",
     "SurfaceSchemeControls",
-    "prepare_r4_surface_controls",
+    "prepare_surface_controls",
     "physical_reservoirs",
     "CoupledCycleState",
     "CoupledCycleResult",
@@ -241,7 +239,6 @@ __all__ = [
     "commit_microphysics",
     "advance_physics_dynamics",
     "drag_suite_psl",
-    "small_scale_gwd_inputs",
     "apply_pbl_pre",
     "get_phi",
     "interstitial_3",
@@ -297,9 +294,7 @@ __all__ = [
     "prepare_timestep_clock",
     "RadiationSeeds",
     "advance_mpas_radiation_seeds",
-    "radiation_permutation_seed",
     "radiation_seed_offset",
-    "random_index",
     "LandInitializationTables",
     "initialize_noahmp_cold_surface",
     "Grid",
@@ -350,5 +345,5 @@ __all__ = [
     "hydrostatic_pressure",
     "initialize_surface",
     "project_atmosphere",
-    "r4_tracer_contract",
+    "tracer_contract",
 ]

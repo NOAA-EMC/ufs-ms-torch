@@ -1,0 +1,220 @@
+&atmos_model_nml
+    blocksize = 163842
+    dycore_only = .false.
+    debug = .true.
+    ccpp_suite = 'MPAS_GFS_v17_target'
+    ic_filename = 'gfs.20240521.00Z.x1.163842.init.nc'
+    lbc_filename = ''
+    regional = .false.
+    stream_list_history = 'stream_list.atmosphere.output'
+    stream_list_restart = 'stream_list.atmosphere.output'
+    stream_list_diag = 'stream_list.atmosphere.diagnostics'
+/
+
+&gfs_physics_nml
+    fhzero = 1.0
+    fhzero_array = 1.0, 0.0
+    fhzero_fhour = 24.0, 0.0
+    imp_physics = 88
+    effr_in = .true.
+    iaer = 1011
+    ialb = 2
+    iems = 2
+    isubc_sw = 2
+    isubc_lw = 2
+    lsm = 2
+    ivegsrc = 1
+    isot = 1
+    nvegcat = 20
+    nsoilcat = 19
+    nstf_name = 2, 1, 0, 0, 0
+    do_mynnedmf = .false.
+    do_mynnsfclay = .false.
+    sfclay_compute_flux = .true.
+    sfclay_compute_diag = .true.
+    sedi_semi = .true.
+    decfl = 10
+    ldiag3d = .false.
+    qdiag3d = .false.
+    satmedmf = .true.
+    isatmedmf = 1
+    shal_cnv = .true.
+    trans_trac = .true.
+    cnvcld = .true.
+    imfshalcnv = 2
+    imfdeepcnv = 2
+    ras = .false.
+    gwd_opt = 2
+    do_ugwp = .false.
+    do_tofd = .false.
+    do_ugwp_v0 = .false.
+    do_ugwp_v1 = .true.
+    do_ugwp_v0_orog_only = .false.
+    do_ugwp_v0_nst_only = .false.
+    do_gsl_drag_ls_bl = .true.
+    do_gsl_drag_ss = .false.
+    do_gsl_drag_tofd = .true.
+    do_ugwp_v1_orog_only = .false.
+    do_gwd_opt_psl = .true.
+    cdmbgwd = 40.0, 1.77, 1.0, 1.0
+    cnvgwd = .true.
+    tend_opt_swrad = 2
+    tend_opt_lwrad = 2
+    oz_phys = .false.
+    oz_phys_2015 = .true.
+    ltaerosol = .false.
+    lthailaware = .false.
+    do_rrtmgp = .true.
+    active_gases = 'h2o_co2_o3_n2o_ch4_o2'
+    ngases = 6
+    lw_file_gas = 'rrtmgp-data-lw-g128-210809.nc'
+    lw_file_clouds = 'rrtmgp-cloud-optics-coeffs-lw.nc'
+    sw_file_gas = 'rrtmgp-data-sw-g112-210809.nc'
+    sw_file_clouds = 'rrtmgp-cloud-optics-coeffs-sw.nc'
+    rrtmgp_ngptssw = 112
+    rrtmgp_ngptslw = 128
+    rrtmgp_nbandslw = 16
+    rrtmgp_nbandssw = 14
+    dogp_lwscat = .true.
+    iopt_dveg = 4
+    iopt_crs = 2
+    iopt_btr = 1
+    iopt_run = 1
+    iopt_sfc = 3
+    iopt_trs = 2
+    iopt_diag = 2
+    iopt_frz = 1
+    iopt_inf = 1
+    iopt_rad = 3
+    iopt_alb = 1
+    iopt_snf = 4
+    iopt_tbot = 2
+    iopt_stc = 3
+    dt_inner = 300
+    ico2 = 2
+    isol = 2
+    iovr = 3
+    icliq_sw = 2
+    xr_cnvcld = .false.
+    h2o_phys = .true.
+    lsoil_lsm = 4
+    redrag = .true.
+    lseaspray = .true.
+    min_seaice = 0.15
+    frac_grid = .true.
+    cplwav2atm = .false.
+    use_cice_alb = .false.
+    fhcyc = 0
+    use_ufo = .true.
+    nst_anl = .true.
+    bl_mynn_tkeadvect = .true.
+    dspheat = .true.
+    progsigma = .false.
+    psautco = 0.0008, 0.0005
+    prautco = 0.00015, 0.00015
+    fscav_aero = '*:0.3', 'so2:0.0', 'msa:0.0', 'dms:0.0', 'nh3:0.4', 'nh4:0.6',
+                 'bc1:0.6', 'bc2:0.6', 'oc1:0.4', 'oc2:0.4', 'dust1:0.6',
+                 'dust2:0.6', 'dust3:0.6', 'dust4:0.6', 'dust5:0.6', 'seas1:0.5',
+                 'seas2:0.5', 'seas3:0.5', 'seas4:0.5', 'seas5:0.5'
+    do_ca = .false.
+    ca_sgs = .false.
+    ca_trigger = .false.
+    ca_global = .false.
+    nca = 1
+    ncells = 5
+    nlives = 12
+    nthresh = 18
+    nseed = 1
+    nfracseed = 0.5
+    nspinup = 1
+    iseed_ca = 12345
+    pert_radtend = .false.
+    swhtr = .false.
+    lwhtr = .false.
+/
+
+&cires_ugwp_nml
+    knob_ugwp_solver = 2
+    knob_ugwp_source = 1, 1, 0, 0
+    knob_ugwp_wvspec = 1, 25, 25, 25
+    knob_ugwp_azdir = 2, 4, 4, 4
+    knob_ugwp_stoch = 0, 0, 0, 0
+    knob_ugwp_effac = 1, 1, 1, 1
+    knob_ugwp_doaxyz = 1
+    knob_ugwp_doheat = 1
+    knob_ugwp_dokdis = 2
+    knob_ugwp_ndx4lh = 4
+    knob_ugwp_version = 1
+    knob_ugwp_palaunch = 27500.0
+    knob_ugwp_nslope = 1
+    knob_ugwp_lzmax = 15750.0
+    knob_ugwp_lzmin = 750.0
+    knob_ugwp_lzstar = 2000.0
+    knob_ugwp_taumin = 0.00025
+    knob_ugwp_tauamp = 0.006
+    knob_ugwp_lhmet = 200000.0
+    knob_ugwp_orosolv = 'pss-1986'
+/
+
+&mpas_nhyd_model
+    mpas_time_integration_order = 2
+    mpas_dt = 360
+    mpas_split_dynamics_transport = .true.
+    mpas_number_of_sub_steps = 4
+    mpas_dynamics_split_steps = 3
+    mpas_h_mom_eddy_visc2 = 0.0
+    mpas_h_mom_eddy_visc4 = 0.0
+    mpas_v_mom_eddy_visc2 = 0.0
+    mpas_h_theta_eddy_visc2 = 0.0
+    mpas_h_theta_eddy_visc4 = 0.0
+    mpas_v_theta_eddy_visc2 = 0.0
+    mpas_horiz_mixing = '2d_smagorinsky'
+    mpas_len_disp = 60000
+    mpas_visc4_2dsmag = 0.05
+    mpas_w_adv_order = 3
+    mpas_theta_adv_order = 3
+    mpas_scalar_adv_order = 3
+    mpas_u_vadv_order = 3
+    mpas_w_vadv_order = 3
+    mpas_theta_vadv_order = 3
+    mpas_scalar_vadv_order = 3
+    mpas_scalar_advection = .true.
+    mpas_positive_definite = .false.
+    mpas_monotonic = .true.
+    mpas_coef_3rd_order = 0.25
+    mpas_epssm = 0.1
+    mpas_smdiv = 0.1
+/
+
+&mpas_damping
+    mpas_zd = 22000.0
+    mpas_xnutr = 0.2
+/
+
+&mpas_limited_area
+    mpas_apply_lbcs = .false.
+/
+
+&mpas_io
+    mpas_pio_num_iotasks = 1
+    mpas_pio_stride = 1
+/
+
+&mpas_assimilation
+    mpas_jedi_da = .false.
+    mpas_ufs_ccpp_gwd_static = .true.
+/
+
+&mpas_decomposition
+    mpas_block_decomp_file_prefix = 'x1.163842.graph.info.part.'
+/
+
+&mpas_restart
+    mpas_do_restart = .false.
+/
+
+&mpas_printout
+    mpas_print_global_minmax_vel = .false.
+    mpas_print_detailed_minmax_vel = .false.
+    mpas_print_global_minmax_sca = .false.
+/

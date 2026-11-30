@@ -67,7 +67,4 @@ SEGMENT_IDS = (
     "S",
     "T",
     "U",
-    "V",
 )
-
-IMPLEMENTED_SEGMENTS = SEGMENT_IDS

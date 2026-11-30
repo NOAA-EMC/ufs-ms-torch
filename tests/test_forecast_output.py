@@ -36,16 +36,20 @@ def test_stream_round_trip_names_the_native_axes(tmp_path):
     fields = {"u": torch.rand(3, 2, dtype=torch.float64), "w": torch.rand(4, 3, dtype=torch.float64),
               "t2m": torch.rand(4, dtype=torch.float32), "totprcpb": torch.rand(4, 1, dtype=torch.float64)}
     path = tmp_path / "history.nc"
-    write_stream(path, fields, attributes={"nCells": 4, "nEdges": 3, "nVertLevels": 2})
+    attributes = {"nCells": 4, "nEdges": 3, "nVertLevels": 2, "initial_time": "2024-05-21T00:00:00Z",
+                  "bucket_start_time": "2024-05-21T06:00:00Z", "valid_time": "2024-05-21T07:00:00Z"}
+    write_stream(path, fields, attributes=attributes)
     with netCDF4.Dataset(path) as data:
         assert data["u"].dimensions == ("nEdges", "nVertLevels")
         assert data["w"].dimensions == ("nCells", "nVertLevelsP1")
         assert data["t2m"].dimensions == ("nCells",) and data["totprcpb"].dimensions == ("nCells",)
+        assert (data["totprcpb"].accumulation_start, data["totprcpb"].accumulation_end) == (
+            "2024-05-21T06:00:00Z", "2024-05-21T07:00:00Z")
     back = read_stream(path)
     assert all(torch.equal(back[name], value.reshape(back[name].shape)) and back[name].numel() == value.numel()
                for name, value in fields.items())
     with pytest.raises(FileExistsError):
-        write_stream(path, fields, attributes={"nCells": 4, "nEdges": 3, "nVertLevels": 2})
+        write_stream(path, fields, attributes=attributes)
 
 
 def test_nonfinite_or_misshapen_output_leaves_no_file(tmp_path):

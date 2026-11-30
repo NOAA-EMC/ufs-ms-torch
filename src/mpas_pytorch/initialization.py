@@ -1,34 +1,14 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""
-Python-side initialization pipeline for required diagnostics.
+"""Fields that Fortran computes during initialization and raw initial conditions lack.
 
-This module provides functions to compute derived fields that are required
-by the RK3 time integration but are not present in raw initial conditions.
-
-The MPAS dycore expects many arrays that Fortran computes during initialization:
-- Edge sign arrays (edgesOnCell_sign, edgesOnVertex_sign)
-- Mesh scaling arrays (meshScalingDel2, meshScalingDel4)
-- Base state arrays (rho_base, rtheta_base, exner_base)
-- Zero tendency arrays (rt_diabatic_tend)
-
-All functions are pure (no side effects) and use torch.float64 for consistency
-with the machine-precision requirement of the MPAS-PyTorch port.
-
-Index Convention:
-    These functions work with 1-based Fortran-style arrays with +1 padding:
-    - Arrays have shape (N+1, ...) where index 0 is padding
-    - Connectivity arrays contain 1-based indices
-    - Sentinel value 0 indicates "no neighbor" (boundary)
-
-Strict Mode:
-    Fields are categorized into:
-    - CHECKPOINT_REQUIRED_FIELDS: Must come from checkpoint for machine precision
-    - SYNTHETICALLY_EXACT_FIELDS: Can be safely computed from mesh topology
-
-    In strict mode (default), missing CHECKPOINT_REQUIRED_FIELDS raise ValueError.
-    In non-strict mode, synthetic approximations are used with RuntimeWarning.
+These are the edge signs (edgesOnCell_sign, edgesOnVertex_sign), the mesh scaling (meshScalingDel2,
+meshScalingDel4), the base state (rho_base, rtheta_base, exner_base) and rt_diabatic_tend. Arrays have N+1 rows;
+connectivity holds 1-based indices with 0 for no neighbour. ``initialize_from_state`` adds the missing fields to
+the state in place. Missing CHECKPOINT_REQUIRED_FIELDS raise ``MpasConfigError``; with
+``strict_initialization=False`` they are approximated, with a ``RuntimeWarning``, and the results differ from
+Fortran.
 """
 
 import warnings
@@ -45,12 +25,8 @@ from mpas_pytorch.utils.sentinel import is_sentinel_batch
 # Field Categorization for Strict Mode
 # =============================================================================
 
-# Fields that must come from the supplied model inputs for full precision.
-# Non-strict mode synthesizes approximations that violate the accuracy contract.
-# Production runs MUST use strict_initialization=True.
-
-# Using synthetic formulas for these violates the machine-precision contract:
-# - rho_base: must come from checkpoint/raw IC
+# Fields that only the model inputs give exactly:
+# - rho_base: from the initial conditions
 # - rtheta_base, exner_base: if absent, they may be derived exactly from raw
 #   checkpoint base-state primitives (rho_base, theta_base, zz)
 # - dry-adiabatic synthesis remains non-exact and is non-strict only
@@ -225,8 +201,8 @@ def compute_mesh_scaling(
             - meshDensity: (nCells+1,) float64 tensor (optional)
             - dcEdge: (nEdges+1,) float64 tensor (optional)
         config: Optional configuration dictionary:
-            - mesh_scaling_type: 'uniform', 'density', or 'dcEdge'
-              Default is 'uniform' (all ones)
+            - mesh_scaling_type: 'uniform', 'density', or 'dcEdge'. Default: 'density' when
+              config_h_ScaleWithMesh is true and meshDensity is present, else 'uniform' (all ones).
 
     Returns:
         Dictionary containing:
@@ -321,10 +297,13 @@ def compute_mesh_scaling(
         meshScalingDel2[:nEdges] = ratio
         meshScalingDel4[:nEdges] = ratio * ratio
 
+    elif scaling_type in ("density", "dcEdge"):
+        needed = "meshDensity" if scaling_type == "density" else "dcEdge"
+        raise MpasConfigError(f"mesh_scaling_type={scaling_type!r} needs {needed} in the mesh")
     else:
-        # Default to uniform if unknown type or missing data
-        meshScalingDel2 = torch.ones(nEdges + 1, dtype=compute_dtype, device=device)
-        meshScalingDel4 = torch.ones(nEdges + 1, dtype=compute_dtype, device=device)
+        raise MpasConfigError(
+            f"unknown mesh_scaling_type={scaling_type!r}; use 'uniform', 'density' or 'dcEdge'"
+        )
 
     # For global meshes these stay at 1.0; regional runs may override them later.
     meshScalingRegionalCell = torch.ones(nCells + 1, dtype=compute_dtype, device=device)
@@ -464,12 +443,7 @@ def compute_base_state(
         # zz is Jacobian*height, but for base state we can use it approximately
         zgrid = mesh_dict["zz"]
     else:
-        # No vertical coordinate available - return zeros (caller should provide zgrid)
-        return {
-            "rho_base": rho_base,
-            "rtheta_base": rtheta_base,
-            "exner_base": exner_base,
-        }
+        raise MpasConfigError("compute_base_state needs zgrid or zz in mesh_dict")
 
     z_active = zgrid[1 : nCells + 1, : nVertLevels + 1]
     # Dry adiabatic atmosphere: exner = 1 - g*z / (cp*theta_0)
@@ -628,10 +602,8 @@ def initialize_from_state(
     # Warn when non-strict mode is used
     if not strict:
         warnings.warn(
-            "Non-strict initialization uses synthetic approximations that "
-            "VIOLATE machine-precision accuracy (atol=1e-14, rtol=1e-12). "
-            "Use strict_initialization=True for production runs. "
-            "Non-strict mode is for development/debugging ONLY.",
+            "Non-strict initialization approximates missing input fields; "
+            "the results differ from Fortran.",
             RuntimeWarning,
             stacklevel=2,
         )

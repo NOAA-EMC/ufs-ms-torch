@@ -78,7 +78,7 @@ def pack_profiles(*values):
     """One contiguous [level, profile, column, ...] packet for repeated bounded regions.
 
     A compiled island (one tiled transpose kernel): eager, the stack of level-leading views was a strided
-    batched copy (CatArrayBatchedCopy). Values are copies, unchanged.
+    batched copy. Values are copies, unchanged.
     """
     from sa_sas_deep_convection_torch.compile import run_compile_island
 
@@ -87,204 +87,6 @@ def pack_profiles(*values):
 
 def _pack_profiles(values):
     return torch.stack(tuple(value.movedim(1, 0) for value in values), dim=1)
-
-
-def _pad_levels(value, count, fill=0.):
-    return torch.nn.functional.pad(value, (0, 0) * (value.ndim - 1) + (0, count), value=fill)
-
-
-def _two_sum(a, b):
-    total = a + b
-    z = total - a
-    return total, (a - (total - z)) + (b - z)
-
-
-def _two_product(a, b):
-    # Dekker splitting requires finite normal products and no splitter overflow.
-    splitter = 134217729. if a.dtype == torch.float64 else 4097.
-    ca, cb = splitter * a, splitter * b
-    ah, bh = ca - (ca - a), cb - (cb - b)
-    al, bl = a - ah, b - bh
-    product = a * b
-    error = al * bl - (((product - ah * bh) - al * bh) - ah * bl)
-    return product, error
-
-
-def _carry_map(function, value):
-    return tuple(function(part) for part in value) if isinstance(value, tuple) else function(value)
-
-
-def _carry_pair(value):
-    if isinstance(value, tuple):
-        return value
-    return value, torch.zeros_like(value) if isinstance(value, torch.Tensor) else 0.
-
-
-def _carry_stack(values, dim=0):
-    if any(isinstance(value, tuple) for value in values):
-        return tuple(torch.stack(parts, dim=dim) for parts in zip(*map(_carry_pair, values), strict=True))
-    return torch.stack(values, dim=dim)
-
-
-def _carry_where(mask, value, other):
-    if isinstance(value, tuple):
-        return tuple(torch.where(mask, a, b) for a, b in zip(value, _carry_pair(other), strict=True))
-    return torch.where(mask, value, other)
-
-
-def _carry_sum(a, b):
-    if not isinstance(a, tuple) and not isinstance(b, tuple):
-        return a + b
-    a, b = _carry_pair(a), _carry_pair(b)
-    high, low = _two_sum(a[0], b[0])
-    return _two_sum(high, low + (a[1] + b[1]))
-
-
-def _carry_difference(a, b):
-    if not isinstance(a, tuple) and not isinstance(b, tuple):
-        return a - b
-    return _carry_sum(a, _carry_map(lambda value: -value, b))
-
-
-def _carry_product(a, b):
-    if not isinstance(a, tuple) and not isinstance(b, tuple):
-        return a * b
-    # These literal factors scale both components exactly in the normal domain.
-    for factor, value in ((a, b), (b, a)):
-        if isinstance(factor, (int, float)):
-            if factor not in (-1., .25, .5, 1.):
-                raise ValueError("paired literal product requires an exact power-of-two scale")
-            return _carry_map(lambda part: factor * part, value)
-    a, b = _carry_pair(a), _carry_pair(b)
-    high, low = _two_product(a[0], b[0])
-    low = low + (a[0] * b[1] + a[1] * b[0])
-    return _two_sum(high, low + a[1] * b[1])
-
-
-def _carry_divide(numerator, denominator):
-    if isinstance(denominator, tuple):
-        high = numerator[0] / denominator[0]
-        product = _carry_product((high, torch.zeros_like(high)), denominator)
-        residual = _carry_difference(numerator, product)
-        low = (residual[0] + residual[1]) / denominator[0]
-        return _two_sum(high, low)
-    high = numerator[0] / denominator
-    product, error = _two_product(high, denominator)
-    residual, remainder = _two_sum(numerator[0], -product)
-    low = (residual + ((numerator[1] - error) + remainder)) / denominator
-    return _two_sum(high, low)
-
-
-def _affine_prefix(linear, bias, initial):
-    """Inclusive affine scan with linear work, including signed and reset maps.
-
-    Pair contraction computes odd-index prefixes recursively. Each intervening
-    even prefix then needs one map application. No coefficient is inverted.
-    Arithmetic association differs from an ordered recurrence.
-    """
-    field = linear[0] if isinstance(linear, tuple) else linear
-    count = field.shape[0]
-    seed = _carry_map(lambda value: value.unsqueeze(0), initial)
-    if count == 1:
-        return _carry_sum(_carry_product(linear, seed), bias)
-    pairs = count // 2
-    right = _carry_map(lambda value: value[1:2 * pairs:2], linear)
-    left = _carry_map(lambda value: value[:2 * pairs:2], linear)
-    left_bias = _carry_map(lambda value: value[:2 * pairs:2], bias)
-    right_bias = _carry_map(lambda value: value[1:2 * pairs:2], bias)
-    odd = _affine_prefix(_carry_product(right, left),
-                         _carry_sum(_carry_product(right, left_bias), right_bias), initial)
-    index = torch.arange((count + 1) // 2, device=field.device)
-    previous = _carry_map(lambda value: value.index_select(0, (index - 1).clamp_min(0)), odd)
-    first = (index == 0).reshape(-1, *([1] * (field.ndim - 1)))
-    if isinstance(linear, tuple):
-        previous = tuple(torch.where(first, start, value) for start, value in zip(seed, previous, strict=True))
-    else:
-        previous = torch.where(first, seed, previous)
-    even = _carry_sum(_carry_product(_carry_map(lambda value: value[::2], linear), previous),
-                      _carry_map(lambda value: value[::2], bias))
-    if count % 2:
-        odd = _carry_map(lambda value: _pad_levels(value, 1), odd)
-    if isinstance(linear, tuple):
-        return tuple(torch.stack((a, b), dim=1).flatten(0, 1)[:count]
-                     for a, b in zip(even, odd, strict=True))
-    return torch.stack((even, odd), dim=1).flatten(0, 1)[:count]
-
-
-def _blocked_affine_recurrence(keep, sources, denominator, update, old, initial, *, microblock=4,
-                               compensated=False, return_components=False):
-    """Scan block-entry carries, then evaluate short ordered microblocks.
-
-    Inputs are level-major and equally shaped; ``sources`` preserves successive
-    numerator additions. Inactive levels overwrite the carry, not skip a map.
-    Optional (``microblock`` > 0); the default path does not use it.
-    """
-    count = (keep[0] if isinstance(keep, tuple) else keep).shape[0]
-    if return_components and not compensated:
-        raise ValueError("component output requires compensated carries")
-    padding = (-count) % microblock
-    def blocks(value, fill):
-        if isinstance(value, tuple):
-            return blocks(value[0], fill), blocks(value[1], 0.)
-        if padding:
-            value = _pad_levels(value, padding, fill)
-        return value.reshape(-1, microblock, *value.shape[1:]).movedim(1, 0)
-    keep = blocks(keep, 1.)
-    denominator = blocks(denominator, 1.)
-    update = blocks(update, True)
-    old = blocks(old, 0.)
-    sources = tuple(blocks(source, 0.) for source in sources)
-    safe_denominator = _carry_where(update, denominator, 1.)
-    if compensated:
-        keep = _carry_where(update, _carry_pair(keep), 0.)
-        sources = tuple(_carry_where(update, _carry_pair(source), 0.) for source in sources)
-        initial = _carry_pair(initial)
-        linear = _carry_divide(keep, safe_denominator)
-    else:
-        linear = torch.where(update, keep / safe_denominator, 0.)
-    source = sources[0]
-    for term in sources[1:]:
-        source = _carry_sum(source, term)
-    if compensated:
-        bias = _carry_divide(source, safe_denominator)
-        bias = _carry_where(update, bias, old)
-    else:
-        bias = torch.where(update, source / safe_denominator, old)
-    block_linear = _carry_map(lambda value: value[0], linear)
-    block_bias = _carry_map(lambda value: value[0], bias)
-    for offset in range(1, microblock):
-        coefficient = _carry_map(lambda value: value[offset], linear)
-        block_linear = _carry_product(coefficient, block_linear)
-        block_bias = _carry_sum(_carry_product(coefficient, block_bias),
-                                _carry_map(lambda value: value[offset], bias))
-    completed = _affine_prefix(block_linear, block_bias, initial)
-    field = completed[0] if compensated else completed
-    first = (torch.arange(field.shape[0], device=field.device) == 0).reshape(
-        -1, *([1] * (field.ndim - 1)))
-    if compensated:
-        carry = tuple(torch.where(first, seed.unsqueeze(0), torch.roll(value, 1, dims=0))
-                      for seed, value in zip(initial, completed, strict=True))
-    else:
-        carry = torch.where(first, initial.unsqueeze(0), torch.roll(completed, 1, dims=0))
-    values = []
-    for offset in range(microblock):
-        numerator = _carry_product(_carry_map(lambda value: value[offset], keep), carry)
-        for term in sources:
-            numerator = _carry_sum(numerator, _carry_map(lambda value: value[offset], term))
-        if compensated:
-            candidate = _carry_divide(numerator, _carry_map(lambda value: value[offset], safe_denominator))
-            reset = _carry_map(lambda value: value[offset], old)
-            carry = _carry_where(update[offset], candidate, reset)
-            reset_value = reset[0] + reset[1] if isinstance(reset, tuple) else reset
-            values.append(carry if return_components else
-                          torch.where(update[offset], carry[0] + carry[1], reset_value))
-        else:
-            carry = torch.where(update[offset], numerator / safe_denominator[offset], old[offset])
-            values.append(carry)
-    if return_components:
-        return tuple(torch.stack(tuple(value[part] for value in values), dim=1).flatten(0, 1)[:count]
-                     for part in range(2))
-    return torch.stack(values, dim=1).flatten(0, 1)[:count]
 
 
 def tke_mean(active, kb, kbcon, first, profile_rows, tkemean, sumx):
@@ -384,58 +186,24 @@ def eta_upper(flg, kbcon, kmax, ktconn, first, profile_rows, carry):
     return _stack_levels(values), kmax, ktconn, flg
 
 
-def updraft(active, kb, kmax, first, profile_rows, carry, pgcon, *, microblock=0, compensated=False):
-    if compensated and not microblock:
-        raise ValueError("compensated updraft requires a blocked recurrence")
+def updraft(active, kb, kmax, first, profile_rows, carry, pgcon):
     z, e, d, h, hs, u, v, hcko, ucko, vcko, dbyo = profile_rows.unbind(1)
     width = z.shape[0] - 1
     level = _levels(first, width)
     mask = active & (level > kb) & (level < kmax)
     hs = hs[1:]
     old_rows = tuple(x[1:] for x in (hcko, ucko, vcko, dbyo))
-    prepare = _carry_pair if compensated else lambda value: value
-    dz = _carry_difference(prepare(z[1:]), prepare(z[:-1]))
-    tem = _carry_product(_carry_product(.5, _carry_sum(prepare(e[1:]), prepare(e[:-1]))), dz)
-    tem1 = _carry_product(_carry_product(.25, _carry_sum(prepare(d[1:]), prepare(d[:-1]))), dz)
-    heat_keep = _carry_difference(1., tem1)
-    heat_denominator = _carry_where(mask, _carry_difference(_carry_sum(1., tem), tem1), 1.)
-    tem_mom = _carry_product(.5, tem)
-    momentum_denominator = _carry_where(mask, _carry_sum(1., tem_mom), 1.)
-    ptem, ptem1 = _carry_sum(tem_mom, pgcon), _carry_difference(tem_mom, pgcon)
-    momentum_keep = _carry_difference(1., tem_mom)
-    u_upper, u_lower = _carry_product(ptem, u[1:]), _carry_product(ptem1, u[:-1])
-    v_upper, v_lower = _carry_product(ptem, v[1:]), _carry_product(ptem1, v[:-1])
-    if microblock:
-        anchor = h[:1]
-        centered_source = _carry_product(_carry_product(tem, .5), _carry_sum(
-            _carry_difference(prepare(h[1:]), anchor), _carry_difference(prepare(h[:-1]), anchor)))
-        keep = _carry_stack((heat_keep, momentum_keep, momentum_keep), dim=1)
-        source = _carry_stack((centered_source, u_upper, v_upper), dim=1)
-        zero_source = torch.zeros_like(centered_source[0] if compensated else centered_source)
-        second_source = _carry_stack((zero_source, u_lower, v_lower), dim=1)
-        denominator = _carry_stack((heat_denominator, momentum_denominator, momentum_denominator), dim=1)
-        old = _carry_stack((_carry_difference(prepare(old_rows[0]), anchor), old_rows[1], old_rows[2]), dim=1)
-        initial = _carry_stack((_carry_difference(prepare(carry[0]), anchor[0]), carry[1], carry[2]))
-        result = _blocked_affine_recurrence(keep, (source, second_source), denominator,
-            mask[:, None].expand_as(keep[0] if compensated else keep), old, initial,
-            microblock=microblock, compensated=compensated,
-            return_components=compensated)
-        if compensated:
-            anomaly, up, vp = result[0].unbind(1)
-            anomaly_low, up_low, vp_low = result[1].unbind(1)
-            # Keep both anomaly components through the cancelling consumers.
-            heat = _carry_sum((anomaly, anomaly_low), (anchor, torch.zeros_like(anchor)))
-            buoyancy = _carry_sum((anomaly, anomaly_low), _two_sum(anchor, -hs))
-            values = (torch.where(mask, heat[0] + heat[1], old_rows[0]),
-                      torch.where(mask, up + up_low, old_rows[1]),
-                      torch.where(mask, vp + vp_low, old_rows[2]),
-                      torch.where(mask, buoyancy[0] + buoyancy[1], old_rows[3]))
-            return tuple(value.movedim(0, 1) for value in values)
-        anomaly, up, vp = result.unbind(1)
-        values = (torch.where(mask, anomaly + anchor, old_rows[0]),
-                  torch.where(mask, up, old_rows[1]), torch.where(mask, vp, old_rows[2]),
-                  torch.where(mask, anomaly + (anchor - hs), old_rows[3]))
-        return tuple(value.movedim(0, 1) for value in values)
+    dz = z[1:] - z[:-1]
+    tem = .5 * (e[1:] + e[:-1]) * dz
+    tem1 = .25 * (d[1:] + d[:-1]) * dz
+    heat_keep = 1. - tem1
+    heat_denominator = torch.where(mask, 1. + tem - tem1, 1.)
+    tem_mom = .5 * tem
+    momentum_denominator = torch.where(mask, 1. + tem_mom, 1.)
+    ptem, ptem1 = tem_mom + pgcon, tem_mom - pgcon
+    momentum_keep = 1. - tem_mom
+    u_upper, u_lower = ptem * u[1:], ptem1 * u[:-1]
+    v_upper, v_lower = ptem * v[1:], ptem1 * v[:-1]
     outputs = [[], [], [], []]
     heat_source = tem * 0.5 * (h[1:] + h[:-1])
     hprev, uprev, vprev = carry

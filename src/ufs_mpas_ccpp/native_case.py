@@ -44,8 +44,10 @@ from noahmp_land_surface_torch.tables import (
     _numbers,
     _section,
 )
-from rrtmgp_radiation_torch.radiation_group import table_metadata
+from rrtmgp_radiation_torch.radiation_group import _table_metadata
 from rrtmgp_radiation_torch.tables import TABLE_FILES, load_rrtmgp_tables
+from rrtmgp_radiation_torch.merra2 import GRIDCOMP, months_needed
+from rrtmgp_radiation_torch.setup import CO2_MIN_YEAR
 from tempo_torch.mp_tempo import mp_tempo_init
 
 from . import (
@@ -61,14 +63,15 @@ from . import (
     initialize_noahmp_cold_surface,
     initialize_surface,
     prepare_physics_calendar,
-    prepare_r4_diagnostic_indices,
-    prepare_r4_gwd_controls,
-    prepare_r4_microphysics_controls,
-    prepare_r4_physics_controls,
-    prepare_r4_radiation_config,
+    prepare_diagnostic_indices,
+    prepare_gwd_controls,
+    prepare_microphysics_controls,
+    prepare_physics_controls,
+    prepare_radiation_config,
     prepare_timestep_clock,
 )
 from .land import prepare_noahmp_coupled_case
+from .initialization import RADIATION_DATA_HOURS, V17_DATA_YEARS
 
 TRACERS = ("qv", "qc", "qr", "qi", "qs", "qg", "ni", "nr", "sgs_tke", "o3mr")
 OZONE_SHA256 = "41315c2c3ae49311a6e2ca36b0e08ace6242e1d15cf3ae08f2f90644094a5cc5"  # global_o3prdlos.f77
@@ -90,6 +93,9 @@ TEMPO_TABLE_FILES = (
     "qr_acr_qs_data_tempo_v3",
     "ccn_activate.bin",
 )
+# GFS production diagnostics: no 3-D tendency diagnostics and no clear-sky heating rates.
+# Prognostic fields are the same as with the full diagnostics.
+PERFORMANCE_PHYSICS = {"ldiag3d": False, "qdiag3d": False, "swhtr": False, "lwhtr": False}
 
 
 def load_active_config(
@@ -256,6 +262,86 @@ def load_ozone_table(asset, *, expected_sha256: str, device="cpu") -> Prognostic
     )
 
 
+def _ic_and_grid(run_dir: Path, namelist, ic_name: str | None) -> tuple[Path, str, Path]:
+    """The initial conditions, the mesh name in their file name and the mesh file."""
+    ic = run_dir / (ic_name or namelist["atmos_model_nml"]["ic_filename"])
+    # MPAS mesh names are x<refinement>.<cells>: x1.10242, and variable-resolution x4.2562 or x20.835586.
+    match = re.search(r"\bx\d+\.\d+", ic.name)
+    if match is None:
+        raise ValueError(
+            f"no MPAS mesh name x<refinement>.<cells> in the initial-condition name {ic.name}"
+        )
+    return ic, match.group(0), run_dir / f"{match.group(0)}.grid.nc"
+
+
+def runtime_inputs(run_dir: Path, *, ic_name: str | None = None,
+                   physics_overrides: dict | None = None) -> dict[str, Path]:
+    """Every file ``build_native_case`` reads, by role, at the path where it reads it.
+
+    The list follows ``input.nml``: ``h2o_phys``, UGWP v1, ``isol = 2``, ``ico2 = 2`` and
+    ``iaer = 1011`` add their data files. The table folders resolve as at load
+    (``tempo_table_dir``, ``rrtmgp_table_dir``); when no folder qualifies, the paths name the
+    runtime folder. The MERRA-2 months and CO2 years need the start time from the initial
+    conditions; without them they are not listed.
+    """
+    run_dir = Path(run_dir)
+    files = {"input.nml": run_dir / "input.nml"}
+    if not files["input.nml"].is_file():
+        return files
+    namelist = f90nml.read(files["input.nml"])
+    physics = {**namelist["gfs_physics_nml"], **(physics_overrides or {})}
+    ic, _, grid = _ic_and_grid(run_dir, namelist, ic_name)
+    files.update({"namelist.atmosphere": run_dir / "namelist.atmosphere", "initial conditions": ic,
+                  "mesh": grid, "noahmptable.tbl": run_dir / "noahmptable.tbl",
+                  "global_o3prdlos.f77": run_dir / "global_o3prdlos.f77"})
+    try:
+        tempo = tempo_table_dir(run_dir)
+    except FileNotFoundError:
+        tempo = run_dir
+    files.update((name, tempo / name) for name in TEMPO_TABLE_FILES)
+    try:
+        rrtmgp = rrtmgp_table_dir(run_dir)
+    except FileNotFoundError:
+        rrtmgp = run_dir / "rrtmgp"
+    files.update((name, rrtmgp / name) for _, name, _ in TABLE_FILES.values())
+    if physics.get("h2o_phys", False):
+        files["global_h2oprdlos.f77"] = run_dir / "global_h2oprdlos.f77"
+    if physics.get("do_ugwp_v1", False) and not physics.get("do_ugwp_v0", True):
+        files["ugwp_limb_tau.nc"] = run_dir / "ugwp_limb_tau.nc"
+    if physics.get("isol", 0) == 2:
+        files["solarconstant_noaa_an.txt"] = run_dir / "solarconstant_noaa_an.txt"
+    iaer, ico2 = physics.get("iaer", 1), physics.get("ico2", 0)
+    if (ico2 == 2 or iaer % 1000) and ic.is_file():
+        with Dataset(ic) as data:
+            start = datetime.strptime(data.config_start_time, "%Y-%m-%d_%H:%M:%S")
+        if ico2 == 2:  # load_co2_year: a missing year takes the latest earlier file
+            for year in range(start.year, start.year + V17_DATA_YEARS):
+                found = [y for y in range(CO2_MIN_YEAR, year + 1)
+                         if (run_dir / f"co2historicaldata_{y:04d}.txt").is_file()]
+                name = f"co2historicaldata_{max(found, default=year):04d}.txt"
+                files[f"co2historicaldata for {year}"] = run_dir / name
+        if iaer == 1011:
+            months = months_needed(start.year, start.month, start.day, start.hour, hours=RADIATION_DATA_HOURS)
+            files.update((f"aeroclim.m{m:02d}.nc", run_dir / f"aeroclim.m{m:02d}.nc") for m in sorted({1, *months}))
+            files.update((f"optics_{s}.dat", run_dir / f"optics_{s}.dat") for s in GRIDCOMP)
+    return files
+
+
+def check_runtime_inputs(run_dir: Path, **options) -> dict[str, Path]:
+    """``runtime_inputs``, after checking that every file exists; one error lists all missing files."""
+    files = runtime_inputs(run_dir, **options)
+    missing = []
+    for role, path in files.items():
+        try:
+            if not path.is_file():
+                missing.append(f"{role}: {path}")
+        except OSError as error:  # e.g. a sandbox that denies stat: unreadable at load as well
+            missing.append(f"{role}: {path} ({error.strerror})")
+    if missing:
+        raise FileNotFoundError(f"{run_dir} lacks {len(missing)} input file(s):\n  " + "\n  ".join(missing))
+    return files
+
+
 def tempo_table_dir(run_dir: Path) -> Path:
     """The runtime folder if it holds the TEMPO tables, else ``$TEMPO_TABLE_DIR``."""
     if all((run_dir / name).is_file() for name in TEMPO_TABLE_FILES):
@@ -322,6 +408,7 @@ def build_native_case(
     ``gfs_physics_nml`` entries (for example ``{"ldiag3d": False}``).
     """
     run_dir, output = Path(run_dir), Path(output)
+    check_runtime_inputs(run_dir, ic_name=ic_name, physics_overrides=physics_overrides)
     output.mkdir(parents=True, exist_ok=True)
     namelist = f90nml.read(run_dir / "input.nml")
     physics_nml = namelist["gfs_physics_nml"]
@@ -332,20 +419,19 @@ def build_native_case(
         "mpas_dt"
     ]  # passed to setup as the source holds it
     dt = float(dt_namelist)
-    ic = run_dir / (ic_name or namelist["atmos_model_nml"]["ic_filename"])
-    # MPAS mesh names are x<refinement>.<cells>: x1.10242, and variable-resolution x4.2562 or x20.835586.
-    match = re.search(r"\bx\d+\.\d+", ic.name)
-    if match is None:
-        raise ValueError(
-            f"no MPAS mesh name x<refinement>.<cells> in the initial-condition name {ic.name}"
-        )
-    mesh_name = match.group(0)
-    grid_file = run_dir / f"{mesh_name}.grid.nc"
+    ic, mesh_name, grid_file = _ic_and_grid(run_dir, namelist, ic_name)
     config = load_active_config(run_dir, output, require_dt=None)
     with Dataset(ic) as d:
         start = datetime.strptime(d.config_start_time, "%Y-%m-%d_%H:%M:%S")
     if start != datetime.strptime(config["config_start_time"], "%Y-%m-%d_%H:%M:%S"):
         raise ValueError("initial-condition valid time differs from the configured start time")
+    identity = {}
+    for name, path in (("input", ic), ("mesh", grid_file)):
+        with path.open("rb") as stream:
+            identity[name + "_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
+    identity["config_sha256"] = hashlib.sha256(json.dumps(
+        {"mpas": config, "ufs": namelist}, sort_keys=True, default=str).encode()).hexdigest()
+    identity["mesh_name"] = mesh_name
     state, native_mesh = load_initial_state(
         ic, grid_file, config=config, scalar_field_names=TRACERS
     )
@@ -420,8 +506,8 @@ def build_native_case(
         device="cpu",
         table_dir=rrtmgp_table_dir(run_dir),
     )
-    table_metadata(tables)
-    radiation_config = prepare_r4_radiation_config(
+    _table_metadata(tables)
+    radiation_config = prepare_radiation_config(
         radiation_nml,
         dt_physics=dt_namelist,
         dt_dycore=dt_namelist,
@@ -434,13 +520,13 @@ def build_native_case(
         grid=bridge.grid.grid,
         aer_jdat=advance_utc_date(idat, clock.fhour),
     )
-    physics_controls = prepare_r4_physics_controls(
+    physics_controls = prepare_physics_controls(
         physics_nml, dt_physics=dt_namelist, dt_dycore=dt_namelist, device="cpu"
     )
-    diagnostic_indices = prepare_r4_diagnostic_indices(
+    diagnostic_indices = prepare_diagnostic_indices(
         physics_nml, frozen_chemistry_rows=(100,), device="cpu"
     )
-    gwd_setup = prepare_r4_gwd_controls(
+    gwd_setup = prepare_gwd_controls(
         physics_nml,
         namelist["cires_ugwp_nml"],
         geometry=bridge.reference_geometry,
@@ -503,7 +589,7 @@ def build_native_case(
         tables=cold_arguments["tempo_tables"],
         semi_sedi=cold_arguments["tempo_semi_sedi"],
     )
-    setup = prepare_r4_microphysics_controls(
+    setup = prepare_microphysics_controls(
         physics_nml,
         dt_physics=dt_namelist,
         dt_dycore=dt_namelist,
@@ -527,7 +613,7 @@ def build_native_case(
         hpbl=torch.zeros(ncol, dtype=torch.float64),
         ud_mf=torch.zeros_like(statein.prsl),
         prevsq=torch.zeros_like(statein.prsl),
-        cloud_history=ConvectiveCloudHistory.allocate_r4(ncol=ncol, device="cpu"),
+        cloud_history=ConvectiveCloudHistory.allocate(ncol=ncol, device="cpu"),
         clstp=clstp,
         dtp=dtp,
         dtf=dtp,
@@ -607,4 +693,5 @@ def build_native_case(
         arguments=arguments,
         dt=dt,
         mesh_name=mesh_name,
+        identity=identity,
     )

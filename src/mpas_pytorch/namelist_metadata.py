@@ -3,10 +3,10 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Generated, package-owned MPAS namelist metadata.
 
-The names in :data:`REGISTRY_OPTION_NAMES` were generated from the frozen
+The names in :data:`REGISTRY_OPTION_NAMES` were generated from the
 MPAS-Atmosphere v8.3.1 Registry identified by
-``release_capabilities.REGISTRY_SHA256``.  Runtime configuration validation
-must never discover a source checkout or parse Registry XML.
+``release_capabilities.REGISTRY_SHA256``, so configuration validation needs
+no source checkout or Registry XML.
 """
 
 from __future__ import annotations
@@ -66,7 +66,8 @@ REGISTRY_OPTION_NAMES: frozenset[str] = frozenset(
 
 
 # MPAS-in-UFS host additions to the Registry that the PyTorch dycore does not consume.
-# config_ufs_ccpp_gwd_static: the host reads static GWD orography for CCPP (set in UFS case namelists).
+# config_ufs_ccpp_gwd_static: the host reads static GWD orography for CCPP (written into UFS case
+# namelists by ufs-fortran/tools/prepare-mpas-gfs-gwd-runtime-fixture.py).
 UFS_HOST_NAMELIST_KEYS: frozenset[str] = frozenset({"config_ufs_ccpp_gwd_static"})
 
 

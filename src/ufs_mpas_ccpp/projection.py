@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Port of R4 atmos_coupling.F90 atmospheric projection, without surface reset."""
+"""Port of atmos_coupling.F90 atmospheric projection, without surface reset."""
 
 from __future__ import annotations
 
@@ -37,36 +37,9 @@ def _tracer_reduction_tiles(values, *, minimum):
     return partial.amin(dim=0) if minimum else partial.sum(dim=0)
 
 
-class _TracerMinimum(torch.autograd.Function):
-    """Tiled primal reduction with the original global ``amin`` tie derivative."""
-
-    generate_vmap_rule = True
-
-    @staticmethod
-    def forward(values):
-        return _tracer_reduction_tiles(values, minimum=True)
-
-    @staticmethod
-    def setup_context(ctx, inputs, output):
-        ctx.save_for_backward(inputs[0], output)
-        ctx.save_for_forward(inputs[0], output)
-
-    @staticmethod
-    def backward(ctx, grad):
-        values, minimum = ctx.saved_tensors
-        selected = values == minimum
-        return (grad / selected.sum(dim=(0, 1), keepdim=True)) * selected
-
-    @staticmethod
-    def jvp(ctx, tangent):
-        values, minimum = ctx.saved_tensors
-        selected = values == minimum
-        return (tangent * selected).sum(dim=(0, 1)) / selected.sum(dim=(0, 1))
-
-
-@torch.compiler.allow_in_graph
 def _tracer_minimum(values):
-    return _TracerMinimum.apply(values)
+    """Each tracer's minimum over all other dimensions. ``amin`` is exact and its derivative splits evenly over ties."""
+    return values.amin(dim=tuple(range(values.ndim - 1)))
 
 
 def _negative_tracer_statistics(values, owned):
@@ -123,8 +96,8 @@ class TracerContract:
         return n_apply
 
 
-def r4_tracer_contract() -> TracerContract:
-    """Executed R4 tracer_table/map and post-init nt* controls: all ten owned."""
+def tracer_contract() -> TracerContract:
+    """Executed tracer_table/map and post-init nt* controls: all ten owned."""
     names = ("qv", "qc", "qr", "qi", "qs", "qg", "ni", "nr", "sgs_tke", "o3mr")
     units = ("kg kg-1",) * 6 + ("kg-1", "kg-1", "m2 s-2", "kg kg-1")
     return TracerContract(

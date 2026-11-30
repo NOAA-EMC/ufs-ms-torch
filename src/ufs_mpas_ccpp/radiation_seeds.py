@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""R4 MPAS global-ID radiation seeds and the generated CCPP seed copyback."""
+"""MPAS global-ID radiation seeds and the generated CCPP seed copyback."""
 
 from __future__ import annotations
 
@@ -52,19 +52,11 @@ def radiation_seed_offset(idate: torch.Tensor) -> torch.Tensor:
     return (17 * date[0] + 43 * date[1] + 37 * date[2] + 23 * date[3]).to(torch.int32)
 
 
-def radiation_permutation_seed(
-    sec: torch.Tensor, ipsd0: torch.Tensor, *, ipsdlim: int
-) -> torch.Tensor:
-    """Source nonnegative NINT/MOD arithmetic and int32 addition semantics."""
-    if sec.numel() != 1:
-        raise ValueError("invalid radiation seed time/offset dtype, shape or device")
-    return _permutation_seeds(sec.reshape(1), ipsd0, ipsdlim=ipsdlim).reshape(())
-
-
 def _permutation_seeds(
     sec: torch.Tensor, ipsd0: torch.Tensor, *, ipsdlim: int
 ) -> torch.Tensor:
-    """``radiation_permutation_seed`` of each of ``sec[B]`` (elementwise, so each equals the single form)."""
+    """The radiation permutation seed of each of ``sec[B]``: the source's nonnegative NINT/MOD arithmetic and int32
+    addition, elementwise."""
     if (
         sec.ndim != 1
         or sec.dtype != torch.float64
@@ -86,15 +78,9 @@ def _permutation_seeds(
     ).to(torch.int32)
 
 
-def random_index(seed: torch.Tensor, *, imax: int, count: int) -> torch.Tensor:
-    """Source random_index_t: MT stream in 624-value blocks, CEILING then MAX(1)."""
-    if seed.dtype != torch.int32 or seed.numel() != 1:
-        raise ValueError("random_index requires one source int32 seed")
-    return _random_index_rows(seed.reshape(1), imax=imax, count=count).reshape(-1)
-
-
 def _random_index_rows(seeds: torch.Tensor, *, imax: int, count: int) -> torch.Tensor:
-    """``random_index`` of each of ``seeds[B]`` as rows ``[B, count]`` (the twist is row by row)."""
+    """Source random_index_t of each of ``seeds[B]`` as rows ``[B, count]``: the MT stream in 624-value blocks,
+    CEILING then MAX(1) (the twist is row by row)."""
     if type(imax) is not int or not 0 < imax <= torch.iinfo(torch.int32).max:
         raise ValueError("random_index imax must be a positive source int32 limit")
     if type(count) is not int or count < 0:
@@ -118,7 +104,7 @@ def radiation_seed_draws(
     """The two seed draws ``[B, n_cells_solve, 2]`` of radiation steps at elapsed seconds ``sec[B]``.
 
     They depend on the time, the date offset ``ipsd0``, the static domain and (host-provided McICA,
-    ``lrseeds``) the global cell IDs only, never on the model state: the host's shared
+    ``lrseeds``) the global cell IDs only, and not on the model state: the host's shared
     ``2*nCellsGlobal`` permutation read at each column's global ID, or (CCPP fallback) the local
     ``2*n`` stream. Rows are independent, so each equals the draw of its step alone.
     """

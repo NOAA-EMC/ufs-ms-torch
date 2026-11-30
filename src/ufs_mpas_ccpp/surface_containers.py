@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""R4 Noah-MP/NSST surface allocation and native input bindings."""
+"""Noah-MP/NSST surface allocation and native input bindings."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from typing import Mapping
 import torch
 from mpas_pytorch import _torch_compat as torch_compat
 
-R4_SURFACE_TAIL_SHAPES = {
+SURFACE_TAIL_SHAPES = {
     "vegtype_frac": (20,),
     "soiltype_frac": (19,),
     "tiice": (2,),
@@ -24,7 +24,7 @@ R4_SURFACE_TAIL_SHAPES = {
     **{name: (3,) for name in ("snicexy", "snliqxy", "tsnoxy")},
     "zsnsoxy": (7,),
 }
-R4_SURFACE_INTEGER_MEMBERS = frozenset(
+SURFACE_INTEGER_MEMBERS = frozenset(
     {
         "use_lake_model",
         "slope",
@@ -124,7 +124,7 @@ class NativeSurface:
 
 @dataclass(frozen=True)
 class SurfaceControl:
-    """Static host controls for the selected R4 surface mapping."""
+    """Static host controls for the selected surface mapping."""
 
     n_cells_solve: int
     jdat_month: int
@@ -145,7 +145,7 @@ class SoilParameters:
 
 @dataclass(frozen=True)
 class Sfcprop:
-    """Allocated pointer members for R4: Noah-MP, NSST, no lake/fire/MYNN."""
+    """Allocated pointer members: Noah-MP, NSST, no lake/fire/MYNN."""
 
     slmsk: torch.Tensor
     oceanfrac: torch.Tensor
@@ -295,16 +295,16 @@ class Sfcprop:
     flqc: torch.Tensor
 
     @classmethod
-    def allocate_r4(cls, *, ncol: int, device: torch.device | str, dtype: torch.dtype = torch.float64) -> Sfcprop:
+    def allocate(cls, *, ncol: int, device: torch.device | str, dtype: torch.dtype = torch.float64) -> Sfcprop:
         """Selected sfcprop_create: four soils, three snow layers, 24 GWD slots."""
         if type(ncol) is not int or ncol <= 0:
             raise ValueError("Sfcprop allocation requires a positive integer ncol")
         return cls(
             **{
                 field.name: torch.zeros(
-                    (ncol, *R4_SURFACE_TAIL_SHAPES.get(field.name, ())),
+                    (ncol, *SURFACE_TAIL_SHAPES.get(field.name, ())),
                     dtype=torch.int32
-                    if field.name in R4_SURFACE_INTEGER_MEMBERS
+                    if field.name in SURFACE_INTEGER_MEMBERS
                     else dtype,
                     device=device,
                 )

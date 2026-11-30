@@ -19,6 +19,8 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import os
+import sys
+import traceback
 from contextvars import ContextVar
 from datetime import timedelta
 from typing import Any, Mapping
@@ -312,7 +314,10 @@ def forecast_processes(device: str, *, timeout_seconds: int = 300):
     """Bind torchrun ranks to exclusive GPUs, with Gloo only for CPU setup/control.
 
     NCCL carries numerical CUDA communication. CPU uses the same spatial path
-    with Gloo for CPU runs. Only groups created here are destroyed here.
+    with Gloo. Only groups created here are destroyed here.
+    A rank that fails prints its error and leaves at once with exit code 1, so
+    torchrun stops every rank: the other ranks may wait for it in a collective,
+    and destroying the groups can wait for them until the timeout.
     """
     target = torch.device(device)
     world = int(os.environ.get("WORLD_SIZE", "1"))
@@ -342,6 +347,13 @@ def forecast_processes(device: str, *, timeout_seconds: int = 300):
         if backend == "nccl":
             setup_group = dist.new_group(backend="gloo", timeout=timeout)
         yield target, setup_group
+    except BaseException as error:
+        if isinstance(error, GeneratorExit):
+            raise
+        traceback.print_exc()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(1)
     finally:
         if setup_group is not None:
             dist.destroy_process_group(setup_group)

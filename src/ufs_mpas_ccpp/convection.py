@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Selected R4 SAMF cores and real-cap post diagnostics."""
+"""Selected SAMF cores and real-cap post diagnostics."""
 
 from dataclasses import dataclass, replace
 
@@ -22,7 +22,7 @@ from sa_sas_shallow_convection_torch.state import SaSasShallowConvectionState
 from sa_tke_edmf_torch.diagnostics import add_diagnostic_
 from ufs_physics_common import compile_policy
 from . import parameters
-from .containers import static_tensor, assert_all_finite, _finite_flags
+from .containers import static_tensor, assert_all_finite, device_message, _finite_flags
 from .photochemistry import photochemistry_post
 from .physics_prefix import PhysicsPrefixResult
 from .precision import WORKING_DTYPES, working_like
@@ -62,19 +62,19 @@ def convection_core(fields, *, control, shallow=False):
         if type(control[name]) is not bool:
             raise TypeError(f"convection requires static {name}")
         if control[name]:
-            raise NotImplementedError(f"R4 convection binding does not activate {name}")
+            raise NotImplementedError(f"convection binding does not activate {name}")
     layout = mpas_tempo_layout(ntc=control["ntc"])
     if layout.ntc not in (0, 7):
         raise NotImplementedError("SAMF convection supports only 0 or 7 chemistry tracers (ntc)")
     for name, value in (("nn", layout.nn), ("ntr", layout.ntr),
                         ("ntk", layout.ntk), ("itc", layout.itc), ("ntc", layout.ntc)):
         if type(control[name]) is not int or control[name] != value:
-            raise ValueError(f"convection requires the source R4 {name}={value}")
+            raise ValueError(f"convection requires the source {name}={value}")
     f = dict(fields)
     t = f["t1"]
     if t.ndim != 2 or t.dtype not in WORKING_DTYPES or min(t.shape) < 1:
         raise ValueError("convection requires nonempty float32/float64 column profiles")
-    # Source optional sigma/omega, MYNN, MG and CA arguments are null in R4.
+    # Source optional sigma/omega, MYNN, MG and CA arguments are null here.
     zero = t.new_zeros(())
     zero_profile, zero_column = zero.expand_as(t), zero.expand(t.shape[0])
     for name in ("qmicro", "sigmain", "sigmaout", "omegain", "omegaout",
@@ -131,8 +131,7 @@ def convection_core(fields, *, control, shallow=False):
 def convection_post(fields, *, control, shallow=False):
     """Source post with live diagnostic slots, cloud carry and water correction.
 
-    This selects TEMPO, SAMF and the R4 tracer table. The source's stderr ledger
-    output is not reproduced.
+    This selects TEMPO, SAMF and the tracer table. The source's stderr ledger is not reproduced.
     """
     if type(shallow) is not bool:
         raise TypeError("convection kind must be static")
@@ -149,13 +148,13 @@ def convection_post(fields, *, control, shallow=False):
         if type(control[name]) is not bool:
             raise TypeError(f"convection post requires static {name}")
     if control["imp_physics"] != 88 or control["ras"] or control["cscnv"]:
-        raise NotImplementedError("convection post selects R4 TEMPO/SAMF")
+        raise NotImplementedError("convection post selects TEMPO/SAMF")
     if reconcile and mode not in (1, 3):
         raise ValueError("SAMF water reconciliation requires applied Stateout")
     f = dict(fields)
     q = f["gq0"]
     if q.ndim != 3 or q.shape[2] != layout.ntrac:
-        raise ValueError("convection post requires ten R4 tracers")
+        raise ValueError("convection post requires ten tracers")
     dtidx, dtend = f["dtidx"], f["dtend"]
     if (dtidx.ndim != 2 or dtidx.shape[0] < 100+layout.ntrac or
         dtidx.dtype not in (torch.int32, torch.int64) or dtidx.device != q.device or
@@ -185,7 +184,7 @@ def convection_post(fields, *, control, shallow=False):
         if names:
             finite = torch.cat(finite).all()
             message = f"nonfinite convection post (one of: {', '.join(names)})"
-            torch_compat.assert_async(finite, message[:250] + "...)" if finite.is_cuda and len(message) >= 255 else message)
+            torch_compat.assert_async(finite, device_message(message, finite.device))
         return result
     assert_all_finite(f, "convection post", exclude=("dtend",))
     return _convection_post_tensors(f, control=control, shallow=shallow)
@@ -295,9 +294,9 @@ _FIELD_SCALES = {"deep": {"samf.tau_deep": "tau_scale", "samf.cinpcr_deep": "cin
                           "samf.rhcrt_deep": "rhcrt_scale"},
                  "shal": {"samf.tau_shal": "tau_scale", "samf.cinpcr_shal": "cinpcr_scale",
                           "samf.rhcrt_shal": "rhcrt_scale"}}
-# samf.tau_shal has a weak effect: the shallow dtconv reaches the outputs only
+# samf.tau_shal is tier 2 (registry note): the shallow dtconv reaches the outputs only
 # through advfac = min(cat_adj_shal*tauadv/dtconv, 1), capped at 1 (or dtconv at its clamp) on every stored shallow
-# column at s = 1, so it has no gradient there at s = 1 (s = 0.5 does change outputs).
+# column at s = 1, so it has no gradient there at s = 1 (s = 0.5 changes outputs on cycle 1).
 
 
 def _scaled_coefficients(coefficients, parameter_scales):
@@ -337,7 +336,7 @@ def apply_convection(statein, grid, prefix, *, hpbl, ud_mf, prevsq, dtp, dtf,
     if flags.shape != (10,) or flags.dtype != torch.bool or flags.device != state.gt0.device:
         raise ValueError("invalid live convection tracer flags")
     torch_compat.assert_async((flags == static_tensor(mpas_tempo_layout().otsptflag, dtype=flags.dtype, device=flags.device)).all(),
-                        "live convection tracer flags differ from R4")
+                        "live convection tracer flags differ from the tracer table")
     suffix = "shal" if shallow else "deep"
     coefficients = _scaled_coefficients(coefficients, parameter_scales)
     f = {**coefficients,
@@ -413,5 +412,5 @@ def _apply_convection_regions(*args, **kwargs):
 
 
 _apply_convection_regions.__wrapped__ = apply_convection
-_apply_convection_regions.warm = lambda *args, **kwargs: None
+compile_policy.warm_through(_apply_convection_regions)
 compile_policy._compiled[apply_convection] = _apply_convection_regions

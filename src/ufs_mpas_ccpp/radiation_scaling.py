@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""R4 dcyc2t3: consume held radiation inside the physics group.
+"""dcyc2t3: consume held radiation inside the physics group.
 
 The selected source disables the LW Jacobian adjustment. Its optional Jacobian
 branch remains unsupported; it must not silently use unadjusted heating.
@@ -57,7 +57,7 @@ class RadiationScalingControl:
             if type(getattr(self, name)) is not bool:
                 raise TypeError("radiation scaling switches must be static booleans")
         if self.use_LW_jacobian:
-            raise NotImplementedError("R4 LW Jacobian adjustment is not ported")
+            raise NotImplementedError("LW Jacobian adjustment is not ported")
         if any(
             type(v) not in (int, float) or not math.isfinite(v) or v <= 0
             for v in (self.dtf, self.dtp, self.fhswr)

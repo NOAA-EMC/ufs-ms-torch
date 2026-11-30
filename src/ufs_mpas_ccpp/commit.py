@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Functional R4 native commit boundary, using the maintained host operators."""
+"""Functional native commit boundary, using the maintained host operators."""
 
 from __future__ import annotations
 
@@ -152,7 +152,7 @@ def commit_mpas_state(
     condensation jump, the wind spike follows, and sea spray closes the loop.
 
     The caller must supply a completed initialization/step boundary. The next
-    public dycore step authenticates this entry and uses R4 refresh semantics.
+    public dycore step authenticates this entry and uses refresh semantics.
     Surface/limiter state remains in the returned host result for the next phase.
     This does not declare a completed coupled cycle or a restart boundary.
     """
@@ -281,7 +281,7 @@ def commit_native(
     constants: ConstantsProfile = UFS_CONSTANTS,
     halo=None,
 ) -> NativeCommitResult:
-    """Compose the TL1 boundary from the live operators, without injected intermediates.
+    """Compose the actual TL1 boundary without captured intermediate injection.
 
     One fully owned rank has no received wind-increment or primary halo rows.
     A partitioned domain (``domain.mpi_size`` ranks) commits its owned cells and
@@ -290,8 +290,7 @@ def commit_native(
     source eight-field commit group (theta_m, rho_zz, scalars, u, ru, pressure_p,
     rtheta_p, exner) before the output refresh; no mutation intervenes. Ledger sums
     run over all cells in global-ID order (``ufs_mpas_ccpp.distributed``).
-    This operator does not initialize geometry, run CCPP groups, synchronize
-    dycore time levels, or define a complete forecast/restart boundary.
+    Geometry initialization, CCPP groups and dycore time levels are outside this operator.
     """
     nc, ne, ranks = domain.n_cells, domain.n_edges, domain.mpi_size
     partitioned = halo is not None
@@ -316,7 +315,7 @@ def commit_native(
     if not isinstance(phase, CommitPhase):
         raise ValueError("native commit requires an explicit CommitPhase")
     if tracers.native_qv_index != 0:
-        raise ValueError("selected R4 output refresh requires native vapor slot zero")
+        raise ValueError("selected output refresh requires native vapor slot zero")
     if phase is CommitPhase.RADIATION_PHYSICS:
         if not isinstance(sfcprop, SurfaceMirrorInputs):
             raise ValueError("phase1 native commit requires live Sfcprop mirror inputs")

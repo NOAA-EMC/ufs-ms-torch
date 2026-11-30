@@ -1,74 +1,19 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Hard FCT primitives with derivatives of the actual forward program.
+"""Hard FCT primitives, differentiated by autograd as written.
 
-The optional ``tau``/``eps`` arguments are accepted for source compatibility
-but do not alter the derivative. At smooth points PyTorch therefore
-differentiates the exact hard primal. The derivative is not defined in
-directions that cross one of the operators' switching surfaces.
-
-The private smooth helpers exist only to construct negative controls. The
-public functions never call them.
+The ``tau``/``eps`` arguments are accepted and ignored. Away from an operator's
+switching surface (a tie or a zero) the derivative is that of the hard operator.
 """
 
 from __future__ import annotations
 
 import torch
 
-_SOFTPLUS_LINEAR_SWITCH = 20.0
-_DEFAULT_EPS = 1.0e-6
+from mpas_pytorch.autodiff.quotient import scaled_quotient
+
 _USE_MODULE_DEFAULT = object()
-
-
-def get_default_eps() -> float:
-    """Return the epsilon of the private smooth helpers.
-
-    The hard derivatives do not consult this value. It exists only for source
-    compatibility and negative controls.
-    """
-    return _DEFAULT_EPS
-
-
-def set_default_eps(eps: float) -> None:
-    """Set the epsilon of the private smooth helpers.
-
-    This setting cannot alter an FCT primal or derivative.
-    """
-    global _DEFAULT_EPS
-    if eps <= 0.0:
-        raise ValueError("eps must be > 0")
-    _DEFAULT_EPS = float(eps)
-
-
-def _coerce_tau(x: torch.Tensor, tau: float | torch.Tensor) -> torch.Tensor:
-    tau_t = torch.as_tensor(tau, dtype=x.dtype, device=x.device)
-    if tau_t.numel() != 1:
-        raise ValueError("tau must be a scalar")
-    if not bool(torch.isfinite(tau_t).detach().cpu().item()):
-        raise ValueError("tau must be finite")
-    if float(tau_t.detach().cpu().item()) <= 0.0:
-        raise ValueError("tau must be > 0")
-    return tau_t
-
-
-def _stable_softplus(x: torch.Tensor, tau: float | torch.Tensor) -> torch.Tensor:
-    """Smooth helper used only by negative controls."""
-    tau_t = _coerce_tau(x, tau)
-    z = x / tau_t
-    middle = tau_t * (
-        torch.maximum(z, torch.zeros_like(z)) + torch.log1p(torch.exp(-torch.abs(z)))
-    )
-    return torch.where(
-        z > _SOFTPLUS_LINEAR_SWITCH,
-        x,
-        torch.where(z < -_SOFTPLUS_LINEAR_SWITCH, torch.zeros_like(x), middle),
-    )
-
-
-def _soft_clamp_01_impl(x: torch.Tensor, tau: float | torch.Tensor) -> torch.Tensor:
-    """Smooth-clamp helper used only by negative controls."""
-    return _stable_softplus(x, tau) - _stable_softplus(x - 1.0, tau)
 
 
 def _ordered_neighbor_bounds(
@@ -118,9 +63,8 @@ def fct_neighbor_bounds(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Reduce neighbor extrema with the hard primal and its exact derivative.
 
-    Exact ties are switching surfaces, where the derivative is not defined. The
-    ordered schedule uses one slot of scratch, so ``slot_tile_width`` does not
-    select a second numerical path.
+    Exact ties are switching surfaces of the hard operator. The ordered schedule uses one slot of scratch,
+    so ``slot_tile_width`` no longer selects a second numerical path.
     """
     if field.ndim < 2 or indices.ndim != 2 or valid.shape != indices.shape:
         raise ValueError(
@@ -195,54 +139,17 @@ def fct_max(
     return torch.maximum(x, y)
 
 
-
-class _FctQuotient(torch.autograd.Function):
-    """``numerator / denominator`` whose derivatives never square the denominator.
-
-    PyTorch's division backward forms ``g * numerator / denominator**2``; with a
-    denominator near the FCT ``eps`` that square underflows in float32, and where
-    the limiter clamp has already zeroed ``g`` the result is 0/0. Here both modes
-    use the quotient: backward ``(g / d, -(g / d) * q)``, forward-mode
-    ``(dn - q * dd) / d``, so a zero cotangent or tangent stays zero.
-    """
-
-    @staticmethod
-    def forward(numerator, denominator):
-        return numerator / denominator
-
-    @staticmethod
-    def setup_context(ctx, inputs, output):
-        _, denominator = inputs
-        ctx.save_for_backward(denominator, output)
-        ctx.save_for_forward(denominator, output)
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        denominator, quotient = ctx.saved_tensors
-        grad_numerator = grad_output / denominator
-        return grad_numerator, -(grad_numerator * quotient)
-
-    @staticmethod
-    def jvp(ctx, tangent_numerator, tangent_denominator):
-        denominator, quotient = ctx.saved_tensors
-        tangent = torch.zeros_like(quotient) if tangent_numerator is None else tangent_numerator
-        if tangent_denominator is not None:
-            tangent = tangent - quotient * tangent_denominator
-        return tangent / denominator
-
-
-@torch.compiler.allow_in_graph
 def fct_quotient(numerator: torch.Tensor, denominator: torch.Tensor) -> torch.Tensor:
-    """FCT limiter ratio whose derivatives never square the denominator.
+    """FCT limiter ratio ``numerator / denominator`` with range-safe autograd derivatives.
 
-    In the graph as one node: AOT traces its VJP and JVP (Dynamo cannot trace a custom ``jvp``).
+    Division's own reverse rule squares the denominator: near the FCT ``eps`` that square underflows in float32,
+    and where the limiter clamp has zeroed the cotangent the result was 0/0. ``scaled_quotient`` divides by a
+    power-of-two-scaled denominator (same bits for every normal quotient).
     """
-    return _FctQuotient.apply(numerator, denominator)
+    return scaled_quotient(numerator, denominator)
 
 __all__ = [
     "fct_quotient",
-    "_soft_clamp_01_impl",
-    "_stable_softplus",
     "fct_abs",
     "fct_clamp_01",
     "fct_max",
@@ -251,6 +158,4 @@ __all__ = [
     "fct_neighbor_bounds",
     "fct_sign_pm",
     "fct_sqrt_pos",
-    "get_default_eps",
-    "set_default_eps",
 ]

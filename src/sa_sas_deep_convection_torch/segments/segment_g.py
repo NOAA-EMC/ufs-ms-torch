@@ -236,9 +236,6 @@ def _mass_flux_recurrence_block(
     ntc: int,
     ntk: int,
     ntr: int,
-    *,
-    updraft_microblock: int = 0,
-    updraft_compensated: bool = False,
 ) -> tuple[torch.Tensor, ...]:
     KM = zi.shape[1]
     size = recurrence_chunk_size()
@@ -276,15 +273,10 @@ def _mass_flux_recurrence_block(
     pieces = [[] for _ in original]
     carry = tuple(value[:, 0].contiguous() for value in (hcko, ucko, vcko))
     profile_rows = chunks.pack_profiles(zi, xlamue, xlamud, heo, heso, uo, vo, hcko, ucko, vcko, dbyo)
-    # A live anchor must span the whole updraft, not restart at each ordered chunk.
-    updraft_size = KM if updraft_microblock else size
-    for start in range(1, KM - 1, updraft_size):
-        stop = min(start + updraft_size, KM - 1)
-        args = active, kb, kmax, levels[start], profile_rows[start - 1:stop], carry, pgcon
-        if updraft_microblock:
-            result = chunks.updraft(*args, microblock=updraft_microblock, compensated=updraft_compensated)
-        else:
-            result = run_recurrence_chunk("g_ordered_chunks", "updraft", chunks.updraft, *args)
+    for start in range(1, KM - 1, size):
+        stop = min(start + size, KM - 1)
+        result = run_recurrence_chunk("g_ordered_chunks", "updraft", chunks.updraft,
+            active, kb, kmax, levels[start], profile_rows[start - 1:stop], carry, pgcon)
         for values, value in zip(pieces, result, strict=True):
             values.append(value)
         carry = tuple(value[:, -1] for value in result[:3])
@@ -308,7 +300,7 @@ def _mass_flux_recurrence_block(
 
 
 def _replace_tracer_block(original, updated, start, stop):
-    # Stack the existing slot axis; preserve its frozen structural contract.
+    # Rebuild the slot axis with the updated block in place.
     return torch.stack([original[:, :, index] if index < start or index >= stop
                         else updated[:, :, index - start]
                         for index in range(original.shape[2])], dim=2)

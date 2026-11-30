@@ -17,7 +17,7 @@ def run(state: SaSasDeepConvectionState) -> SaSasDeepConvectionState:
 
     qtr = state.require("qtr")
     # The host binds q1 to the vapour slot of gq0 (a stride-ntrac view). Stored once as its own array for every
-    # later reader: otherwise the islands of A and C each copy the view at entry. Values unchanged.
+    # later reader, so the islands of A and C do not each copy the view at entry. Values unchanged.
     q1 = state.require("q1").contiguous()
     t1 = state.require("t1")
     u1 = state.require("u1")

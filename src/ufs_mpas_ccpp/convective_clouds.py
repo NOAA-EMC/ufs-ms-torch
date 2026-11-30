@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""R4 interstitial4 number/ledger updates and persistent cnvc90 history."""
+"""interstitial4 number/ledger updates and persistent cnvc90 history."""
 
 from dataclasses import dataclass, replace
 from math import pi
@@ -51,7 +51,7 @@ def interstitial_4(fields, *, control):
         if type(control[name]) is not int:
             raise TypeError(f"interstitial4 requires static {name}")
         if control[name] != value:
-            raise NotImplementedError(f"interstitial4 selects R4 {name}={value}")
+            raise NotImplementedError(f"interstitial4 selects {name}={value}")
     for name in ("convert_dry_rho","ldiag3d","qdiag3d"):
         if type(control[name]) is not bool:
             raise TypeError(f"interstitial4 requires static {name}")
@@ -63,7 +63,7 @@ def interstitial_4(fields, *, control):
     if ledger.ndim != 3 or ledger.shape[:2] != q.shape[:2] or ledger.shape[2] < (1 if control["ldiag3d"] else 0):
         raise ValueError("invalid interstitial4 diagnostic allocation")
     if fields["clw"].shape != (*q.shape[:2],9):
-        raise ValueError("interstitial4 requires the nine-slot R4 clw layout")
+        raise ValueError("interstitial4 requires the nine-slot clw layout")
     if indices.ndim != 2 or indices.shape[0] < 110 or indices.dtype not in (torch.int32,torch.int64):
         raise ValueError("invalid interstitial4 diagnostic map")
     flags = fields["otsptflag"]
@@ -158,7 +158,7 @@ class ConvectiveCloudHistory:
     cvt: torch.Tensor
 
     @classmethod
-    def allocate_r4(cls, *, ncol, device, dtype=torch.float64):
+    def allocate(cls, *, ncol, device, dtype=torch.float64):
         if type(ncol) is not int or ncol < 1:
             raise ValueError("cloud history requires a positive static column count")
         return cls(*(torch.zeros(ncol,dtype=dtype,device=device) for _ in range(6)))

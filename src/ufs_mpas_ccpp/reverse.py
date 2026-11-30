@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""R4 native commit operators; no Fortran or host-valued tensor controls."""
+"""Native commit operators; no Fortran or host-valued tensor controls."""
 
 from __future__ import annotations
 
@@ -39,9 +39,9 @@ class ThermodynamicCommit:
     ccpp_tracer_increment: torch.Tensor | None
 
 
-def _commit_layer_masses(rho, rdzw, area, prsi, gravity, pressure_thickness=None):
+def _commit_layer_masses(rho, rdzw, area, prsi, gravity):
     dry = rho / rdzw[None, :] * area[:, None]
-    dp = (prsi[:, :-1] - prsi[:, 1:]).abs() if pressure_thickness is None else pressure_thickness
+    dp = (prsi[:, :-1] - prsi[:, 1:]).abs()
     return dry, dp / gravity * area[:, None]
 
 
@@ -74,7 +74,6 @@ def commit_thermodynamics(
     tracers: TracerContract,
     constants: ConstantsProfile = UFS_CONSTANTS,
     ledgers: bool = True,
-    pressure_thickness: torch.Tensor | None = None,
 ) -> ThermodynamicCommit:
     """Port the original cell loop, before edge momentum and diagnostic refresh.
 
@@ -84,9 +83,6 @@ def commit_thermodynamics(
     Both phases convert GFS temperature increments to native internal-energy heating.
     The returned ledger operands have not undergone a global/MPI reduction.
     With ``ledgers=False`` they are not formed (None); the committed state is unchanged.
-    Experimental ``pressure_thickness`` retains the live hydrostatic producer's
-    layer pressure before interface rounding. Only phase one accepts that representation.
-    The normal coordinator does not supply it.
     """
     if not isinstance(phase, CommitPhase):
         raise ValueError("native commit requires an explicit CommitPhase")
@@ -160,24 +156,6 @@ def commit_thermodynamics(
         raise ValueError("CCPP entry state does not cover native commit")
 
     rho = native.rho_zz[:n]
-    if pressure_thickness is not None:
-        if (not isinstance(pressure_thickness, torch.Tensor)
-                or phase is not CommitPhase.RADIATION_PHYSICS or pressure_thickness.shape != rho.shape
-                or pressure_thickness.dtype != rho.dtype or pressure_thickness.device != rho.device
-                or statein.prsi.dtype != rho.dtype):
-            raise ValueError("unrounded layer pressure requires phase-one native extents, dtype and device")
-        producer_dp = constants.G * rho / mesh.rdzw * (
-            1.0 + native.scalars[:n, :, tracers.native_qv_index])
-        torch_compat.assert_async((pressure_thickness == producer_dp).all(),
-                            "unrounded layer pressure differs from its native hydrostatic producer")
-        # p[k] = fl(p[k+1] + dp[k]); bound the two subsequent subtractions too.
-        u = torch.finfo(rho.dtype).eps / 2
-        radius = (3 * u / (1 - 3 * u)) * (
-            statein.prsi[:n, :-1].abs() + statein.prsi[:n, 1:].abs() + pressure_thickness.abs())
-        difference = (statein.prsi[:n, :-1] - statein.prsi[:n, 1:]).abs()
-        torch_compat.assert_async(torch.isfinite(statein.prsi[:n]).all() & torch.isfinite(radius).all()
-                            & ((difference - pressure_thickness).abs() <= radius).all(),
-                            "unrounded layer pressure disagrees with stored interfaces")
     dry_mass, entry_mass = _commit_layer_masses(
         rho, mesh.rdzw, area_cell[:n], statein.prsi[:n], constants.G
     )
@@ -196,13 +174,6 @@ def commit_thermodynamics(
         (torch.abs(scale - expected_scale) <= eps_scaled(1.0e-10, scale.dtype) * expected_scale).all(),
         "CCPP pressure mass disagrees with native dry-plus-vapor mass",
     )
-    if pressure_thickness is not None:
-        _, entry_mass = _commit_layer_masses(
-            rho, mesh.rdzw, area_cell[:n], statein.prsi[:n], constants.G, pressure_thickness)
-        scale = entry_mass / dry_mass
-        torch_compat.assert_async((torch.isfinite(entry_mass) & (entry_mass > 0.0)
-            & ((scale - expected_scale).abs() <= eps_scaled(1.0e-10, scale.dtype) * expected_scale)).all(),
-            "invalid unrounded native/CCPP commit layer mass")
     vapor_out = stateout.gq0[:n, :, tracers.ccpp_qv_index]
     torch_compat.assert_async(
         (torch.isfinite(vapor_out) & (vapor_out < 1.0)).all(),
@@ -289,7 +260,7 @@ def commit_thermodynamics(
         "invalid reconstructed pressure",
     )
     # Stored once (compiled): the halo-row cats are pointwise on CUDA, and Inductor evaluated the FP64 power again
-    # in the cat kernel (one more FP64 power over [ncol, nlev] per commit).
+    # in the cat kernel (one more FP64 power over [ncol, nlev] per commit, 0.84 ms at 60 km).
     exner = stored(_pressure_power(pressure, constants))
     theta = temperature / exner
     theta_m = theta * moist_factor

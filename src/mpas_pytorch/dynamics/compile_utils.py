@@ -152,10 +152,10 @@ _COMPILED_FORWARD_AD_EXPERIMENT_TARGETS = frozenset(
 )
 # Inductor options of differentiable compiles, per region. WORKAROUND, torch 2.8.0 CPU codegen:
 # with pointwise expressions inlined into later kernels, Inductor drops
-# whole gradient terms of these regions (zero VJP for ru in theta-tendency), in the lowering of a
-# sum of index_put scatter-add results. Realizing pointwise nodes avoids it here but miscompiles
-# other regions (monotonic streaming transport), so it is scoped to the regions it fixes.
-# The derivative checks of each compiled region guard it.
+# whole gradient terms of these regions (zero VJP for ru in theta-tendency; 7e-3 on w), bisected to
+# the lowering of a sum of index_put scatter-add results. Realizing pointwise nodes avoids it here but
+# miscompiles other regions (monotonic streaming transport), so it is scoped to the regions it fixes.
+# The section-3 derivative checks of each compiled region guard it.
 _DIFFERENTIABLE_INDUCTOR_OPTIONS: dict[str, dict[str, object]] = {
     name: {"realize_opcount_threshold": 0}
     for name in (
@@ -163,9 +163,23 @@ _DIFFERENTIABLE_INDUCTOR_OPTIONS: dict[str, dict[str, object]] = {
         "dynamics_tendency_theta_horizontal_advection_theta_hadv_section",
         "dynamics_tendency_vertical_velocity_horizontal_mixing_vertical_velocity_vertical_transport_w_tendency_region",
         "dynamics_tendency_dyn_tend_whole_stage",
-        # vorticity's gradient is wrong with inputs captured under AD
+        # vorticity's gradient (rel 0.85 wrong) with inputs captured under AD
         "dynamics_tendency_normal_velocity_mixing_normal_velocity_finalization_u_tendency_region",
     )
+}
+# Inductor options of forward-only compiles, per region. The explicit transport's vertical finish is one
+# pointwise update per [cell, level, scalar] built from the interface fluxes of its level and the next. By
+# default Inductor stores the interior flux [cells, levels-3, scalars] and reads it back: it is reused at two
+# level offsets (more than 4 reads), and its range differs from the update's. With these thresholds the
+# interior flux is formed where it is read (twice, at levels k and k+1): the same operations per
+# element, so the same bits. The divergence itself is assembled with cat, so Inductor still stores it
+# (checks/test_dycore.py::test_explicit_transport_finish_compiles_to_one_kernel).
+_FORWARD_INDUCTOR_OPTIONS: dict[str, dict[str, object]] = {
+    "explicit_scalar_transport_vertical_finish_region": {
+        "realize_reads_threshold": 64,
+        "realize_opcount_threshold": 1024,
+        "realize_acc_reads_threshold": 64,
+    },
 }
 # Regions whose compiled forward mode may run: the experiment targets, plus regions whose installed
 # evidence covers compiled_forward_ad_jvp (install_compiled_ad_evidence adds them).
@@ -176,7 +190,7 @@ _COMPILED_AD_EVIDENCE_DTYPES = ("float64", "float32")
 # Inductor options of compiles for MPS: Metal kernels take at most 31 buffer arguments, and the
 # default fusion builds kernels with more (the shader then fails to compile).
 _MPS_INDUCTOR_OPTIONS: dict[str, object] = {"max_fusion_size": 4}
-# The ordered column solves read more buffers per kernel: smaller fused groups.
+# The ordered 55-level column solves read more buffers per kernel: smaller fused groups.
 _MPS_REGION_INDUCTOR_OPTIONS: dict[str, dict[str, object]] = {
     name: {"max_fusion_size": 2}
     for name in ("acoustic_step_acoustic_flux_solve_region", "acoustic_step_acoustic_flux_solve_pack_region")
@@ -500,7 +514,7 @@ def _artifact_has_passing_helper_result(
     *,
     helper: str,
 ) -> bool:
-    """Accept a direct helper result or a production preflight helper receipt."""
+    """Accept a direct helper result or a ``compile_preflight`` helper receipt."""
     results = payload.get("results")
     if not isinstance(results, list):
         return False
@@ -530,7 +544,7 @@ def _artifact_has_production_callsite_receipt(
     *,
     helper: str,
 ) -> bool:
-    """Require a production preflight cold exercise and a stable same-key warm call."""
+    """Require a ``compile_preflight`` cold exercise and a stable same-key warm call."""
 
     def integer_field(record: Mapping[str, Any], key: str) -> int | None:
         value = record.get(key)
@@ -1209,8 +1223,8 @@ _COMPILE_KERNEL_SPECS: tuple[CompileKernelSpec, ...] = (
         stage="monotonic_scalar_transport",
         cpu_evidence=(),
         gpu_evidence=(),
-        # Compiled VJP bitwise with eager VJP on CPU (5-step state VJP);
-        # cpu_experiment policy only.
+        # Compiled VJP bitwise with eager VJP on CPU (x1.10242 5-step state VJP);
+        # experiment lane only.
         compiled_reverse_ad_policy="cpu_experiment",
     ),
     _candidate_helper_spec(
@@ -1364,8 +1378,9 @@ _COMPILE_KERNEL_SPECS: tuple[CompileKernelSpec, ...] = (
         stage="acoustic_step",
         cpu_evidence=(),
         gpu_evidence=(),
-        # Compiled reverse AD on CPU needs both experiment flags; CUDA
-        # admission stays closed.
+        # CPU qualification covers four cases, five outputs, seeds19/73 and
+        # all checkpoint policies. Execution still needs both experiment flags;
+        # CUDA production admission remains closed.
         compiled_reverse_ad_policy="cpu_experiment",
     ),
     _candidate_helper_spec(
@@ -1428,8 +1443,8 @@ _COMPILE_KERNEL_SPECS: tuple[CompileKernelSpec, ...] = (
         cpu_evidence=(),
         gpu_evidence=(),
         allow_hot=False,
-        # Compiled VJP bitwise with eager VJP on CPU (5-step state VJP);
-        # cpu_experiment policy only.
+        # Compiled VJP bitwise with eager VJP on CPU (x1.10242 5-step state VJP);
+        # experiment lane only.
         compiled_reverse_ad_policy="cpu_experiment",
     ),
     _candidate_helper_spec(
@@ -1445,98 +1460,6 @@ _COMPILE_KERNEL_SPECS: tuple[CompileKernelSpec, ...] = (
         cpu_evidence=(),
         gpu_evidence=(),
         allow_hot=False,
-        policy_visible=False,
-    ),
-    _compile_kernel_spec(
-        "large_step_recovery_density_theta_recovery_region",
-        callable=None,
-        owning_module="recover_large_step",
-        kind="legacy_alias",
-        expected_callsite="direct compatibility helper; production compile uses large_step_recovery_recovery_region",
-        policy_visible=False,
-    ),
-    _compile_kernel_spec(
-        "large_step_recovery_edge_momentum_recovery_region",
-        callable=None,
-        owning_module="recover_large_step",
-        kind="legacy_alias",
-        expected_callsite="direct compatibility helper; production compile uses large_step_recovery_recovery_region",
-        policy_visible=False,
-    ),
-    _compile_kernel_spec(
-        "large_step_recovery_vertical_velocity_recovery_region",
-        callable=None,
-        owning_module="recover_large_step",
-        kind="legacy_alias",
-        expected_callsite="direct compatibility helper; production compile uses large_step_recovery_recovery_region",
-        policy_visible=False,
-    ),
-    _compile_kernel_spec(
-        "large_step_recovery_pack_recovery_region",
-        callable=None,
-        owning_module="recover_large_step",
-        kind="legacy_alias",
-        expected_callsite="public packing boundary outside large_step_recovery_recovery_region",
-        policy_visible=False,
-    ),
-    _compile_kernel_spec(
-        "dynamics_tendency_normal_velocity_tendency_base_tendency",
-        callable=None,
-        owning_module="dyn_tend",
-        kind="legacy_alias",
-        expected_callsite=(
-            "Retired standalone compile name. The equation helper remains an "
-            "eager proof reference; production invokes "
-            "dynamics_tendency_normal_velocity_tendency_normal_velocity_section."
-        ),
-        policy_visible=False,
-    ),
-    _compile_kernel_spec(
-        "dynamics_tendency_normal_velocity_tendency_vertical_tendency",
-        callable=None,
-        owning_module="dyn_tend",
-        kind="legacy_alias",
-        expected_callsite=(
-            "Retired standalone compile name. The equation helper remains an "
-            "eager proof reference; production invokes "
-            "dynamics_tendency_normal_velocity_tendency_normal_velocity_section."
-        ),
-        policy_visible=False,
-    ),
-    _compile_kernel_spec(
-        "dynamics_tendency_normal_velocity_tendency_base_coupling",
-        callable=None,
-        owning_module="dyn_tend",
-        kind="legacy_alias",
-        expected_callsite=(
-            "Retired standalone compile name. The equation helper remains an "
-            "eager proof reference; production invokes "
-            "dynamics_tendency_normal_velocity_tendency_normal_velocity_section."
-        ),
-        policy_visible=False,
-    ),
-    _compile_kernel_spec(
-        "dynamics_tendency_normal_velocity_tendency_pressure_curvature",
-        callable=None,
-        owning_module="dyn_tend",
-        kind="legacy_alias",
-        expected_callsite=(
-            "Retired standalone compile name. The equation helper remains an "
-            "eager proof reference; production invokes "
-            "dynamics_tendency_normal_velocity_tendency_normal_velocity_section."
-        ),
-        policy_visible=False,
-    ),
-    _compile_kernel_spec(
-        "dynamics_tendency_normal_velocity_tendency_coupling_pressure_section",
-        callable=None,
-        owning_module="dyn_tend",
-        kind="legacy_alias",
-        expected_callsite=(
-            "Retired standalone compile name. The equation helper remains an "
-            "eager proof reference; production invokes "
-            "dynamics_tendency_normal_velocity_tendency_normal_velocity_section."
-        ),
         policy_visible=False,
     ),
     _compile_kernel_spec(
@@ -1596,42 +1519,6 @@ _COMPILE_KERNEL_SPECS: tuple[CompileKernelSpec, ...] = (
         policy_visible=False,
     ),
     _compile_kernel_spec(
-        "dynamics_tendency_normal_velocity_mixing_u_del2_diffusion",
-        callable=None,
-        owning_module="dyn_tend",
-        kind="legacy_alias",
-        expected_callsite=(
-            "Retired standalone compile name. The equation helper remains an "
-            "independent eager reference test, but production invokes and "
-            "compiles dynamics_tendency_normal_velocity_mixing_u_mixing_section."
-        ),
-        policy_visible=False,
-    ),
-    _compile_kernel_spec(
-        "dynamics_tendency_normal_velocity_mixing_u_del4_diffusion",
-        callable=None,
-        owning_module="dyn_tend",
-        kind="legacy_alias",
-        expected_callsite=(
-            "Retired standalone compile name. The equation helper remains an "
-            "independent eager reference test, but production invokes and "
-            "compiles dynamics_tendency_normal_velocity_mixing_u_mixing_section."
-        ),
-        policy_visible=False,
-    ),
-    _compile_kernel_spec(
-        "dynamics_tendency_normal_velocity_mixing_u_vertical_mix_update",
-        callable=None,
-        owning_module="dyn_tend",
-        kind="legacy_alias",
-        expected_callsite=(
-            "Retired standalone compile name. The equation helper remains an "
-            "independent eager reference test, but production invokes and "
-            "compiles dynamics_tendency_normal_velocity_mixing_u_mixing_section."
-        ),
-        policy_visible=False,
-    ),
-    _compile_kernel_spec(
         "dynamics_tendency_normal_velocity_finalization_u_final_section",
         callable="mpas_pytorch.dynamics.dyn_tend._normal_velocity_finalization_u_final_section_region",
         owning_module="dyn_tend",
@@ -1648,17 +1535,6 @@ _COMPILE_KERNEL_SPECS: tuple[CompileKernelSpec, ...] = (
         allow_hot=True,
         allow_full=True,
         allow_staged_cuda=True,
-    ),
-    _compile_kernel_spec(
-        "dynamics_tendency_normal_velocity_finalization_u_rayleigh_damp",
-        callable=None,
-        owning_module="dyn_tend",
-        kind="legacy_alias",
-        expected_callsite=(
-            "Retired conditional compile name. The equation helper remains an "
-            "eager reference; production invokes dynamics_tendency_normal_velocity_finalization_u_final_section."
-        ),
-        policy_visible=False,
     ),
     _compile_kernel_spec(
         "dynamics_tendency_vertical_velocity_horizontal_advection_advective_cell_tendency",
@@ -1753,28 +1629,6 @@ _COMPILE_KERNEL_SPECS: tuple[CompileKernelSpec, ...] = (
         gpu_evidence=(),
         ad_evidence=_CPU_AD_EVIDENCE,
     ),
-    _compile_kernel_spec(
-        "dynamics_tendency_vertical_velocity_vertical_transport_w_vertical_boundary_fluxes",
-        callable=None,
-        owning_module="dyn_tend",
-        kind="legacy_alias",
-        expected_callsite=(
-            "Retired standalone compile name. The equation helper remains an "
-            "eager proof reference; production invokes dynamics_tendency_vertical_velocity_vertical_transport_w_vertical_section."
-        ),
-        policy_visible=False,
-    ),
-    _compile_kernel_spec(
-        "dynamics_tendency_vertical_velocity_vertical_transport_w_vertical_flux_delta",
-        callable=None,
-        owning_module="dyn_tend",
-        kind="legacy_alias",
-        expected_callsite=(
-            "Retired standalone compile name. The equation helper remains an "
-            "eager proof reference; production invokes dynamics_tendency_vertical_velocity_vertical_transport_w_vertical_section."
-        ),
-        policy_visible=False,
-    ),
     _candidate_helper_spec(
         "dynamics_tendency_theta_horizontal_mixing_theta_horizontal_mix_section",
         callable=(
@@ -1790,17 +1644,6 @@ _COMPILE_KERNEL_SPECS: tuple[CompileKernelSpec, ...] = (
         ad_evidence=_CPU_AD_EVIDENCE,
         # The hot theta parent replaces this child at every RK stage (dyn_tend section ops reject both).
         allow_hot=False,
-    ),
-    _compile_kernel_spec(
-        "dynamics_tendency_vertical_velocity_vertical_transport_w_pointwise_update",
-        callable=None,
-        owning_module="dyn_tend",
-        kind="legacy_alias",
-        expected_callsite=(
-            "Retired standalone compile name. The equation helper remains an "
-            "eager proof reference; production invokes dynamics_tendency_vertical_velocity_vertical_transport_w_vertical_section."
-        ),
-        policy_visible=False,
     ),
     _compile_kernel_spec(
         "dynamics_tendency_vertical_velocity_vertical_transport_w_vertical_section",
@@ -1825,30 +1668,6 @@ _COMPILE_KERNEL_SPECS: tuple[CompileKernelSpec, ...] = (
         allow_full=True,
     ),
     _compile_kernel_spec(
-        "dynamics_tendency_theta_vertical_advection_diabatic_theta_pointwise_update",
-        callable=None,
-        owning_module="dyn_tend",
-        kind="legacy_alias",
-        expected_callsite=(
-            "Retired standalone compile name. The equation helper remains an "
-            "eager proof reference; production invokes "
-            "dynamics_tendency_theta_vertical_advection_diabatic_theta_vertical_section."
-        ),
-        policy_visible=False,
-    ),
-    _compile_kernel_spec(
-        "dynamics_tendency_theta_vertical_advection_diabatic_theta_vertical_flux_delta",
-        callable=None,
-        owning_module="dyn_tend",
-        kind="legacy_alias",
-        expected_callsite=(
-            "Retired standalone compile name. The equation helper remains an "
-            "eager proof reference; production invokes "
-            "dynamics_tendency_theta_vertical_advection_diabatic_theta_vertical_section."
-        ),
-        policy_visible=False,
-    ),
-    _compile_kernel_spec(
         "dynamics_tendency_theta_vertical_advection_diabatic_theta_vertical_section",
         callable="mpas_pytorch.dynamics.dyn_tend._theta_vertical_advection_diabatic_theta_vertical_section_region",
         owning_module="dyn_tend",
@@ -1871,18 +1690,6 @@ _COMPILE_KERNEL_SPECS: tuple[CompileKernelSpec, ...] = (
         allow_full=True,
     ),
     _compile_kernel_spec(
-        "dynamics_tendency_theta_vertical_advection_diabatic_theta_vertical_boundary_fluxes",
-        callable=None,
-        owning_module="dyn_tend",
-        kind="legacy_alias",
-        expected_callsite=(
-            "Retired standalone compile name. The equation helper remains an "
-            "eager proof reference; production invokes "
-            "dynamics_tendency_theta_vertical_advection_diabatic_theta_vertical_section."
-        ),
-        policy_visible=False,
-    ),
-    _compile_kernel_spec(
         "dynamics_tendency_theta_vertical_mixing_theta_finalization_theta_final_section",
         callable="mpas_pytorch.dynamics.dyn_tend._theta_vertical_mixing_theta_finalization_theta_final_section_region",
         owning_module="dyn_tend",
@@ -1902,98 +1709,6 @@ _COMPILE_KERNEL_SPECS: tuple[CompileKernelSpec, ...] = (
         allow_hot=False,
         allow_full=True,
         allow_staged_cuda=True,
-    ),
-    _compile_kernel_spec(
-        "dynamics_tendency_theta_vertical_mixing_theta_vertical_mix_update",
-        callable=None,
-        owning_module="dyn_tend",
-        kind="legacy_alias",
-        expected_callsite=(
-            "Retired standalone compile name. The equation helper remains an "
-            "eager reference; production invokes dynamics_tendency_theta_vertical_mixing_theta_finalization_theta_final_section."
-        ),
-        policy_visible=False,
-    ),
-    _compile_kernel_spec(
-        "dynamics_tendency_theta_finalization_theta_final_section",
-        callable=None,
-        owning_module="dyn_tend",
-        kind="legacy_alias",
-        expected_callsite=(
-            "Retired standalone compile name. The equation helper remains an "
-            "eager reference; production invokes dynamics_tendency_theta_vertical_mixing_theta_finalization_theta_final_section."
-        ),
-        policy_visible=False,
-    ),
-    _compile_kernel_spec(
-        "dynamics_tendency_normal_velocity_tendency_edge_neighbor_pv",
-        callable=None,
-        owning_module="dyn_tend",
-        kind="legacy_alias",
-        expected_callsite=(
-            "Retired standalone compile name. The equation helper remains an "
-            "eager proof reference; production invokes "
-            "dynamics_tendency_normal_velocity_tendency_normal_velocity_section."
-        ),
-        policy_visible=False,
-    ),
-    _compile_kernel_spec(
-        "dynamics_tendency_vertical_velocity_horizontal_advection_edge_advective_slots",
-        callable=None,
-        owning_module="dyn_tend",
-        kind="legacy_alias",
-        expected_callsite="legacy policy name; no current regional helper callsite",
-    ),
-    _compile_kernel_spec(
-        "dynamics_tendency_theta_horizontal_advection_local_cell_edge_flux",
-        callable=None,
-        owning_module="dyn_tend",
-        kind="legacy_alias",
-        expected_callsite="legacy policy name; no current regional helper callsite",
-    ),
-    _compile_kernel_spec(
-        "dynamics_tendency_adjoint_normal_velocity_tendency_edge_neighbor_pv_backward",
-        callable=(
-            "mpas_pytorch.dynamics.dyn_tend._normal_velocity_tendency_edge_neighbor_pv_ordered_backward"
-        ),
-        owning_module="dyn_tend",
-        kind="pure_numeric",
-        ad_evidence=("cpu_ordered_edge_neighbor_reverse_ad",),
-        expected_callsite=(
-            "DynamicsTendencyADCompilePlan: _NormalVelocityTendencyEdgeNeighborPVFunction.backward; "
-            "AD-only and never a forward compile target"
-        ),
-        compiled_reverse_ad_policy="cpu_experiment",
-        policy_visible=False,
-    ),
-    _compile_kernel_spec(
-        "dynamics_tendency_adjoint_normal_velocity_tendency_vertical_backward",
-        callable="mpas_pytorch.dynamics.dyn_tend._normal_velocity_tendency_vertical_ordered_backward",
-        owning_module="dyn_tend",
-        kind="pure_numeric",
-        ad_evidence=("cpu_ordered_vertical_reverse_ad",),
-        expected_callsite=(
-            "DynamicsTendencyADCompilePlan: _NormalVelocityTendencyVerticalTendencyFunction.backward; "
-            "AD-only and never a forward compile target"
-        ),
-        compiled_reverse_ad_policy="cpu_experiment",
-        policy_visible=False,
-    ),
-    _compile_kernel_spec(
-        "dynamics_tendency_adjoint_edge_advective_cell_tendency_backward",
-        callable=(
-            "mpas_pytorch.dynamics.dyn_tend."
-            "_edge_advective_cell_tendency_ordered_backward"
-        ),
-        owning_module="dyn_tend",
-        kind="pure_numeric",
-        ad_evidence=("cpu_ordered_advective_reverse_ad",),
-        expected_callsite=(
-            "DynamicsTendencyADCompilePlan: _EdgeAdvectiveCellTendencyFunction.backward; "
-            "AD-only and never a forward compile target"
-        ),
-        compiled_reverse_ad_policy="cpu_experiment",
-        policy_visible=False,
     ),
     _candidate_helper_spec(
         "dynamics_tendency_mixing_initialization_padded_section",
@@ -2048,6 +1763,22 @@ _COMPILE_KERNEL_SPECS: tuple[CompileKernelSpec, ...] = (
             "dyn_tend._dynamics_tendency_canonical_composition: final producing "
             "section dynamics_tendency_normal_velocity_finalization_u_final_section plus the value-moving public padding of its outputs; "
             "compiled whenever that section is compiled"
+        ),
+        stage="dynamics_tendency_normal_velocity_mixing",
+        cpu_evidence=(),
+        gpu_evidence=(),
+        allow_hot=False,
+        policy_visible=False,
+    ),
+    _candidate_helper_spec(
+        "dynamics_tendency_normal_velocity_tendency_normal_velocity_finalization_u_final_padded_region",
+        callable="mpas_pytorch.dynamics.dyn_tend._normal_velocity_tendency_normal_velocity_finalization_u_final_padded_region",
+        owning_module="dyn_tend",
+        expected_callsite=(
+            "dyn_tend._dynamics_tendency_canonical_composition: RK stages 2 and 3, the sections "
+            "dynamics_tendency_normal_velocity_tendency_normal_velocity_section and "
+            "dynamics_tendency_normal_velocity_finalization_u_final_section plus the value-moving public padding "
+            "of the final tendency; compiled whenever both sections are compiled"
         ),
         stage="dynamics_tendency_normal_velocity_mixing",
         cpu_evidence=(),
@@ -2639,7 +2370,7 @@ _INSTALLED_AD_EVIDENCE_FILES: dict[str, tuple[int, int]] = {}
 def _install_config_ad_evidence(config: Mapping[str, Any] | None) -> None:
     """Install the evidence files ``config_torch_compile_ad_evidence`` names, once per file version.
 
-    An execution-only key, so a host application admits compiled AD through the configuration it
+    An execution-only key, so a host admits compiled AD through the configuration it
     already passes. A named file that does not validate raises: compiled AD was asked for.
     """
     paths = (config or {}).get("config_torch_compile_ad_evidence")
@@ -3079,7 +2810,7 @@ def compile_enabled(config: dict) -> bool:
     """Return whether compile wrapping is enabled for this run."""
     # A caller's per-call execution choice (private, so not part of the continuation
     # identity): run this call's regions eagerly, e.g. a derivative request that the
-    # compiled regions are not validated for.
+    # compiled regions are not qualified for.
     if config.get("_torch_compile_suspended") is True:
         return False
     value = _resolve_config_scalar(config, "config_use_torch_compile", False)
@@ -3100,7 +2831,7 @@ def compile_mode(config: dict) -> str:
 def compile_target_kernels(config: Mapping[str, Any]) -> tuple[str, ...] | None:
     """Return an explicit compile target allowlist, when one is configured.
 
-    The runner uses this only for preflight warmup: one helper is enabled at a
+    The runner uses this only for warmup: one helper is enabled at a
     time on the target case while every other numeric region stays eager.
     """
     if "config_torch_compile_target_kernels" in config:
@@ -3342,7 +3073,7 @@ def kernel_compiled_reverse_ad_enabled_for_device(
         )
     )
     # An experiment declaration grants execution, never validation authority.
-    # New targets without AD evidence need BOTH explicit experiment switches.
+    # New targets without AD receipts need BOTH explicit experiment switches.
     if not spec.ad_evidence and not (requested == "experiment" and evidence_generation):
         return False
     if requested == "experiment" and evidence_generation:
@@ -3735,6 +3466,47 @@ def _call_is_fake(args: tuple, kwargs: Mapping[str, Any]) -> bool:
     return tensor is not None and torch_compat.is_fake(tensor)
 
 
+@contextmanager
+def _deterministic_reverse_lowering() -> Iterator[None]:
+    """A CPU compiled call that carries reverse AD: its forward compiles and runs with deterministic algorithms on.
+
+    Inductor lowers ``index_put`` with accumulate (``index_add``, the backward of a gather) to atomic adds in
+    parallel CPU loops unless deterministic algorithms are on (``torch/_inductor/lowering.py``), and ATen's float32
+    CPU accumulate is parallel unless the flag is on when it runs: the compiled reverse pass then differs from run to
+    run. This scope covers the forward; ``_deterministic_backward`` covers the region's backward node, where its
+    backward graph also compiles. The flag is restored after each.
+    """
+    was, warn_only = torch.are_deterministic_algorithms_enabled(), torch.is_deterministic_algorithms_warn_only_enabled()
+    torch.use_deterministic_algorithms(True, warn_only=True)
+    try:
+        yield
+    finally:
+        torch.use_deterministic_algorithms(was, warn_only=warn_only)
+
+
+def _deterministic_backward(result: object) -> None:
+    """Deterministic algorithms on while the compiled region's own backward node runs, restored after it."""
+    nodes, frontier = {}, [t.grad_fn for t in _pytree.tree_leaves(result) if isinstance(t, torch.Tensor)]
+    for _ in range(3):  # outputs may reach the region's node through view nodes
+        frontier = [node for node in frontier if node is not None]
+        nodes.update((id(node), node) for node in frontier if "CompiledFunction" in node.name())
+        frontier = [parent for node in frontier for parent, _ in node.next_functions]
+    for node in nodes.values():
+        previous: list[tuple[bool, bool]] = []
+
+        def before(grad_outputs: object, previous: list[tuple[bool, bool]] = previous) -> None:
+            previous.append((torch.are_deterministic_algorithms_enabled(),
+                             torch.is_deterministic_algorithms_warn_only_enabled()))
+            torch.use_deterministic_algorithms(True, warn_only=True)
+
+        def after(grad_inputs: object, grad_outputs: object, previous: list[tuple[bool, bool]] = previous) -> None:
+            was, warn_only = previous.pop()
+            torch.use_deterministic_algorithms(was, warn_only=warn_only)
+
+        node.register_prehook(before)
+        node.register_hook(after)
+
+
 def _call_device_type(args: tuple, kwargs: dict) -> str | None:
     """Device type of the first tensor argument, in containers and dataclasses at any depth."""
     tensor = _first_tensor((args, kwargs))
@@ -3785,7 +3557,7 @@ def maybe_compile_kernel(
     """
     Optionally wrap a kernel with torch.compile using a memoized cache.
 
-    Falls back to eager function when compile is unavailable or raises.
+    Returns the eager function when torch.compile is unavailable; a compile failure raises.
     """
     if not enabled:
         return fn
@@ -3869,6 +3641,8 @@ def maybe_compile_kernel(
                 )
                 if allow_reverse_autodiff:
                     default_options.update(_DIFFERENTIABLE_INDUCTOR_OPTIONS.get(fn_name, {}))
+                else:
+                    default_options.update(_FORWARD_INDUCTOR_OPTIONS.get(fn_name, {}))
                 cuda_options = dict(default_options)
                 # Raw topology checks do not prove derived payload indices:
                 # CUDA bounds checks stay on except for calls whose consumed
@@ -3880,13 +3654,14 @@ def maybe_compile_kernel(
                     "acoustic_step_acoustic_flux_solve_pack_region",
                     "vertical_implicit_coefficients_vert_imp_coefs",
                 ):
-                    # Ordered column sweeps exceed Inductor's default fusion
+                    # Ordered 55-level sweeps exceed Inductor's default fusion
                     # size. Keep final packing in the region, allowing stores
                     # into output views instead of escaping per-level
                     # temporaries. Scoped to the column-recurrence regions.
                     cuda_options["max_fusion_size"] = 2048
                     # One recurrence per column: the default 1D block of 1024
-                    # columns leaves too few threads in flight. Coordinate-descent
+                    # columns leaves too few threads in flight (60 km A100:
+                    # 20,608 threads for 163,842 columns). Coordinate-descent
                     # tuning searches block/warp launch shapes; it changes how
                     # columns map to threads, never the per-column arithmetic.
                     cuda_options["coordinate_descent_tuning"] = True
@@ -3928,8 +3703,7 @@ def maybe_compile_kernel(
             if "mode" not in str(exc):
                 raise
             compiled = torch.compile(regional_fn, backend=backend)
-    except Exception as exc:  # pragma: no cover - fallback path  # noqa: BLE001
-        _COMPILE_RUNTIME_COUNTERS["eager_fallback"] += 1
+    except Exception as exc:
         if compile_event_sink_enabled():
             _emit_compile_event(
                 fn_name,
@@ -3947,12 +3721,7 @@ def maybe_compile_kernel(
                 error_type=type(exc).__name__,
                 error=str(exc),
             )
-        warnings.warn(
-            f"torch.compile failed for {fn_name} ({exc}); falling back to eager path.",
-            RuntimeWarning,
-            stacklevel=2,
-        )
-        return fn
+        raise RuntimeError(f"torch.compile failed for {fn_name}: {exc}") from exc
 
     jvp_variants: dict[tuple[object, ...], CompiledFn] = {}
 
@@ -4070,7 +3839,7 @@ def maybe_compile_kernel(
         elif carries_autodiff and not allow_reverse_autodiff:
             reason = "reverse_ad_not_enabled"
         elif carries_autodiff:
-            # Evidence judged these calls only: another signature is a graph the evidence does not cover.
+            # Evidence judged these calls only: another signature is a graph nobody checked.
             judged = _judged_call_signatures(
                 fn_name,
                 _call_device_type(args, kwargs),
@@ -4100,6 +3869,15 @@ def maybe_compile_kernel(
             return fn(*args, **kwargs)
 
         execute = compiled_jvp if forward_ad_enabled else compiled
+        if carries_autodiff and not forward_ad_enabled and _call_device_type(args, kwargs) == "cpu":
+            reverse = execute
+
+            def execute(*call_args: object, **call_kwargs: object) -> object:
+                with _deterministic_reverse_lowering():
+                    result = reverse(*call_args, **call_kwargs)
+                _deterministic_backward(result)
+                return result
+
         if not compile_event_sink_enabled():
             return execute(*args, **kwargs)
 

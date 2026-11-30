@@ -38,7 +38,7 @@ def test_phase_latent_heat_is_kirchhoff_linear_in_temperature(dtype):
     t = (180.0 + 150.0 * torch.rand(64, 7, generator=g, dtype=torch.float64)).to(dtype)
     cp, rd, rv, l0 = (torch.full((), v, dtype=dtype) for v in (1004.6, 287.05, 461.5, 2.5e6))
     expected = l0 - rv * 273.16 + (cp - rd) * (rv / rd) * (t - 273.16)
-    assert torch.equal(phase_latent_heat(l0, t, cp, rd, rv), expected)
+    assert torch.equal(phase_latent_heat(l0, t, cp, rd, rv, 273.16), expected)
 
 
 def test_aerosol_spectrum_needs_no_fortran_source():

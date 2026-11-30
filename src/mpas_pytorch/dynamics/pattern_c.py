@@ -20,7 +20,6 @@ from mpas_pytorch.dynamics.stencil_ops import (
     _accumulate_ordered_slot,
     _compile_active,
     _gather_slot_batch,
-    _ordered_index_add_rows,
     _replace_rows,
     _slot_batches,
     _slot_gather_batch,
@@ -206,187 +205,6 @@ def _build_pattern_c_connectivity_payload(
     }
 
 
-class _PatternCOrderedViewReduce(torch.autograd.Function):
-    """Batched Pattern-C forward with the adjoint of the per-slot ordered gather graph."""
-
-    @staticmethod
-    def forward(
-        ctx,
-        scalar_field: torch.Tensor,
-        uh_sign: torch.Tensor,
-        adv_coef: torch.Tensor,
-        adv_coef_3rd: torch.Tensor,
-        slot_cells_matrix: torch.Tensor,
-        slot_valid_matrix: torch.Tensor,
-        slot_valid_matrix_all: bool | None,
-        apply_valid_masks: bool,
-    ) -> torch.Tensor:
-        ctx.save_for_backward(
-            scalar_field,
-            uh_sign,
-            adv_coef,
-            adv_coef_3rd,
-            slot_cells_matrix,
-            slot_valid_matrix,
-        )
-        ctx.save_for_forward(
-            scalar_field,
-            uh_sign,
-            adv_coef,
-            adv_coef_3rd,
-            slot_cells_matrix,
-            slot_valid_matrix,
-        )
-        ctx.slot_valid_matrix_all = slot_valid_matrix_all
-        ctx.apply_valid_masks = apply_valid_masks
-        edge_count = slot_cells_matrix.shape[0]
-        # Keep CPU eager slot temporaries small enough to reuse cached rows.
-        # Each output row retains the same ordered slot chain and adjoint.
-        block_width = (
-            1024
-            if scalar_field.device.type == "cpu" and not _compile_active()
-            else max(edge_count, 1)
-        )
-        output_shape = (edge_count, scalar_field.shape[1], scalar_field.shape[2])
-        if edge_count == 0:
-            return scalar_field.new_zeros(output_shape)
-        output = (
-            scalar_field.new_empty(output_shape) if edge_count > block_width else None
-        )
-        apply_masks = apply_valid_masks and slot_valid_matrix_all is not True
-        for start in range(0, edge_count, block_width):
-            stop = min(start + block_width, edge_count)
-            row_count = stop - start
-            result: torch.Tensor | None = None
-            for slot in range(slot_cells_matrix.shape[1]):
-                values = gather_rows(scalar_field, slot_cells_matrix[start:stop, slot])
-                weight = adv_coef[start:stop, slot].view(row_count, 1)
-                weight = weight + uh_sign[start:stop] * adv_coef_3rd[
-                    start:stop, slot
-                ].view(row_count, 1)
-                contribution = weight.unsqueeze(2) * values
-                if apply_masks:
-                    contribution = contribution * slot_valid_matrix[
-                        start:stop, slot
-                    ].view(row_count, 1, 1).to(dtype=contribution.dtype)
-                result = _accumulate_ordered_slot(result, contribution)
-            if result is None:
-                result = scalar_field.new_zeros(
-                    (row_count, scalar_field.shape[1], scalar_field.shape[2])
-                )
-            if output is None:
-                return result
-            output[start:stop] = result
-        return cast(torch.Tensor, output)
-
-    @staticmethod
-    def backward(ctx, grad_output: torch.Tensor):
-        (
-            scalar_field,
-            uh_sign,
-            adv_coef,
-            adv_coef_3rd,
-            slot_cells_matrix,
-            slot_valid_matrix,
-        ) = ctx.saved_tensors
-        grad_scalar = (
-            torch.zeros_like(scalar_field) if ctx.needs_input_grad[0] else None
-        )
-        grad_uh = torch.zeros_like(uh_sign) if ctx.needs_input_grad[1] else None
-        grad_adv = torch.zeros_like(adv_coef) if ctx.needs_input_grad[2] else None
-        grad_adv_3rd = (
-            torch.zeros_like(adv_coef_3rd) if ctx.needs_input_grad[3] else None
-        )
-        apply_masks = ctx.apply_valid_masks and ctx.slot_valid_matrix_all is not True
-
-        # Separate gather nodes in the per-slot ordered graph accumulate their
-        # shared-index adjoints in reverse graph order. Preserve that order.
-        for slot in range(slot_cells_matrix.shape[1] - 1, -1, -1):
-            indices = slot_cells_matrix[:, slot]
-            scalar_values = gather_rows(scalar_field, indices)
-            slot_grad = grad_output
-            if apply_masks:
-                slot_grad = slot_grad * slot_valid_matrix[:, slot].view(-1, 1, 1).to(
-                    dtype=slot_grad.dtype
-                )
-            weight = adv_coef[:, slot].view(-1, 1)
-            weight = weight + uh_sign * adv_coef_3rd[:, slot].view(-1, 1)
-            if grad_scalar is not None:
-                grad_scalar = _ordered_index_add_rows(
-                    grad_scalar,
-                    indices,
-                    slot_grad * weight.unsqueeze(2),
-                )
-            weighted_dot = (slot_grad * scalar_values).sum(dim=2)
-            if grad_uh is not None:
-                grad_uh = grad_uh + weighted_dot * adv_coef_3rd[:, slot].view(-1, 1)
-            if grad_adv is not None:
-                grad_adv[:, slot] = weighted_dot.sum(dim=1)
-            if grad_adv_3rd is not None:
-                grad_adv_3rd[:, slot] = (weighted_dot * uh_sign).sum(dim=1)
-        return grad_scalar, grad_uh, grad_adv, grad_adv_3rd, None, None, None, None
-
-    @staticmethod
-    def jvp(
-        ctx,
-        grad_scalar: torch.Tensor | None,
-        grad_uh: torch.Tensor | None,
-        grad_adv: torch.Tensor | None,
-        grad_adv_3rd: torch.Tensor | None,
-        grad_indices: torch.Tensor | None,
-        grad_valid: torch.Tensor | None,
-        grad_valid_all: bool | None,
-        grad_apply_masks: bool | None,
-    ) -> torch.Tensor:
-        del grad_indices, grad_valid, grad_valid_all, grad_apply_masks
-        (
-            scalar_field,
-            uh_sign,
-            adv_coef,
-            adv_coef_3rd,
-            slot_cells_matrix,
-            slot_valid_matrix,
-        ) = ctx.saved_tensors
-        edge_count = slot_cells_matrix.shape[0]
-        tangent: torch.Tensor | None = None
-        apply_masks = ctx.apply_valid_masks and ctx.slot_valid_matrix_all is not True
-        for slot in range(slot_cells_matrix.shape[1]):
-            indices = slot_cells_matrix[:, slot]
-            scalar_values = gather_rows(scalar_field, indices)
-            weight = adv_coef[:, slot].view(edge_count, 1)
-            weight = weight + uh_sign * adv_coef_3rd[:, slot].view(edge_count, 1)
-            contribution = torch.zeros_like(scalar_values)
-            if grad_scalar is not None:
-                contribution = contribution + weight.unsqueeze(2) * gather_rows(
-                    grad_scalar, indices
-                )
-            weight_tangent = torch.zeros_like(weight)
-            if grad_adv is not None:
-                weight_tangent = weight_tangent + grad_adv[:, slot].view(edge_count, 1)
-            if grad_uh is not None:
-                weight_tangent = weight_tangent + grad_uh * adv_coef_3rd[:, slot].view(
-                    edge_count, 1
-                )
-            if grad_adv_3rd is not None:
-                weight_tangent = weight_tangent + uh_sign * grad_adv_3rd[:, slot].view(
-                    edge_count, 1
-                )
-            contribution = contribution + weight_tangent.unsqueeze(2) * scalar_values
-            if apply_masks:
-                contribution = contribution * slot_valid_matrix[:, slot].view(
-                    edge_count, 1, 1
-                ).to(dtype=contribution.dtype)
-            tangent = _accumulate_ordered_slot(tangent, contribution)
-        if tangent is None:
-            return cast(
-                torch.Tensor,
-                scalar_field.new_zeros(
-                    (edge_count, scalar_field.shape[1], scalar_field.shape[2])
-                ),
-            )
-        return tangent
-
-
 def _compute_pattern_c_flux_rows_view_reduce(
     *,
     scalar_field: torch.Tensor,
@@ -433,20 +251,46 @@ def _pattern_c_ordered_view_reduce(
     slot_valid_matrix_all: bool | None,
     apply_valid_masks: bool,
 ) -> torch.Tensor:
-    """The ordered Pattern-C reduce in the graph as one node (Dynamo cannot trace its custom ``jvp``)."""
-    return cast(
-        torch.Tensor,
-        _PatternCOrderedViewReduce.apply(
-            scalar_field,
-            uh_sign,
-            adv_coef,
-            adv_coef_3rd,
-            slot_cells_matrix,
-            slot_valid_matrix,
-            slot_valid_matrix_all,
-            apply_valid_masks,
-        ),
+    """The ordered Pattern-C reduce: Fortran slot order per row, rows in CPU-cache-sized blocks."""
+    edge_count = slot_cells_matrix.shape[0]
+    # Keep CPU eager slot temporaries small enough to reuse cached rows.
+    # Each output row retains the same ordered slot chain and adjoint.
+    block_width = (
+        1024
+        if scalar_field.device.type == "cpu" and not _compile_active()
+        else max(edge_count, 1)
     )
+    output_shape = (edge_count, scalar_field.shape[1], scalar_field.shape[2])
+    if edge_count == 0:
+        return scalar_field.new_zeros(output_shape)
+    output = (
+        scalar_field.new_empty(output_shape) if edge_count > block_width else None
+    )
+    apply_masks = apply_valid_masks and slot_valid_matrix_all is not True
+    for start in range(0, edge_count, block_width):
+        stop = min(start + block_width, edge_count)
+        row_count = stop - start
+        result: torch.Tensor | None = None
+        for slot in range(slot_cells_matrix.shape[1]):
+            values = gather_rows(scalar_field, slot_cells_matrix[start:stop, slot])
+            weight = adv_coef[start:stop, slot].view(row_count, 1)
+            weight = weight + uh_sign[start:stop] * adv_coef_3rd[
+                start:stop, slot
+            ].view(row_count, 1)
+            contribution = weight.unsqueeze(2) * values
+            if apply_masks:
+                contribution = contribution * slot_valid_matrix[
+                    start:stop, slot
+                ].view(row_count, 1, 1).to(dtype=contribution.dtype)
+            result = _accumulate_ordered_slot(result, contribution)
+        if result is None:
+            result = scalar_field.new_zeros(
+                (row_count, scalar_field.shape[1], scalar_field.shape[2])
+            )
+        if output is None:
+            return result
+        output[start:stop] = result
+    return cast(torch.Tensor, output)
 
 
 def _compute_pattern_c_flux_rows(

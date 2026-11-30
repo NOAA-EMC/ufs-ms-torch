@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Frozen Noah-MP table helpers."""
+"""Noah-MP parameter tables (``noahmptable.tbl``) as cached tensors."""
 
 from __future__ import annotations
 
@@ -14,14 +14,9 @@ import torch
 
 
 PACKAGE_TABLE_VARIANT = "package_current"
-GFS_V17_PROFILE_SCM_TABLE_VARIANT = "gfs_v17_profile_scm_da75531"
 # The ccpp-physics Noah-MP table of the GFS v17 suite, shipped with the package.
 TABLE_PATH = Path(__file__).resolve().parent / "data" / "gfs_v17" / "noahmptable.tbl"
-SELECTED_GFS_V17_TABLE_PATH = Path(__file__).resolve().parent / "data" / GFS_V17_PROFILE_SCM_TABLE_VARIANT / "noahmptable.tbl"
-TABLE_PATHS = {
-    PACKAGE_TABLE_VARIANT: TABLE_PATH,
-    GFS_V17_PROFILE_SCM_TABLE_VARIANT: SELECTED_GFS_V17_TABLE_PATH,
-}
+TABLE_PATHS = {PACKAGE_TABLE_VARIANT: TABLE_PATH}
 
 
 @dataclass(frozen=True)
@@ -166,10 +161,9 @@ def noahmp_table_bundle(
     table_variant: str = PACKAGE_TABLE_VARIANT,
     dtype: torch.dtype = torch.float64,
 ) -> NoahMpTableBundle:
-    """Return frozen Noah-MP driver tables cached per device and working dtype.
+    """Return the read-only Noah-MP driver tables, cached per device and working dtype.
 
-    The tables are read-only at run time.  Caching avoids rebuilding and
-    re-copying many tiny constants on each CUDA forward call.
+    The cache avoids rebuilding and copying many small constants on every call.
     """
 
     return _cached_noahmp_table_bundle(*_canonical_device(device), table_variant, dtype)

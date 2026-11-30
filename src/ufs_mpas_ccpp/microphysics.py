@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Live R4 TEMPO cap binding; generic microphysics commit is separate."""
+"""Live TEMPO cap binding; generic microphysics commit is separate."""
 
 from dataclasses import dataclass, replace
 import math
@@ -19,7 +19,7 @@ from .convection import apply_convection
 from .convective_clouds import ConvectiveCloudHistory, prepare_convective_clouds
 from .physics_post import finish_microphysics
 from .physics_prefix import PhysicsPrefixResult
-from ufs_physics_common.compile_policy import compiled
+from ufs_physics_common.compile_policy import compiled, stored
 from ufs_physics_common.precision import working_power
 
 from .column_chunks import run_column_chunks
@@ -54,14 +54,14 @@ def apply_tempo(statein,prefix,*,tables,min_layer_depth,control,scales=None):
         if type(control[name]) is not int:
             raise TypeError(f"TEMPO requires static {name}")
     if control["imp_physics"] != 88 or control["ntrac"] != 10:
-        raise NotImplementedError("TEMPO binding selects the R4 ten-tracer cap")
+        raise NotImplementedError("TEMPO binding selects the ten-tracer cap")
     if control["tempo_call_index"] < 1:
         raise ValueError("TEMPO call index must be positive")
     for name in ("ltaerosol","lthailaware","convert_dry_rho","lradar","semi_sedi","tempo_mp_is_init"):
         if type(control[name]) is not bool:
             raise TypeError(f"TEMPO requires static {name}")
     if control["ltaerosol"] or control["lthailaware"]:
-        raise NotImplementedError("TEMPO binding selects the R4 absent aerosol/hail optionals")
+        raise NotImplementedError("TEMPO binding selects the absent aerosol/hail optionals")
     if not control["tempo_mp_is_init"]:
         raise ValueError("TEMPO requires completed source initialization")
     for name,value in (("min_layer_depth",min_layer_depth),*((n,control[n]) for n in ("dtp","dt_inner","ttendlim"))):
@@ -151,10 +151,10 @@ def _tempo_core(profiles,static):
 
 
 def microphysics_post(fields, *, control):
-    """Selected R4 GFS_MP_generic_post, including its persistent writes.
+    """Selected GFS_MP_generic_post, including its persistent writes.
 
-    Source-only mass ledgers are validation output, not numerical state.
-    Active precip-type algorithms and radar assimilation are not this scope.
+    Source-only mass ledgers are diagnostics. Active precip-type algorithms and radar assimilation
+    are not ported.
     """
     for name in ("imp_physics", "lsm", "lsm_noahmp", "nncl", "ntcw", "num_dfi_radar",
                  "num_diag_buckets", "index_of_temperature", "index_of_process_mp", "tend_opt_mp"):
@@ -166,11 +166,11 @@ def microphysics_post(fields, *, control):
             raise TypeError(f"microphysics post requires static {name}")
     if (control["imp_physics"] != 88 or control["lsm"] != control["lsm_noahmp"] or
         control["cal_pre"] or control["exticeden"] or control["num_dfi_radar"] != 0):
-        raise NotImplementedError("microphysics post selects R4 TEMPO/Noah-MP without precip-type/radar assimilation")
+        raise NotImplementedError("microphysics post selects TEMPO/Noah-MP without precip-type/radar assimilation")
     f = fields
     q = f["gq0"]
     if q.ndim != 3 or q.shape[2] != 10 or control["ntcw"] != 2 or control["nncl"] != 5:
-        raise ValueError("microphysics post requires the R4 five-water-condensate layout")
+        raise ValueError("microphysics post requires the five-water-condensate layout")
     for name,value in f.items():
         if value.device != q.device:
             raise ValueError(f"microphysics post {name} has a different device")
@@ -205,7 +205,8 @@ def microphysics_post(fields, *, control):
         delz = zo-zfrz[:,None]
         fctz = torch.pow(10.,factor[:,None]*torch.where(delz < 0.,0.,delz))
         cuprate = torch.where(convective,f["rainc"]*3.6e6/dtp,1.)
-        ze_conv = fctz*(300.*working_power(cuprate,1.4))[:,None]
+        # One FP64 power per column: stored, so a compiled kernel does not repeat it on every level.
+        ze_conv = fctz*stored(300.*working_power(cuprate,1.4))[:,None]
         ze_mp = torch.pow(10.,.1*f["refl_10cm"])
         dbz_sum = torch.clamp_min(10.*torch.log10(ze_mp+ze_conv),-20.)
         active = convective[:,None] & (levels <= htop[:,None])
@@ -321,7 +322,7 @@ def run_microphysics_sequence(statein, grid, prefix, *, hpbl, ud_mf, prevsq,
     cloud_history, clstp, dtp, dtf, dtidx, coefficients, convection_control,
     cloud_control, tables, min_layer_depth, tempo_control, frain, post_control,
     kdt, avg_max_length, is_photochem, tail_control, parameter_scales=None):
-    """Run the selected R4 cap after prepare_microphysics_prefix.
+    """Run the selected cap after prepare_microphysics_prefix.
 
     The caller owns projection/ozone preparation and the final native commit.
     Persistent updraft and cloud history enter and leave this sequence unchanged
