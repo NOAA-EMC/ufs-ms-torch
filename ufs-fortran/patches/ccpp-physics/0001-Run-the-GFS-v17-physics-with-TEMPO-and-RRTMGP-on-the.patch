@@ -1,0 +1,566 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Xiaoxu Tian <ianicweather@gmail.com>
+Date: Mon, 30 Nov 2026 21:23:36 -0500
+Subject: [PATCH 1/3] Run the GFS v17 physics with TEMPO and RRTMGP on the MPAS
+ host
+
+- GFS_mpas_stateout_update: apply the accumulated process-split tendencies to
+  the state once per physics call, as the MPAS host needs.
+- GFS_PBL_generic_pre/post: pack and unpack the diffused tracers when TKE is
+  not the last tracer, the MPAS tracer layout with TEMPO and SATMEDMF.
+- GFS_rrtmgp_cloud_mp: effective radii from TEMPO.
+- maximum_hourly_diagnostics: include TEMPO in the reflectivity maxima.
+- GFS_suite_interstitial_4: the water-friendly aerosol number is optional.
+- GFS_rrtmgp_setup: declare tools/mpiutil.F90, which radiation_astronomy uses;
+  a suite without RRTMG did not compile it.
+- rrtmgp_lw_main: stop when the block size does not divide the columns.
+---
+ .../UFS_SCM_NEPTUNE/GFS_PBL_generic_post.F90  |  18 ++-
+ .../UFS_SCM_NEPTUNE/GFS_PBL_generic_pre.F90   |  20 ++-
+ .../GFS_mpas_stateout_update.F90              |  48 +++++++
+ .../GFS_mpas_stateout_update.meta             | 118 ++++++++++++++++++
+ .../UFS_SCM_NEPTUNE/GFS_rrtmgp_cloud_mp.F90   | 102 ++++++++++++++-
+ .../UFS_SCM_NEPTUNE/GFS_rrtmgp_cloud_mp.meta  |   7 ++
+ .../UFS_SCM_NEPTUNE/GFS_rrtmgp_setup.meta     |   2 +-
+ .../GFS_suite_interstitial_4.F90              |  14 ++-
+ .../maximum_hourly_diagnostics.F90            |   4 +-
+ .../maximum_hourly_diagnostics.meta           |   7 ++
+ physics/Radiation/RRTMGP/rrtmgp_lw_main.F90   |   6 +
+ 11 files changed, 332 insertions(+), 14 deletions(-)
+ create mode 100644 physics/Interstitials/UFS_SCM_NEPTUNE/GFS_mpas_stateout_update.F90
+ create mode 100644 physics/Interstitials/UFS_SCM_NEPTUNE/GFS_mpas_stateout_update.meta
+
+diff --git a/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_PBL_generic_post.F90 b/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_PBL_generic_post.F90
+index c9d57e7..8321b13 100644
+--- a/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_PBL_generic_post.F90
++++ b/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_PBL_generic_post.F90
+@@ -99,7 +99,23 @@
+       ten_t_pbl = 0.0
+       ten_q_pbl = 0.0
+ !GJF: dvdftra is only used if nvdiff != ntrac or (nvdiff == ntrac .and. )
+-      if (nvdiff == ntrac .and. (hybedmf .or. do_shoc .or. satmedmf)) then
++      if (nvdiff == ntrac .and. satmedmf .and. ntkev /= ntke .and. &
++          (imp_physics == imp_physics_thompson .or. imp_physics == imp_physics_tempo)) then
++        do k=1,levs
++          do i=1,im
++            ten_q(i,k,ntqv)  = dvdftra(i,k,1)
++            ten_q(i,k,ntcw)  = dvdftra(i,k,2)
++            ten_q(i,k,ntiw)  = dvdftra(i,k,3)
++            ten_q(i,k,ntrw)  = dvdftra(i,k,4)
++            ten_q(i,k,ntsw)  = dvdftra(i,k,5)
++            ten_q(i,k,ntgl)  = dvdftra(i,k,6)
++            ten_q(i,k,ntinc) = dvdftra(i,k,7)
++            ten_q(i,k,ntrnc) = dvdftra(i,k,8)
++            ten_q(i,k,ntoz)  = dvdftra(i,k,9)
++            ten_q(i,k,ntke)  = dvdftra(i,k,ntkev)
++          enddo
++        enddo
++      elseif (nvdiff == ntrac .and. (hybedmf .or. do_shoc .or. satmedmf)) then
+         ten_q = dvdftra
+       elseif (nvdiff /= ntrac .and. .not. shinhong .and. .not. do_ysu) then
+ !
+diff --git a/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_PBL_generic_pre.F90 b/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_PBL_generic_pre.F90
+index 9451c56..612993a 100644
+--- a/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_PBL_generic_pre.F90
++++ b/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_PBL_generic_pre.F90
+@@ -56,7 +56,25 @@
+ 
+       rtg_ozone_index=-1
+ !DH: dvdftra is only used if nvdiff != ntrac or (nvdiff == ntrac .and. )
+-      if (nvdiff == ntrac .and. (hybedmf .or. do_shoc .or. satmedmf)) then
++      if (nvdiff == ntrac .and. satmedmf .and. ntkev /= ntke .and. &
++          (imp_physics == imp_physics_thompson .or. imp_physics == imp_physics_tempo)) then
++        vdftra = zero
++        do k=1,levs
++          do i=1,im
++            vdftra(i,k,1)     = qgrs(i,k,ntqv)
++            vdftra(i,k,2)     = qgrs(i,k,ntcw)
++            vdftra(i,k,3)     = qgrs(i,k,ntiw)
++            vdftra(i,k,4)     = qgrs(i,k,ntrw)
++            vdftra(i,k,5)     = qgrs(i,k,ntsw)
++            vdftra(i,k,6)     = qgrs(i,k,ntgl)
++            vdftra(i,k,7)     = qgrs(i,k,ntinc)
++            vdftra(i,k,8)     = qgrs(i,k,ntrnc)
++            vdftra(i,k,9)     = qgrs(i,k,ntoz)
++            vdftra(i,k,ntkev) = qgrs(i,k,ntke)
++          enddo
++        enddo
++        rtg_ozone_index = 9
++      elseif (nvdiff == ntrac .and. (hybedmf .or. do_shoc .or. satmedmf)) then
+         vdftra = qgrs
+         rtg_ozone_index = ntoz
+       else
+diff --git a/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_mpas_stateout_update.F90 b/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_mpas_stateout_update.F90
+new file mode 100644
+index 0000000..8e3e0f7
+--- /dev/null
++++ b/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_mpas_stateout_update.F90
+@@ -0,0 +1,48 @@
++!> \file GFS_mpas_stateout_update.F90
++!! Add the remaining process-split tendencies to the state passed back to MPAS.
++!!
++!! Schemes either apply their tendencies directly to gt0/gu0/gv0/gq0 or
++!! accumulate them in dtdt/dudt/dvdt/dqdt. The state already holds the
++!! directly applied changes, so only the accumulated tendencies are added here.
++module GFS_mpas_stateout_update
++  use machine, only: kind_phys
++  implicit none
++
++contains
++
++!> \section arg_table_GFS_mpas_stateout_update_run Argument Table
++!! \htmlinclude GFS_mpas_stateout_update_run.html
++!!
++  subroutine GFS_mpas_stateout_update_run(im, levs, ntrac, dtp, dudt, dvdt, dtdt, dqdt, &
++       gt0, gu0, gv0, gq0, errmsg, errflg)
++
++    integer,              intent(in)    :: im
++    integer,              intent(in)    :: levs
++    integer,              intent(in)    :: ntrac
++    real(kind=kind_phys), intent(in)    :: dtp
++    real(kind=kind_phys), intent(in)    :: dudt(:,:)
++    real(kind=kind_phys), intent(in)    :: dvdt(:,:)
++    real(kind=kind_phys), intent(in)    :: dtdt(:,:)
++    real(kind=kind_phys), intent(in)    :: dqdt(:,:,:)
++    real(kind=kind_phys), intent(inout) :: gt0(:,:)
++    real(kind=kind_phys), intent(inout) :: gu0(:,:)
++    real(kind=kind_phys), intent(inout) :: gv0(:,:)
++    real(kind=kind_phys), intent(inout) :: gq0(:,:,:)
++    character(len=*),     intent(out)   :: errmsg
++    integer,              intent(out)   :: errflg
++
++    integer :: n
++
++    errmsg = ''
++    errflg = 0
++
++    gt0(:,:) = gt0(:,:) + dtdt(:,:) * dtp
++    gu0(:,:) = gu0(:,:) + dudt(:,:) * dtp
++    gv0(:,:) = gv0(:,:) + dvdt(:,:) * dtp
++    do n = 1, ntrac
++       gq0(:,:,n) = gq0(:,:,n) + dqdt(:,:,n) * dtp
++    enddo
++
++  end subroutine GFS_mpas_stateout_update_run
++
++end module GFS_mpas_stateout_update
+diff --git a/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_mpas_stateout_update.meta b/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_mpas_stateout_update.meta
+new file mode 100644
+index 0000000..484870f
+--- /dev/null
++++ b/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_mpas_stateout_update.meta
+@@ -0,0 +1,118 @@
++########################################################################
++[ccpp-table-properties]
++  name = GFS_mpas_stateout_update
++  type = scheme
++  dependencies = ../../hooks/machine.F
++
++########################################################################
++[ccpp-arg-table]
++  name = GFS_mpas_stateout_update_run
++  type = scheme
++[im]
++  standard_name = horizontal_loop_extent
++  long_name = horizontal loop extent
++  units = count
++  dimensions = ()
++  type = integer
++  intent = in
++[levs]
++  standard_name = vertical_layer_dimension
++  long_name = vertical layer dimension
++  units = count
++  dimensions = ()
++  type = integer
++  intent = in
++[ntrac]
++  standard_name = number_of_tracers
++  long_name = number of tracers
++  units = count
++  dimensions = ()
++  type = integer
++  intent = in
++[dtp]
++  standard_name = timestep_for_physics
++  long_name = physics timestep
++  units = s
++  dimensions = ()
++  type = real
++  kind = kind_phys
++  intent = in
++[dudt]
++  standard_name = process_split_cumulative_tendency_of_x_wind
++  long_name = cumulative process-split x-wind tendency
++  units = m s-2
++  dimensions = (horizontal_loop_extent, vertical_layer_dimension)
++  type = real
++  kind = kind_phys
++  intent = in
++[dvdt]
++  standard_name = process_split_cumulative_tendency_of_y_wind
++  long_name = cumulative process-split y-wind tendency
++  units = m s-2
++  dimensions = (horizontal_loop_extent, vertical_layer_dimension)
++  type = real
++  kind = kind_phys
++  intent = in
++[dtdt]
++  standard_name = process_split_cumulative_tendency_of_air_temperature
++  long_name = cumulative process-split air-temperature tendency
++  units = K s-1
++  dimensions = (horizontal_loop_extent, vertical_layer_dimension)
++  type = real
++  kind = kind_phys
++  intent = in
++[dqdt]
++  standard_name = process_split_cumulative_tendency_of_tracers
++  long_name = cumulative process-split tracer tendency
++  units = kg kg-1 s-1
++  dimensions = (horizontal_loop_extent, vertical_layer_dimension, number_of_tracers)
++  type = real
++  kind = kind_phys
++  intent = in
++[gt0]
++  standard_name = air_temperature
++  long_name = temperature updated by physics
++  units = K
++  dimensions = (horizontal_loop_extent, vertical_layer_dimension)
++  type = real
++  kind = kind_phys
++  intent = inout
++[gu0]
++  standard_name = x_wind
++  long_name = zonal wind updated by physics
++  units = m s-1
++  dimensions = (horizontal_loop_extent, vertical_layer_dimension)
++  type = real
++  kind = kind_phys
++  intent = inout
++[gv0]
++  standard_name = y_wind
++  long_name = meridional wind updated by physics
++  units = m s-1
++  dimensions = (horizontal_loop_extent, vertical_layer_dimension)
++  type = real
++  kind = kind_phys
++  intent = inout
++[gq0]
++  standard_name = tracer_concentration
++  long_name = tracer concentration updated by physics
++  units = kg kg-1
++  dimensions = (horizontal_loop_extent, vertical_layer_dimension, number_of_tracers)
++  type = real
++  kind = kind_phys
++  intent = inout
++[errmsg]
++  standard_name = ccpp_error_message
++  long_name = CCPP error message
++  units = none
++  dimensions = ()
++  type = character
++  kind = len=*
++  intent = out
++[errflg]
++  standard_name = ccpp_error_flag
++  long_name = CCPP error flag
++  units = flag
++  dimensions = ()
++  type = integer
++  intent = out
+diff --git a/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_rrtmgp_cloud_mp.F90 b/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_rrtmgp_cloud_mp.F90
+index 86f919d..77cf636 100644
+--- a/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_rrtmgp_cloud_mp.F90
++++ b/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_rrtmgp_cloud_mp.F90
+@@ -13,6 +13,10 @@ module GFS_rrtmgp_cloud_mp
+        re_qi_min, re_qi_max, re_qs_min, re_qs_max
+   use module_mp_thompson_make_number_concentrations, only: make_IceNumber,             &
+        make_DropletNumber, make_RainNumber
++  use module_mp_tempo_main,  only: tempo_cloud_check => cloud_check_and_update,         &
++       tempo_ice_check => ice_check_and_update, tempo_snow_check => snow_check_and_update
++  use module_mp_tempo_utils, only: tempo_constant_cloud_number => get_constant_cloud_number
++  use module_mp_tempo_diags, only: tempo_effective_radius => effective_radius
+   
+   real (kind_phys), parameter :: &
+        cld_limit_lower = 0.001, &
+@@ -38,6 +42,7 @@ contains
+        i_cldrain, i_cldsnow, i_cldgrpl, i_cldtot, i_cldliq_nc, i_cldice_nc, i_twa, kdt,  &
+        imfdeepcnv, imfdeepcnv_gf, imfdeepcnv_samf, doSWrad, doLWrad, effr_in, lmfshal,   &
+        ltaerosol,mraerosol, icloud, imp_physics, imp_physics_thompson, imp_physics_gfdl, &
++       imp_physics_tempo,                                                                &
+        lgfdlmprad, do_mynnedmf, uni_cld, lmfdeep2, p_lev, p_lay, t_lay, qs_lay, q_lay,   &
+        relhum, lsmask, xlon, xlat, dx, tv_lay, effrin_cldliq, effrin_cldice,             &
+        effrin_cldrain, effrin_cldsnow, tracer, cnv_mixratio, cld_cnv_frac, qci_conv,     &
+@@ -71,6 +76,7 @@ contains
+          imp_physics,               & !< Choice of microphysics scheme
+          imp_physics_thompson,      & !< Choice of Thompson
+          imp_physics_gfdl,          & !< Choice of GFDL
++         imp_physics_tempo,         & !< Choice of TEMPO
+          icloud                       !< Control for cloud are fraction option
+     logical, intent(in) :: &
+          doSWrad,                   & !< Call SW radiation?
+@@ -223,7 +229,7 @@ contains
+     ! Thompson Microphysics
+     ! ("Explicit" SGS cloud-coupling to the radiation)
+     ! ###################################################################################
+-    if (imp_physics == imp_physics_thompson) then
++    if (imp_physics == imp_physics_thompson .or. imp_physics == imp_physics_tempo) then
+ 
+        ! MYNN-EDMF PBL clouds?
+        if(do_mynnedmf) then
+@@ -248,10 +254,17 @@ contains
+                cld_cnv_lwp, cld_cnv_reliq, cld_cnv_iwp, cld_cnv_reice, cld_cnv_frac)
+        endif
+ 
+-       ! Update particle size using modified mixing-ratios from Thompson.
+-       call cmp_reff_Thompson(nLev, nCol, i_cldliq, i_cldice, i_cldsnow, i_cldice_nc,   &
+-            i_cldliq_nc, i_twa, q_lay, p_lay, t_lay, tracer, con_eps, con_rd, ltaerosol,&
+-            mraerosol, lsmask,  effrin_cldliq, effrin_cldice, effrin_cldsnow)
++       if (imp_physics == imp_physics_tempo) then
++          ! Particle sizes from TEMPO's own size distributions.
++          call cmp_reff_TEMPO(nLev, nCol, i_cldliq, i_cldice, i_cldsnow, i_cldice_nc,   &
++               i_cldliq_nc, q_lay, p_lay, t_lay, tracer, con_eps, con_rd, ltaerosol,    &
++               lsmask, effrin_cldliq, effrin_cldice, effrin_cldsnow)
++       else
++          ! Update particle size using modified mixing-ratios from Thompson.
++          call cmp_reff_Thompson(nLev, nCol, i_cldliq, i_cldice, i_cldsnow, i_cldice_nc,&
++               i_cldliq_nc, i_twa, q_lay, p_lay, t_lay, tracer, con_eps, con_rd,        &
++               ltaerosol, mraerosol, lsmask,  effrin_cldliq, effrin_cldice, effrin_cldsnow)
++       endif
+        cld_reliq  = effrin_cldliq
+        cld_reice  = effrin_cldice
+        cld_resnow = effrin_cldsnow
+@@ -853,4 +866,83 @@ contains
+ 
+   end subroutine cmp_reff_Thompson
+ 
++  !> This routine computes TEMPO effective particle sizes for the RRTMGP radiation
++  !! scheme, following the number-concentration and size-distribution handling in
++  !! TEMPO's own driver (module_mp_tempo_main, tempo_main).
++  subroutine cmp_reff_TEMPO(nLev, nCol, i_cldliq, i_cldice, i_cldsnow, i_cldice_nc,      &
++       i_cldliq_nc, q_lay, p_lay, t_lay, tracer, con_eps, con_rd, ltaerosol, lsmask,      &
++       effrin_cldliq, effrin_cldice, effrin_cldsnow)
++    use machine, only: kind_dbl_prec
++    implicit none
++
++    ! Inputs
++    integer, intent(in) :: nLev, nCol, i_cldliq, i_cldice, i_cldsnow, i_cldice_nc,       &
++         i_cldliq_nc
++    logical, intent(in) :: ltaerosol
++    real(kind_phys), intent(in) :: con_eps, con_rd
++    real(kind_phys), dimension(:,:),intent(in) :: q_lay, p_lay, t_lay
++    real(kind_phys), dimension(:,:,:),intent(in) :: tracer
++    real(kind_phys), dimension(:), intent(in) :: lsmask
++
++    ! Outputs
++    real(kind_phys), dimension(:,:), intent(inout) :: effrin_cldliq, effrin_cldice,      &
++         effrin_cldsnow
++
++    ! Local
++    integer :: iCol, iLay
++    real(kind_phys) :: qv_mp
++    real(kind_phys), dimension(nLev) :: rho, qc1d, nc1d, qi1d, ni1d, qs1d, ncsave,        &
++         rc, nc, qcten, ncten, mvd_c, ri, ni, qiten, niten, rs, qsten,                    &
++         re_cloud, re_ice, re_snow
++    real(kind_dbl_prec), dimension(nLev) :: ilamc, ilami
++    logical, dimension(nLev) :: l_qc, l_qi, l_qs
++
++    do iCol = 1, nCol
++       ! Dry mixing ratios and air density, as in the MP wrappers.
++       do iLay = 1, nLev
++          qv_mp = q_lay(iCol,iLay)/(1.-q_lay(iCol,iLay))
++          rho(iLay)  = con_eps*p_lay(iCol,iLay)/(con_rd*t_lay(iCol,iLay)*(qv_mp+con_eps))
++          qc1d(iLay) = tracer(iCol,iLay,i_cldliq)    / (1.-q_lay(iCol,iLay))
++          qi1d(iLay) = tracer(iCol,iLay,i_cldice)    / (1.-q_lay(iCol,iLay))
++          qs1d(iLay) = tracer(iCol,iLay,i_cldsnow)   / (1.-q_lay(iCol,iLay))
++          ni1d(iLay) = tracer(iCol,iLay,i_cldice_nc) / (1.-q_lay(iCol,iLay))
++          qcten(iLay) = 0.
++          ncten(iLay) = 0.
++          qiten(iLay) = 0.
++          niten(iLay) = 0.
++          qsten(iLay) = 0.
++       enddo
++
++       if (ltaerosol) then
++          ! Two-moment cloud water: prognostic number [kg-1].
++          do iLay = 1, nLev
++             nc1d(iLay) = tracer(iCol,iLay,i_cldliq_nc) / (1.-q_lay(iCol,iLay))
++          enddo
++          call tempo_cloud_check(rho=rho, l_qc=l_qc, qc1d=qc1d, nc1d=nc1d, rc=rc, nc=nc,  &
++               qcten=qcten, ncten=ncten, ilamc=ilamc, mvd_c=mvd_c, dt=1., odt=1.)
++       else
++          ! One-moment cloud water: constant number concentration [m-3].
++          call tempo_constant_cloud_number(land=nint(lsmask(iCol)), nc=ncsave)
++          call tempo_cloud_check(rho=rho, l_qc=l_qc, qc1d=qc1d, ncsave=ncsave, rc=rc,     &
++               nc=nc, qcten=qcten, ncten=ncten, ilamc=ilamc, mvd_c=mvd_c, dt=1., odt=1.)
++       endif
++       call tempo_ice_check(rho=rho, l_qi=l_qi, qi1d=qi1d, ni1d=ni1d, ri=ri, ni=ni,       &
++            qiten=qiten, niten=niten, ilami=ilami, dt=1., odt=1.)
++       call tempo_snow_check(rho=rho, l_qs=l_qs, qs1d=qs1d, rs=rs, qsten=qsten, dt=1.,    &
++            odt=1.)
++
++       ! Effective radii [m], with TEMPO's internal limits, then the Thompson limits
++       ! used by the RRTMG TEMPO path; scaled to microns.
++       call tempo_effective_radius(temp=t_lay(iCol,:), l_qc=l_qc, nc=nc, ilamc=ilamc,     &
++            l_qi=l_qi, ilami=ilami, l_qs=l_qs, rs=rs, re_qc=re_cloud, re_qi=re_ice,       &
++            re_qs=re_snow)
++       do iLay = 1, nLev
++          effrin_cldliq(iCol,iLay)  = MAX(re_qc_min, MIN(re_cloud(iLay), re_qc_max))*1.e6
++          effrin_cldice(iCol,iLay)  = MAX(re_qi_min, MIN(re_ice(iLay),   re_qi_max))*1.e6
++          effrin_cldsnow(iCol,iLay) = MAX(re_qs_min, MIN(re_snow(iLay),  re_qs_max))*1.e6
++       enddo
++    enddo
++
++  end subroutine cmp_reff_TEMPO
++
+ end module GFS_rrtmgp_cloud_mp
+diff --git a/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_rrtmgp_cloud_mp.meta b/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_rrtmgp_cloud_mp.meta
+index ea62a81..fdd543f 100644
+--- a/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_rrtmgp_cloud_mp.meta
++++ b/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_rrtmgp_cloud_mp.meta
+@@ -150,6 +150,13 @@
+   dimensions = ()
+   type = integer
+   intent = in
++[imp_physics_tempo]
++  standard_name = identifier_for_tempo_microphysics_scheme
++  long_name = choice of TEMPO microphysics scheme
++  units = flag
++  dimensions = ()
++  type = integer
++  intent = in
+ [imp_physics_gfdl]
+   standard_name = identifier_for_gfdl_microphysics_scheme
+   long_name = choice of GFDL microphysics scheme
+diff --git a/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_rrtmgp_setup.meta b/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_rrtmgp_setup.meta
+index 4d5453e..081ce6f 100644
+--- a/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_rrtmgp_setup.meta
++++ b/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_rrtmgp_setup.meta
+@@ -2,7 +2,7 @@
+   name = GFS_rrtmgp_setup
+   type = scheme
+   dependencies_path = ../../
+-  dependencies = hooks/machine.F,MP/module_mp_radar.F90,MP/Thompson/module_mp_thompson.F90
++  dependencies = tools/mpiutil.F90,hooks/machine.F,MP/module_mp_radar.F90,MP/Thompson/module_mp_thompson.F90
+   dependencies = Radiation/RRTMG/iounitdef.f,Radiation/radiation_aerosols.f,photochem/module_ozphys.F90
+   dependencies = Radiation/radiation_gases.f,Radiation/RRTMG/iounitdef.f,Radiation/radiation_astronomy.f
+ 
+diff --git a/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_suite_interstitial_4.F90 b/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_suite_interstitial_4.F90
+index d62d340..5acb040 100644
+--- a/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_suite_interstitial_4.F90
++++ b/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_suite_interstitial_4.F90
+@@ -61,7 +61,7 @@
+       ! local variables
+       real(kind=kind_phys), parameter :: zero = 0.0_kind_phys, one = 1.0_kind_phys
+       integer :: i,k,n,tracers,idtend,idtend_deep,idtend_shal
+-      real(kind=kind_phys) :: liqm, icem, xccn, xcwmas, xccw, xcimas, qccn
++      real(kind=kind_phys) :: liqm, icem, xccn, xcwmas, xccw, xcimas, qccn, nwfa_i
+ 
+       real(kind=kind_phys) :: rho, orho
+       real(kind=kind_phys), dimension(im,levs) :: qv_mp !< kg kg-1 (dry mixing ratio)
+@@ -233,6 +233,8 @@
+           if_convert_dry_rho: if (convert_dry_rho) then
+             do k=1,levs
+               do i=1,im
++                nwfa_i = zero
++                if (present(nwfa)) nwfa_i = nwfa(i,k)
+                 !> - Convert specific humidity to dry mixing ratio
+                 qv_mp(i,k) = spechum(i,k) / (one-spechum(i,k))
+                 !> - Density of air in kg m-3 and inverse density
+@@ -244,9 +246,9 @@
+                   !> - Convert number concentration from moist to dry
+                   nc_mp(i,k) = gq0(i,k,ntlnc) / (one-spechum(i,k))
+                   if (imp_physics == imp_physics_thompson) then
+-                    nc_mp(i,k) = max(zero, nc_mp(i,k) + make_DropletNumber_thompson(qc_mp(i,k) * rho, nwfa(i,k)*rho) * orho)
++                    nc_mp(i,k) = max(zero, nc_mp(i,k) + make_DropletNumber_thompson(qc_mp(i,k) * rho, nwfa_i*rho) * orho)
+                   else
+-                    nc_mp(i,k) = max(zero, nc_mp(i,k) + make_DropletNumber_tempo(qc_mp(i,k) * rho, nwfa(i,k)*rho) * orho)
++                    nc_mp(i,k) = max(zero, nc_mp(i,k) + make_DropletNumber_tempo(qc_mp(i,k) * rho, nwfa_i*rho) * orho)
+                   endif
+                   !> - Convert number concentrations from dry to moist
+                   new_lnc(i,k) = nc_mp(i,k) / (one+qv_mp(i,k))
+@@ -269,6 +271,8 @@
+           else
+             do k=1,levs
+               do i=1,im
++                nwfa_i = zero
++                if (present(nwfa)) nwfa_i = nwfa(i,k)
+                 !> - Density of air in kg m-3 and inverse density
+                 rho = con_eps*prsl(i,k) / (con_rd*save_tcp(i,k)*(spechum(i,k)+con_eps))
+                 orho = one/rho
+@@ -277,9 +281,9 @@
+                   qc_mp(i,k) = (gq0(i,k,ntcw)-save_qc(i,k))
+                   !> - Update cloud water number concentration
+                   if (imp_physics == imp_physics_thompson) then
+-                    new_lnc(i,k) = max(zero, new_lnc(i,k) + make_DropletNumber_thompson(qc_mp(i,k) * rho, nwfa(i,k)*rho) * orho)
++                    new_lnc(i,k) = max(zero, new_lnc(i,k) + make_DropletNumber_thompson(qc_mp(i,k) * rho, nwfa_i*rho) * orho)
+                   else
+-                    new_lnc(i,k) = max(zero, new_lnc(i,k) + make_DropletNumber_tempo(qc_mp(i,k) * rho, nwfa(i,k)*rho) * orho)
++                    new_lnc(i,k) = max(zero, new_lnc(i,k) + make_DropletNumber_tempo(qc_mp(i,k) * rho, nwfa_i*rho) * orho)
+                   endif
+                 endif
+                 if (ntinc>0) then
+diff --git a/physics/Interstitials/UFS_SCM_NEPTUNE/maximum_hourly_diagnostics.F90 b/physics/Interstitials/UFS_SCM_NEPTUNE/maximum_hourly_diagnostics.F90
+index a28a690..4344216 100644
+--- a/physics/Interstitials/UFS_SCM_NEPTUNE/maximum_hourly_diagnostics.F90
++++ b/physics/Interstitials/UFS_SCM_NEPTUNE/maximum_hourly_diagnostics.F90
+@@ -27,6 +27,7 @@ contains
+ #endif
+    subroutine maximum_hourly_diagnostics_run(im, levs, reset, lradar, imp_physics,                 &
+                                              imp_physics_gfdl, imp_physics_thompson,               &
++                                             imp_physics_tempo,                                    &
+                                              imp_physics_fer_hires, imp_physics_nssl,              &
+                                              con_g, phil,                                          &
+                                              gt0, refl_10cm, refdmax, refdmax263k, u10m, v10m,     &
+@@ -40,7 +41,7 @@ contains
+        integer, intent(in) :: im, levs, kdt
+        logical, intent(in) :: reset, lradar, lightning_threat
+        integer, intent(in) :: imp_physics, imp_physics_gfdl, imp_physics_thompson, imp_physics_fer_hires, &
+-                              imp_physics_nssl
++                              imp_physics_nssl, imp_physics_tempo
+        real(kind_phys), intent(in   ) :: con_g
+        real(kind_phys), intent(in   ) :: con_rd
+        real(kind_phys), intent(in   ) :: phil(:,:)
+@@ -89,6 +90,7 @@ contains
+ !Calculate hourly max 1-km agl and -10C reflectivity
+        if (lradar .and. (imp_physics == imp_physics_gfdl .or. &
+           imp_physics == imp_physics_thompson .or.    &
++          imp_physics == imp_physics_tempo .or.       &
+           imp_physics == imp_physics_fer_hires .or.   &
+           imp_physics == imp_physics_nssl )) then
+           allocate(refd(im))
+diff --git a/physics/Interstitials/UFS_SCM_NEPTUNE/maximum_hourly_diagnostics.meta b/physics/Interstitials/UFS_SCM_NEPTUNE/maximum_hourly_diagnostics.meta
+index 690daa5..af43933 100644
+--- a/physics/Interstitials/UFS_SCM_NEPTUNE/maximum_hourly_diagnostics.meta
++++ b/physics/Interstitials/UFS_SCM_NEPTUNE/maximum_hourly_diagnostics.meta
+@@ -56,6 +56,13 @@
+   dimensions = ()
+   type = integer
+   intent = in
++[imp_physics_tempo]
++  standard_name = identifier_for_tempo_microphysics_scheme
++  long_name = choice of TEMPO microphysics scheme
++  units = flag
++  dimensions = ()
++  type = integer
++  intent = in
+ [imp_physics_fer_hires]
+   standard_name = identifier_for_fer_hires_microphysics_scheme
+   long_name = choice of Ferrier-Aligo microphysics scheme
+diff --git a/physics/Radiation/RRTMGP/rrtmgp_lw_main.F90 b/physics/Radiation/RRTMGP/rrtmgp_lw_main.F90
+index ee29553..b095d7c 100644
+--- a/physics/Radiation/RRTMGP/rrtmgp_lw_main.F90
++++ b/physics/Radiation/RRTMGP/rrtmgp_lw_main.F90
+@@ -249,6 +249,12 @@ contains
+     ! Loop over all columns...
+     !
+     ! ###################################################################################### 
++    ! Blocks are fixed-size; a partial last block would read past nCol.
++    if (mod(nCol, rrtmgp_phys_blksz) /= 0) then
++       errflg = 1
++       errmsg = 'rrtmgp_lw_main_run: rrtmgp_lw_phys_blksz must divide the number of columns'
++       return
++    endif
+     do iCol=1,nCol,rrtmgp_phys_blksz
+        iCol2 = iCol + rrtmgp_phys_blksz - 1
+ 

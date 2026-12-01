@@ -1,0 +1,193 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Xiaoxu Tian <ianicweather@gmail.com>
+Date: Mon, 30 Nov 2026 21:23:36 -0500
+Subject: [PATCH 3/3] Fix radiation and drag edge cases
+
+- radiation_gases: clamp the CO2 table indices; the two poles of a global
+  unstructured mesh read outside the table.
+- rrtmgp_sw_main: keep cloud, convective and PBL effective radii inside the
+  table bounds; zero the cloud optical depth once before the block loop; stop
+  when the block size does not divide the daylit columns.
+- rrtmgp_aerosol_optics: compute aerosol optics at the model layer pressure,
+  not the pressure clamped to the gas-optics table.
+- drag_suite: convert the surface stress diagnostics once, after all drag
+  components.
+---
+ physics/GWD/drag_suite.F90                    | 10 ++++----
+ .../RRTMGP/rrtmgp_aerosol_optics.F90          |  8 +++++--
+ .../RRTMGP/rrtmgp_aerosol_optics.meta         |  8 +++++++
+ physics/Radiation/RRTMGP/rrtmgp_sw_main.F90   | 24 ++++++++++++-------
+ physics/Radiation/radiation_gases.f           |  4 ++--
+ 5 files changed, 38 insertions(+), 16 deletions(-)
+
+diff --git a/physics/GWD/drag_suite.F90 b/physics/GWD/drag_suite.F90
+index 073157a..d158afc 100644
+--- a/physics/GWD/drag_suite.F90
++++ b/physics/GWD/drag_suite.F90
+@@ -2613,10 +2613,6 @@ IF ( (do_gsl_drag_ls_bl) .and.                                       &
+ 
+          enddo
+ 
+-         !  Finalize dusfc and dvsfc diagnostics
+-         dusfc(i) = -(invgrcs) * dusfc(i)
+-         dvsfc(i) = -(invgrcs) * dvsfc(i)
+-
+          if ( ldiag_ugwp ) then
+             do k = kts,km
+                dtaux2d_ls(i,k) = taud_ls(i,k) * xn(i)
+@@ -2636,6 +2632,12 @@ IF ( (do_gsl_drag_ls_bl) .and.                                       &
+ 
+ ENDIF  ! (do_gsl_drag_ls_bl).and.(gwd_opt_ls.EQ.1 .OR. gwd_opt_bl.EQ.1)
+ 
++! All enabled drag components (LS/BL, SS, TOFD) accumulate pressure-weighted
++! acceleration in dusfc/dvsfc. Convert the sum to surface stress once, after
++! all components have contributed.
++dusfc(:) = -(invgrcs) * dusfc(:)
++dvsfc(:) = -(invgrcs) * dvsfc(:)
++
+ if ( ldiag_ugwp ) then
+   !  Finalize dusfc and dvsfc diagnostics
+   do i = its,im
+diff --git a/physics/Radiation/RRTMGP/rrtmgp_aerosol_optics.F90 b/physics/Radiation/RRTMGP/rrtmgp_aerosol_optics.F90
+index 4286e10..ca45ca0 100644
+--- a/physics/Radiation/RRTMGP/rrtmgp_aerosol_optics.F90
++++ b/physics/Radiation/RRTMGP/rrtmgp_aerosol_optics.F90
+@@ -20,7 +20,7 @@ contains
+ !! \htmlinclude rrtmgp_aerosol_optics_run.html
+ !!
+   subroutine rrtmgp_aerosol_optics_run(doSWrad, doLWrad, nCol, nLev, nDay, idxday, p_lev,   &
+-       p_lay, p_lk, tv_lay, relhum, lsmask, tracer, aerfld, lon, lat, iaermdl, iaerflg,     &
++       p_lay, prsl, p_lk, tv_lay, relhum, lsmask, tracer, aerfld, lon, lat, iaermdl, iaerflg,     &
+        top_at_1, con_pi, con_rd, con_g, aerodp, aerlw_tau, aerlw_ssa, aerlw_g, aersw_tau,   &
+        aersw_ssa, aersw_g, ext550, errmsg, errflg  )
+ 
+@@ -47,6 +47,7 @@ contains
+          lsmask                   ! Land/sea/sea-ice mask
+     real(kind_phys), dimension(:,:),intent(in) :: &
+          p_lay,                 & ! Pressure @ layer-centers (Pa)
++         prsl,                  & ! Model pressure @ layer-centers (Pa)
+          tv_lay,                & ! Virtual-temperature @ layer-centers (K)
+          relhum                   ! Relative-humidity @ layer-centers
+     real(kind_phys), dimension(:,:),intent(in) :: &
+@@ -89,7 +90,10 @@ contains
+     if (.not. (doSWrad .or. doLWrad)) return
+ 
+     ! Call module_radiation_aerosols::setaer(),to setup aerosols property profile
+-    call setaer(p_lev*0.01, p_lay*0.01, p_lk, tv_lay, relhum, lsmask, tracer, aerfld, lon, lat, nCol, nLev, &
++    ! Use the model layer pressure rather than p_lay, which GFS_rrtmgp_pre raises to the
++    ! RRTMGP table minimum. Near a high model top the raised value can exceed the pressure
++    ! at the lower interface, which makes the top layer thickness in setaer negative.
++    call setaer(p_lev*0.01, prsl*0.01, p_lk, tv_lay, relhum, lsmask, tracer, aerfld, lon, lat, nCol, nLev, &
+          nLev+1, .true., .true., iaermdl, iaerflg, top_at_1, con_pi, con_rd, con_g, aerosolssw2, aerosolslw, &
+          aerodp, ext550, errflg, errmsg)
+ 
+diff --git a/physics/Radiation/RRTMGP/rrtmgp_aerosol_optics.meta b/physics/Radiation/RRTMGP/rrtmgp_aerosol_optics.meta
+index 37ec2e9..5786cac 100644
+--- a/physics/Radiation/RRTMGP/rrtmgp_aerosol_optics.meta
++++ b/physics/Radiation/RRTMGP/rrtmgp_aerosol_optics.meta
+@@ -96,6 +96,14 @@
+   type = real
+   kind = kind_phys
+   intent = in
++[prsl]
++  standard_name = air_pressure
++  long_name = mean layer pressure
++  units = Pa
++  dimensions = (horizontal_loop_extent,vertical_layer_dimension)
++  type = real
++  kind = kind_phys
++  intent = in
+ [p_lk]
+   standard_name = dimensionless_exner_function
+   long_name = dimensionless Exner function at model layer centers
+diff --git a/physics/Radiation/RRTMGP/rrtmgp_sw_main.F90 b/physics/Radiation/RRTMGP/rrtmgp_sw_main.F90
+index b083546..5e4aa66 100644
+--- a/physics/Radiation/RRTMGP/rrtmgp_sw_main.F90
++++ b/physics/Radiation/RRTMGP/rrtmgp_sw_main.F90
+@@ -13,7 +13,8 @@ module rrtmgp_sw_main
+   use radiation_tools,        only: check_error_msg
+   use rrtmgp_sw_gas_optics,   only: sw_gas_props,rrtmgp_sw_gas_optics_init
+   use rrtmgp_sw_cloud_optics, only: sw_cloud_props, rrtmgp_sw_cloud_optics_init, a0r, a0s,  &
+-                                    a1s, b0r, b0s, b1s, c0r, c0s
++                                    a1s, b0r, b0s, b1s, c0r, c0s, &
++                                    radliq_lwrSW, radliq_uprSW, radice_lwrSW, radice_uprSW
+   use GFS_rrtmgp_pre,         only: iStr_h2o, iStr_co2, iStr_o3, iStr_n2o, iStr_ch4,        &
+                                     iStr_o2, iStr_ccl4, iStr_cfc11, iStr_cfc12, iStr_cfc22, &
+                                     eps, oneminus, ftiny
+@@ -255,12 +256,20 @@ contains
+ 
+     if (nDay .gt. 0) then
+ 
++       ! Zero once here so that the values from every daylit block are kept.
++       cldtausw = 0._kind_phys
+        bandlimits = sw_gas_props%get_band_lims_wavenumber()
+        ! ######################################################################################
+        !
+        ! Loop over all (daylit) columns...
+        !
+        ! ######################################################################################
++       ! Blocks are fixed-size; a partial last block would read past nDay.
++       if (mod(nDay, rrtmgp_phys_blksz) /= 0) then
++          errflg = 1
++          errmsg = 'rrtmgp_sw_main_run: rrtmgp_sw_phys_blksz must divide the number of daylit columns'
++          return
++       endif
+        do iCol=1,nDay,rrtmgp_phys_blksz
+           !ix  = idx(iCol)
+           !ix2 = idx(iCol + rrtmgp_phys_blksz - 1)
+@@ -310,7 +319,6 @@ contains
+           endif
+           scmpsw_clrsky= cmpfsw_type( 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 )
+           scmpsw_allsky= cmpfsw_type( 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 )
+-          cldtausw = 0._kind_phys
+ 
+           ! ty_fluxes_byband
+           fluxSW_up_allsky            = 0._rte_wp
+@@ -401,8 +409,8 @@ contains
+              call check_error_msg('rrtmgp_sw_main_cloud_optics',sw_cloud_props%cloud_optics(&
+                   real(cld_lwp(iCols,:),  kind=rte_wp),         & ! IN  - Cloud liquid water path
+                   real(cld_iwp(iCols,:),  kind=rte_wp),         & ! IN  - Cloud ice water path
+-                  real(cld_reliq(iCols,:),kind=rte_wp),         & ! IN  - Cloud liquid effective radius
+-                  real(cld_reice(iCols,:),kind=rte_wp),         & ! IN  - Cloud ice effective radius
++                  real(min(max(cld_reliq(iCols,:),radliq_lwrSW),radliq_uprSW),kind=rte_wp), &
++                  real(min(max(cld_reice(iCols,:),radice_lwrSW),radice_uprSW),kind=rte_wp), &
+                   sw_optical_props_cloudsByBand))                 ! OUT - RRTMGP DDT: Shortwave optical properties, 
+                                                                   !       in each band (tau,ssa,g)
+              cldtausw(iCols,:) = sw_optical_props_cloudsByBand%tau(:,:,11)
+@@ -413,8 +421,8 @@ contains
+                 call check_error_msg('rrtmgp_sw_main_cnv_cloud_optics',sw_cloud_props%cloud_optics(&
+                      real(cld_cnv_lwp(iCols,:),  kind=rte_wp),  & ! IN  - Convective cloud liquid water path (g/m2)
+                      real(cld_cnv_iwp(iCols,:),  kind=rte_wp),  & ! IN  - Convective cloud ice water path (g/m2)
+-                     real(cld_cnv_reliq(iCols,:),kind=rte_wp),  & ! IN  - Convective cloud liquid effective radius (microns)
+-                     real(cld_cnv_reice(iCols,:),kind=rte_wp),  & ! IN  - Convective cloud ice effective radius (microns)
++                     real(min(max(cld_cnv_reliq(iCols,:),radliq_lwrSW),radliq_uprSW),kind=rte_wp), &
++                     real(min(max(cld_cnv_reice(iCols,:),radice_lwrSW),radice_uprSW),kind=rte_wp), &
+                      sw_optical_props_cnvcloudsByBand))           ! OUT - RRTMGP DDT containing convective cloud radiative properties
+                                                                   !       in each band
+                 ! Increment
+@@ -428,8 +436,8 @@ contains
+                 call check_error_msg('rrtmgp_sw_main_pbl_cloud_optics',sw_cloud_props%cloud_optics(&
+                      real(cld_pbl_lwp(iCols,:),   kind=rte_wp), & ! IN  - PBL cloud liquid water path (g/m2)
+                      real(cld_pbl_iwp(iCols,:),   kind=rte_wp), & ! IN  - PBL cloud ice water path (g/m2)
+-                     real(cld_pbl_reliq(iCols,:), kind=rte_wp), & ! IN  - PBL cloud liquid effective radius (microns)
+-                     real(cld_pbl_reice(iCols,:), kind=rte_wp), & ! IN  - PBL cloud ice effective radius (microns)
++                     real(min(max(cld_pbl_reliq(iCols,:),radliq_lwrSW),radliq_uprSW),kind=rte_wp), &
++                     real(min(max(cld_pbl_reice(iCols,:),radice_lwrSW),radice_uprSW),kind=rte_wp), &
+                      sw_optical_props_pblcloudsByBand))           ! OUT - RRTMGP DDT containing PBL cloud radiative properties
+                                                                   !       in each band
+                 ! Increment
+diff --git a/physics/Radiation/radiation_gases.f b/physics/Radiation/radiation_gases.f
+index 5e73fab..ecffe61 100644
+--- a/physics/Radiation/radiation_gases.f
++++ b/physics/Radiation/radiation_gases.f
+@@ -937,8 +937,8 @@
+           xlat1 = hfpi - xlat(i)       ! if xlat in pi/2 -> -pi/2 range
+ !note     xlat1 = xlat(i)              ! if xlat in 0 -> pi range
+ 
+-          ilon = min( IMXCO2, int( xlon1*tmp + 1 ))
+-          ilat = min( JMXCO2, int( xlat1*tmp + 1 ))
++          ilon = max( 1, min( IMXCO2, int( xlon1*tmp + 1 )))
++          ilat = max( 1, min( JMXCO2, int( xlat1*tmp + 1 )))
+ 
+           if (top_at_1) then         ! index from toa to sfc
+             do k = 1, LMAX

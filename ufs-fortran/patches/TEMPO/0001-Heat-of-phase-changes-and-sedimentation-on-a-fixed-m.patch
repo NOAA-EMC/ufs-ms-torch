@@ -1,0 +1,267 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Xiaoxu Tian <ianicweather@gmail.com>
+Date: Mon, 30 Nov 2026 21:23:55 -0500
+Subject: [PATCH] Heat of phase changes and sedimentation on a fixed mass and
+ reference
+
+- tempo_run takes optional terminal_heat_mass_scale and
+  phase_heat_reference_temperature, so the heat of condensation, evaporation
+  and falling hydrometeors uses the host physics-entry mass and temperature;
+  without them the previous values apply.
+- Use the heat of fusion for liquid/ice changes and lvap + lfus for
+  deposition, consistent with a constant-kappa host.
+- Use the same presence cutoff (r1) as cloud_check_and_update and
+  ice_check_and_update for melting and freezing.
+- Sedimentation: fall back to the cell mean only when a reconstructed face
+  value is negative (the test reset it whenever the upper value was
+  positive), so falling mass is conserved.
+- Count liquid cloud that sediments to the surface as precipitation.
+---
+ src/module_mp_tempo_driver.F90 | 20 +++++++++++---
+ src/module_mp_tempo_main.F90   | 48 ++++++++++++++++++++++------------
+ 2 files changed, 49 insertions(+), 19 deletions(-)
+
+diff --git a/src/module_mp_tempo_driver.F90 b/src/module_mp_tempo_driver.F90
+index b54563b..6012766 100644
+--- a/src/module_mp_tempo_driver.F90
++++ b/src/module_mp_tempo_driver.F90
+@@ -195,7 +195,7 @@ module module_mp_tempo_driver
+     land_input, &
+     ids, ide, jds, jde, kds, kde, &
+     ims, ime, jms, jme, kms, kme, &
+-    its, ite, jts, jte, kts, kte, tempo_diags)
++    its, ite, jts, jte, kts, kte, tempo_diags, terminal_heat_mass_scale, phase_heat_reference_temperature)
+ 
+     type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
+     real(wp), intent(in) :: dt !! timestep \([s]]\)
+@@ -210,6 +210,9 @@ module module_mp_tempo_driver
+     real(wp), dimension(ims:ime, kms:kme, jms:jme), intent(in) :: p !! pressure \([Pa]\)
+     real(wp), dimension(ims:ime, kms:kme, jms:jme), intent(in) :: w !! vertical velocity \([m\; s^{-1}]\)
+     real(wp), dimension(ims:ime, kms:kme, jms:jme), intent(in) :: dz !! vertical grid spacing \([m]\)
++    real(wp), dimension(ims:ime, kms:kme, jms:jme), intent(in), optional :: terminal_heat_mass_scale
++    real(wp), dimension(ims:ime, kms:kme, jms:jme), intent(in), optional :: &
++      phase_heat_reference_temperature
+     real(wp), dimension(ims:ime, kms:kme, jms:jme), intent(in), optional :: pii !! exner function
+ 
+     real(wp), dimension(ims:ime, kms:kme, jms:jme), intent(inout) :: qv !! 3D water vapor mixing ratio \([kg\; kg^{-1}]\)
+@@ -253,6 +256,7 @@ module module_mp_tempo_driver
+     real(wp), dimension(kts:kte) :: nr1d !! 1D rain water number mixing ratio \([kg^{-1}]\)
+     real(wp), dimension(kts:kte) :: w1d !! 1D vertical velocity \(m\; s^{-1}]\)
+     real(wp), dimension(kts:kte) :: dz1d !! 1D vertical grid spacing \([m]\)
++    real(wp), dimension(kts:kte) :: terminal_mass1d, phase_temperature1d
+ 
+     real(wp), dimension(:), allocatable :: nc1d !! 1D cloud water number mixing ratio \([kg^{-1}]\) (aerosol-aware)
+     real(wp), dimension(:), allocatable :: nwfa1d !! 1D water-friendly aerosol number mixing ratio \([kg^{-1}]\) (aerosol-aware)
+@@ -439,6 +443,12 @@ module module_mp_tempo_driver
+         if (present(land_input)) land1d = land_input(i,j)
+ 
+         ! main call to the 1d tempo microphysics
++        terminal_mass1d = 1._wp + qv1d
++        if (present(terminal_heat_mass_scale)) &
++          terminal_mass1d = terminal_heat_mass_scale(i,kts:kte,j)
++        phase_temperature1d = t1d
++        if (present(phase_heat_reference_temperature)) &
++          phase_temperature1d = phase_heat_reference_temperature(i,kts:kte,j)
+         call tempo_main(tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, &
+           qv1d=qv1d, qc1d=qc1d, qi1d=qi1d, qr1d=qr1d, qs1d=qs1d, qg1d=qg1d, qb1d=qb1d, &
+           ni1d=ni1d, nr1d=nr1d, nc1d=nc1d, ng1d=ng1d, nwfa1d=nwfa1d, nifa1d=nifa1d, t1d=t1d, p1d=p1d, &
+@@ -446,10 +456,14 @@ module module_mp_tempo_driver
+           qcfrac1d=qcfrac1d, qifrac1d=qifrac1d, qc_bl1d=qc_bl1d, qcfrac_bl1d=qcfrac_bl1d, &
+           thten_bl1d=thten_bl1d, qvten_bl1d=qvten_bl1d, qcten_bl1d=qcten_bl1d, qiten_bl1d=qiten_bl1d, &
+           thten_lwrad1d=thten_lwrad1d, thten_swrad1d=thten_swrad1d, &
+-          kts=kts, kte=kte, dt=dt, ii=i, jj=j, tempo_main_diags=tempo_main_diags)
++          kts=kts, kte=kte, dt=dt, ii=i, jj=j, tempo_main_diags=tempo_main_diags, &
++          terminal_heat_mass_scale=terminal_mass1d, &
++          phase_heat_reference_temperature=phase_temperature1d)
+           
+         ! precipitation
+-        tempo_diags%rain_precip(i,j) = tempo_main_diags%rain_precip
++        ! Liquid cloud sedimentation reaches the surface as drizzle.
++        tempo_diags%rain_precip(i,j) = &
++          tempo_main_diags%rain_precip + tempo_main_diags%cloud_precip
+         tempo_diags%ice_liquid_equiv_precip(i,j) = tempo_main_diags%ice_liquid_equiv_precip
+         tempo_diags%snow_liquid_equiv_precip(i,j) = tempo_main_diags%snow_liquid_equiv_precip
+         tempo_diags%graupel_liquid_equiv_precip(i,j) = tempo_main_diags%graupel_liquid_equiv_precip
+diff --git a/src/module_mp_tempo_main.F90 b/src/module_mp_tempo_main.F90
+index 8c03185..bab7c48 100644
+--- a/src/module_mp_tempo_main.F90
++++ b/src/module_mp_tempo_main.F90
+@@ -3,7 +3,7 @@ module module_mp_tempo_main
+   use module_mp_tempo_cfgs, only : ty_tempo_cfgs
+   use module_mp_tempo_params, only : wp, sp, dp, &
+     min_qv, roverrv, rdry, r1, r2, nt_c_max, t0, nrhg, rho_g, &
+-    meters3_to_liters, eps, aero_max, nwfa_default, nifa_default, nt_c_l, nt_c_o
++    meters3_to_liters, eps, aero_max, nwfa_default, nifa_default, nt_c_l, nt_c_o, cp, rv, lvap0
+   use module_mp_tempo_utils, only : get_nuc, get_constant_cloud_number, snow_moments, calc_rslf, calc_rsif
+   use module_mp_tempo_diags, only : reflectivity_10cm, effective_radius, max_hail_diam, &
+     freezing_rain
+@@ -76,7 +76,7 @@ module module_mp_tempo_main
+     qcfrac1d, qifrac1d, qc_bl1d, qcfrac_bl1d, &
+     thten_bl1d, qvten_bl1d, qcten_bl1d, qiten_bl1d, &
+     thten_lwrad1d, thten_swrad1d, &
+-    kts, kte, dt, ii, jj, tempo_main_diags)
++    kts, kte, dt, ii, jj, tempo_main_diags, terminal_heat_mass_scale, phase_heat_reference_temperature)
+     !! tempo main
+ 
+     type(ty_tend) :: tend
+@@ -85,6 +85,8 @@ module module_mp_tempo_main
+     type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
+     integer, intent(in) :: kts, kte, ii, jj
+     real(wp), intent(in) :: dt
++    real(wp), dimension(:), intent(in), optional :: terminal_heat_mass_scale
++    real(wp), dimension(:), intent(in), optional :: phase_heat_reference_temperature
+     logical, intent(in), optional :: is_first_step
+     real(wp), dimension(kts:kte), intent(inout) :: t1d !! 1D temperature \([K]\)
+     real(wp), dimension(kts:kte), intent(in) :: p1d !! 1D pressure \([Pa]\)
+@@ -149,6 +151,7 @@ module module_mp_tempo_main
+     
+     ! local variables
+     real(wp) :: tempc, tc0, odt
++    real(wp), dimension(kts:kte) :: terminal_ocp, phase_temperature, phase_lvap
+     logical :: do_micro, supersaturated, local_first_step
+     integer :: k, nz
+ 
+@@ -161,6 +164,13 @@ module module_mp_tempo_main
+     odt = 1._wp / dt
+ 
+     nz = size(qv1d)
++    terminal_ocp = 1._wp/(cp*(1._wp+qv1d))
++    if (present(terminal_heat_mass_scale)) &
++      terminal_ocp = 1._wp/(cp*terminal_heat_mass_scale)
++    phase_temperature = t1d
++    if (present(phase_heat_reference_temperature)) phase_temperature = phase_heat_reference_temperature
++    phase_lvap = lvap0 - rv*273.16_wp &
++      + (cp-rdry)*(rv/rdry)*(phase_temperature-273.16_wp)
+ 
+     ! map pointers to the contiguous stack workspace
+     ! warm rain
+@@ -316,6 +326,7 @@ module module_mp_tempo_main
+     tempo_main_diags%snow_liquid_equiv_precip = 0._wp
+     tempo_main_diags%graupel_liquid_equiv_precip = 0._wp
+     tempo_main_diags%frz_rain_precip = 0._wp
++    tempo_main_diags%frozen_fraction = 0._wp
+   
+     ! initialization -----------------------------------------------------------------------------
+     do k = 1, nz
+@@ -453,7 +464,7 @@ module module_mp_tempo_main
+     call check_over_depletion(rho, temp, qvsi, qv, l_qc, rc, l_qi, ri, &
+       l_qr, rr, l_qs, rs, l_qg, rg, tend, odt)
+ 
+-    call sum_tendencies(rho, temp, idx_bg, lvap, ocp, tend, tten, qvten, qcten, &
++    call sum_tendencies(rho, temp, idx_bg, phase_lvap, terminal_ocp, tend, tten, qvten, qcten, &
+       ncten, qiten, niten, qsten, qrten, nrten, qgten, ngten, qbten)
+ 
+     ! update after tendencies applied ------------------------------------------------------------
+@@ -536,7 +547,7 @@ module module_mp_tempo_main
+         qcten(k) = qcten(k) + tend%prw_vcd(k)
+         ncten(k) = ncten(k) + tend%pnc_wcd(k)
+         nwfaten(k) = nwfaten(k) - tend%pnc_wcd(k)
+-        tten(k) = tten(k) + lvap(k)*ocp(k)*tend%prw_vcd(k)
++        tten(k) = tten(k) + phase_lvap(k)*terminal_ocp(k)*tend%prw_vcd(k)
+       enddo 
+ 
+       xrx = qc1d
+@@ -569,7 +580,7 @@ module module_mp_tempo_main
+         qvten(k) = qvten(k) + tend%prv_rev(k)
+         nrten(k) = nrten(k) - tend%pnr_rev(k)
+         nwfaten(k) = nwfaten(k) + tend%pnr_rev(k)
+-        tten(k) = tten(k) - lvap(k)*ocp(k)*tend%prv_rev(k)
++        tten(k) = tten(k) - phase_lvap(k)*terminal_ocp(k)*tend%prv_rev(k)
+       enddo
+ 
+       xrx = qr1d
+@@ -729,7 +740,8 @@ module module_mp_tempo_main
+     ! after sedimentation freeze all cloud water below hgfrz temperature
+     ! and melt all cloud ice above freezing
+     if (.not. tempo_cfgs%turn_off_micro_flag) then
+-      call freeze_cloud_melt_ice(temp=temp, rho=rho, ocp=ocp, lvap=lvap, &
++      ! Dry phase mass becomes gas-specific CCPP heat; MPAS applies native Cv.
++      call freeze_cloud_melt_ice(temp=temp, rho=rho, ocp=terminal_ocp, lvap=lvap, &
+         qi1d=qi1d, ni1d=ni1d, qiten=qiten, niten=niten, qc1d=qc1d, nc1d=nc1d, &
+         qcten=qcten, ncten=ncten, tten=tten, ncsave=ncsave, dt=dt, odt=odt)
+     endif 
+@@ -786,7 +798,8 @@ module module_mp_tempo_main
+       (tempo_main_diags%ice_liquid_equiv_precip + tempo_main_diags%snow_liquid_equiv_precip + &
+       tempo_main_diags%graupel_liquid_equiv_precip) / &
+       (tempo_main_diags%ice_liquid_equiv_precip + tempo_main_diags%snow_liquid_equiv_precip + &
+-      tempo_main_diags%graupel_liquid_equiv_precip + tempo_main_diags%rain_precip + r1)
++      tempo_main_diags%graupel_liquid_equiv_precip + tempo_main_diags%rain_precip + &
++      tempo_main_diags%cloud_precip + r1)
+ 
+     ! freezing rain
+     call freezing_rain(temp=temp(1), rain_precip=tempo_main_diags%rain_precip, &
+@@ -1448,13 +1461,14 @@ module module_mp_tempo_main
+     integer, dimension(:), intent(in) :: idx
+     real(wp), dimension(:), intent(inout) :: qvten, qcten, ncten, qiten, niten, &
+       qsten, qrten, nrten, qgten, ngten, qbten, tten
+-    real(wp) :: orho, lfus2
++    real(wp) :: orho, lfus2, lsub2
+     integer :: k, nz
+ 
+     nz = size(temp)
+     do k = 1, nz
+       orho = 1./rho(k)
+-      lfus2 = lsub - lvap(k)
++      lfus2 = lfus
++      lsub2 = lvap(k) + lfus
+ 
+       qvten(k) = qvten(k) + (-tend%pri_inu(k) - tend%pri_iha(k) - tend%pri_ide(k) - &
+         tend%prs_ide(k) - tend%prs_sde(k) - tend%prg_gde(k)) * orho
+@@ -1498,7 +1512,7 @@ module module_mp_tempo_main
+ 
+       if (temp(k) < t0) then
+         tten(k) = tten(k) + &
+-          (lsub*ocp(k)*(tend%pri_inu(k) + tend%pri_ide(k) + &
++          (lsub2*ocp(k)*(tend%pri_inu(k) + tend%pri_ide(k) + &
+           tend%prs_ide(k) + tend%prs_sde(k) + tend%prg_gde(k) + tend%pri_iha(k)) + &
+           lfus2*ocp(k)*(tend%pri_wfz(k) + tend%pri_rfz(k) + tend%prg_rfz(k) + &
+           tend%prs_scw(k) + tend%prg_scw(k) + tend%prg_gcw(k) + tend%prg_rcs(k) + &
+@@ -1507,7 +1521,7 @@ module module_mp_tempo_main
+         tten(k) = tten(k) + &
+           (lfus*ocp(k)*(-tend%prr_sml(k) - tend%prr_gml(k) - &
+           tend%prr_rcg(k) - tend%prr_rcs(k)) + &
+-          lsub*ocp(k)*(tend%prs_sde(k) + tend%prg_gde(k)))*orho
++          lsub2*ocp(k)*(tend%prs_sde(k) + tend%prg_gde(k)))*orho
+       endif
+     enddo
+   end subroutine sum_tendencies
+@@ -1645,7 +1659,7 @@ module module_mp_tempo_main
+       else
+         qpi(k)=qa(k)+0.5_wp*(dip+dim)*dza(k)
+         qmi(k)=2._wp*qa(k)-qpi(k)
+-        if(qpi(k) > 0._wp .or. qmi(k) < 0._wp) then
++        if(qpi(k) < 0._wp .or. qmi(k) < 0._wp) then
+           qpi(k) = qa(k)
+           qmi(k) = qa(k)
+         endif
+@@ -2124,7 +2138,7 @@ module module_mp_tempo_main
+   subroutine freeze_cloud_melt_ice(temp, rho, ocp, lvap, qi1d, ni1d, qiten, niten, &
+     qc1d, nc1d, qcten, ncten, tten, ncsave, dt, odt)
+     ! freezes all cloud water and melts all cloud ice instantly given the temperature
+-    use module_mp_tempo_params, only : t0, lfus, lsub, hgfrz, nt_c_l
++    use module_mp_tempo_params, only : t0, lfus, lsub, hgfrz, nt_c_l, r1
+ 
+     real(wp), intent(in) :: dt, odt
+     real(wp), dimension(:), intent(in) :: temp, rho, ocp, lvap, qi1d, ni1d, qc1d
+@@ -2137,7 +2151,8 @@ module module_mp_tempo_main
+     do k = 1, nz
+       ! instantly melt all cloud ice
+       xri = max(0._wp, qi1d(k)+qiten(k)*dt)
+-      if ((temp(k) > t0) .and. (xri > 0._wp)) then
++      ! Use the same presence cutoff as cloud_check_and_update and ice_check_and_update.
++      if ((temp(k) > t0) .and. (xri > r1)) then
+         qcten(k) = qcten(k) + xri*odt
+         ncten(k) = ncten(k) + ni1d(k)*odt
+         qiten(k) = qiten(k) - xri*odt
+@@ -2146,8 +2161,9 @@ module module_mp_tempo_main
+       endif
+       ! instantly freeze all cloud water
+       xrc = max(0._wp, qc1d(k)+qcten(k)*dt)
+-      if ((temp(k) < hgfrz) .and. (xrc > 0._wp)) then
+-        lfus2 = lsub - lvap(k)
++      if ((temp(k) < hgfrz) .and. (xrc > r1)) then
++        ! The native constant-kappa liquid/ice energy difference is Lf.
++        lfus2 = lfus
+         if (present(nc1d)) then
+           xnc = nc1d(k) + ncten(k)*dt
+         elseif (present(ncsave)) then

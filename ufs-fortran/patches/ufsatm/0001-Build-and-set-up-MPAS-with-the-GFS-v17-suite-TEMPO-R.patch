@@ -1,0 +1,771 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Xiaoxu Tian <ianicweather@gmail.com>
+Date: Mon, 30 Nov 2026 21:24:33 -0500
+Subject: [PATCH 1/2] Build and set up MPAS with the GFS v17 suite (TEMPO,
+ RRTMGP, UGWP v1)
+
+- suite_MPAS_GFS_v17_target: GFS v17 physics with TEMPO microphysics,
+  RRTMGP radiation and the UGWP v1 / GSL drag.
+- Build MPAS in double precision with the CAM/UFS dycore macros and a physconst
+  module that gives MPAS the GFS constants.
+- Typedefs: MPAS grid sizes, the TEMPO aerosol tracer indices, and the
+  SATMEDMF tracer packing for the MPAS layout.
+- MPAS_init: McICA seeds from the host when isubc_lw or isubc_sw is 2.
+- module_mpas_config: mesh coordinates in model precision.
+- Constituents: units, the dry-plus-vapour mass basis and both index maps.
+- Input of the analysed surface and subgrid-orography fields; output of the
+  forecast fields.
+- Cap: rebuild the output and restart times on each clock update.
+---
+ CMakeLists.txt                            |   5 +-
+ ccpp/CMakeLists.txt                       |   8 ++
+ ccpp/data/CCPP_typedefs.F90               |  16 +++-
+ ccpp/data/CCPP_typedefs.meta              |   1 +
+ ccpp/data/GFS_typedefs.F90                |  46 +++++++--
+ ccpp/data/GFS_typedefs.meta               |   2 +
+ ccpp/driver/MPAS_init.F90                 |   8 ++
+ ccpp/suites/suite_MPAS_GFS_v17_target.xml |  90 ++++++++++++++++++
+ mpas/CMakeLists.txt                       |  14 +++
+ mpas/module_mpas_config.F90               |   9 +-
+ mpas/physconst_ufs_mpas_rrfs_compat.F90   |  21 +++++
+ mpas/ufs_mpas_constituents.F90            |  40 +++++++-
+ mpas/ufs_mpas_io.F90                      | 109 ++++++++++++++++++++--
+ ufsatm_cap.F90                            |  38 ++++++--
+ 14 files changed, 374 insertions(+), 33 deletions(-)
+ create mode 100644 ccpp/suites/suite_MPAS_GFS_v17_target.xml
+ create mode 100644 mpas/physconst_ufs_mpas_rrfs_compat.F90
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index c8ecb45..5921da2 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -279,7 +279,9 @@ if (MPAS)
+   add_definitions(-DMPAS_PIO_SUPPORT)
+   add_definitions(-DMPAS_CAM_DYCORE)
+   add_definitions(-DMPAS_UFS_DYCORE)
+-  add_definitions(-DSINGLE_PRECISION)
++  if(NOT MPAS_DOUBLE_PRECISION)
++    add_definitions(-DSINGLE_PRECISION)
++  endif()
+ 
+   # Source files for MPAS dynamical core drivers.
+   set(MPAS_MAIN_SRC      ${CMAKE_CURRENT_SOURCE_DIR}/mpas/MPAS-Model/src/driver/mpas.F)
+@@ -363,6 +365,7 @@ endif()
+ target_link_libraries(${DYCORE_TARGET} PUBLIC w3emc::w3emc_d
+                                               sp::sp_d
+                                               bacio::bacio_4
++                                              NetCDF::NetCDF_Fortran
+                                               ESMF::ESMF)
+ 
+ # OpenMP
+diff --git a/ccpp/CMakeLists.txt b/ccpp/CMakeLists.txt
+index 28e8387..c51eb56 100644
+--- a/ccpp/CMakeLists.txt
++++ b/ccpp/CMakeLists.txt
+@@ -58,6 +58,7 @@ set(SCHEME_METADATA_FILES
+   "${SCHEME_FILES_DIR}/PBL/SATMEDMF/satmedmfvdif.meta"
+   "${SCHEME_FILES_DIR}/Interstitials/UFS_SCM_NEPTUNE/GFS_PBL_generic_pre.meta"
+   "${SCHEME_FILES_DIR}/Interstitials/UFS_SCM_NEPTUNE/GFS_PBL_generic_post.meta"
++  "${SCHEME_FILES_DIR}/Interstitials/UFS_SCM_NEPTUNE/GFS_mpas_stateout_update.meta"
+   "${SCHEME_FILES_DIR}/Interstitials/UFS_SCM_NEPTUNE/GFS_GWD_generic_pre.meta"
+   "${SCHEME_FILES_DIR}/GWD/unified_ugwp.meta"
+   "${SCHEME_FILES_DIR}/GWD/unified_ugwp_post.meta"
+@@ -505,6 +506,13 @@ target_link_libraries(${CCPP_TARGET} w3emc::w3emc_d)
+ 
+ set_target_properties(${CCPP_TARGET} PROPERTIES Fortran_MODULE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/${CMAKE_INSTALL_INCLUDEDIR})
+ target_include_directories(${CCPP_TARGET} PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/${CMAKE_INSTALL_INCLUDEDIR}>)
++if(MPAS)
++  set(_mpas_module_dir "${CMAKE_BINARY_DIR}/mpas/module/${CMAKE_Fortran_COMPILER_ID}/${CMAKE_Fortran_COMPILER_VERSION}")
++  target_include_directories(${CCPP_TARGET} PUBLIC $<BUILD_INTERFACE:${_mpas_module_dir}>)
++  if(TARGET framework)
++    add_dependencies(${CCPP_TARGET} framework)
++  endif()
++endif()
+ 
+ #------------------------------------------------------------------------------
+ # Install
+diff --git a/ccpp/data/CCPP_typedefs.F90 b/ccpp/data/CCPP_typedefs.F90
+index d04a4ad..62db57f 100644
+--- a/ccpp/data/CCPP_typedefs.F90
++++ b/ccpp/data/CCPP_typedefs.F90
+@@ -393,7 +393,8 @@ module CCPP_typedefs
+     real (kind=kind_phys), pointer      :: clxss(:,:)         => null()  !<
+ 
+     !-- 3D diagnostics
+-    integer :: rtg_ozone_index, rtg_tke_index
++    integer :: rtg_ozone_index = -1
++    integer :: rtg_tke_index = -1
+ 
+     contains
+ 
+@@ -1276,7 +1277,16 @@ contains
+ 
+     Interstitial%nscav = Model%ntrac - Model%ncnd + 2
+ 
+-    if (Interstitial%nvdiff == Model%ntrac) then
++    if (Interstitial%nvdiff == Model%ntrac .and. Model%satmedmf .and. Model%ntke > 0 .and. &
++        Model%ntke /= Interstitial%nvdiff .and.                                         &
++        (Model%imp_physics == Model%imp_physics_thompson .or.                           &
++         Model%imp_physics == Model%imp_physics_tempo)) then
++      ! GFS_PBL_generic_pre packs vdftra as qv qc qi qr ... when TKE is not the last
++      ! tracer (MPAS layout); satmedmf must index that packed array.
++      Interstitial%ntcwx = 2
++      Interstitial%ntiwx = 3
++      Interstitial%ntrwx = 4
++    else if (Interstitial%nvdiff == Model%ntrac) then
+       Interstitial%ntcwx = Model%ntcw
+       Interstitial%ntiwx = Model%ntiw
+       Interstitial%ntrwx = Model%ntrw
+@@ -1411,6 +1421,8 @@ contains
+     class(GFS_interstitial_type) :: Interstitial
+     type(GFS_control_type), intent(in) :: Model
+     !
++    Interstitial%rtg_ozone_index = -1
++    Interstitial%rtg_tke_index = -1
+     Interstitial%adjsfculw_land  = clear_val
+     Interstitial%adjsfculw_ice   = clear_val
+     Interstitial%adjsfculw_water = clear_val
+diff --git a/ccpp/data/CCPP_typedefs.meta b/ccpp/data/CCPP_typedefs.meta
+index 822cea6..92e4c71 100644
+--- a/ccpp/data/CCPP_typedefs.meta
++++ b/ccpp/data/CCPP_typedefs.meta
+@@ -563,6 +563,7 @@
+   dimensions = (horizontal_dimension,vertical_layer_dimension)
+   type = real
+   kind = kind_phys
++  active = (index_of_mass_number_concentration_of_cloud_ice_in_tracer_concentration_array > 0)
+ [dqdt(:,:,index_of_mass_number_concentration_of_hygroscopic_aerosols_in_tracer_concentration_array)]
+   standard_name = process_split_cumulative_tendency_of_mass_number_concentration_of_hygroscopic_aerosols
+   long_name = number concentration of water-friendly aerosols tendency due to model physics
+diff --git a/ccpp/data/GFS_typedefs.F90 b/ccpp/data/GFS_typedefs.F90
+index bc236a1..1d0ac48 100644
+--- a/ccpp/data/GFS_typedefs.F90
++++ b/ccpp/data/GFS_typedefs.F90
+@@ -3464,6 +3464,7 @@ module GFS_typedefs
+ 
+     !--- local variables
+     integer :: i, j, n
++    integer :: mpas_ncols
+     integer :: ios
+     integer :: seed0
+     logical :: exists
+@@ -4613,7 +4614,16 @@ module GFS_typedefs
+        Model%latr             = gny         ! number of latitudinal points from pole to pole
+     endif
+     if (Model%dycore_active == Model%dycore_mpas) then
+-
++       mpas_ncols            = sum(blksz)
++       Model%tile_num        = 1
++       Model%isc             = 1
++       Model%jsc             = 1
++       Model%nx              = mpas_ncols
++       Model%ny              = 1
++       Model%cnx             = mpas_ncols
++       Model%cny             = 1
++       Model%lonr            = mpas_ncols
++       Model%latr            = 1
+     end if
+     Model%levs             = levs
+     Model%levsp1           = Model%levs + 1
+@@ -4840,6 +4850,7 @@ module GFS_typedefs
+     Model%iswmode          = iswmode
+     Model%lcrick           = lcrick
+     Model%lcnorm           = lcnorm
++    Model%lnoprec          = lnoprec
+     Model%lwhtr            = lwhtr
+     Model%swhtr            = swhtr
+     Model%rad_hr_units     = rad_hr_units
+@@ -5419,6 +5430,11 @@ module GFS_typedefs
+     Model%lndp_each_step   = lndp_each_step
+     Model%do_spp           = do_spp
+     Model%n_var_spp        = n_var_spp
++    Model%spp_pbl          = spp_pbl
++    Model%spp_sfc          = spp_sfc
++    Model%spp_mp           = spp_mp
++    Model%spp_rad          = spp_rad
++    Model%spp_gwd          = spp_gwd
+ 
+ !--- aqm canopy effects in physics
+     Model%do_canopy        = do_canopy
+@@ -5531,11 +5547,13 @@ module GFS_typedefs
+        Model%ntsw             = get_physics_tracer_index('qs', Model)
+        Model%ntgl             = get_physics_tracer_index('qg', Model)
+        Model%nthl             = get_physics_tracer_index('qh', Model)
++       Model%ntlnc            = get_physics_tracer_index('nc', Model)
+        Model%ntinc            = get_physics_tracer_index('ni', Model)
+        Model%ntrnc            = get_physics_tracer_index('nr', Model)
+        Model%ntsnc            = get_physics_tracer_index('ns', Model)
+        Model%ntgnc            = get_physics_tracer_index('ng', Model)
+        Model%nthnc            = get_physics_tracer_index('nh', Model)
++       Model%ntgv             = get_physics_tracer_index('volg', Model)
+        Model%ntwa             = get_physics_tracer_index('nwfa', Model)
+        Model%ntia             = get_physics_tracer_index('nifa', Model)
+     endif
+@@ -5543,8 +5561,11 @@ module GFS_typedefs
+     Model%ntsigma          = get_physics_tracer_index('sigmab', Model)
+     Model%ntomega          = get_physics_tracer_index('omegab', Model)
+     Model%nqrimef          = get_physics_tracer_index('q_rimef', Model)
+-    Model%ntwa             = get_physics_tracer_index('liq_aero', Model)
+-    Model%ntia             = get_physics_tracer_index('ice_aero', Model)
++    ! FV3 names; under MPAS these would overwrite the nwfa/nifa indices set above.
++    if (Model%dycore_active /= Model%dycore_mpas) then
++       Model%ntwa             = get_physics_tracer_index('liq_aero', Model)
++       Model%ntia             = get_physics_tracer_index('ice_aero', Model)
++    endif
+     if (Model%cpl_fire) then
+     Model%ntfsmoke         = get_physics_tracer_index('fsmoke', Model)
+     endif
+@@ -6172,6 +6193,22 @@ module GFS_typedefs
+     endif
+ !   Model%nctp = max(Model%nctp,1)
+ 
++    ! Scheme selectors are model controls, not logging state. Normalize them on
++    ! every rank before entering the master-only diagnostics block below.
++    if (Model%do_deep .and. .not. Model%cscnv .and. Model%ras) then
++      Model%imfdeepcnv = -1
++    endif
++    if (.not. Model%shal_cnv) then
++      Model%imfshalcnv = -1
++    elseif (.not. (Model%imfshalcnv == 0 .or. &
++                   Model%imfshalcnv == Model%imfshalcnv_sas .or. &
++                   Model%imfshalcnv == Model%imfshalcnv_samf .or. &
++                   Model%imfshalcnv == Model%imfshalcnv_gf .or. &
++                   Model%imfshalcnv == Model%imfshalcnv_ntiedtke .or. &
++                   Model%imfshalcnv == Model%imfshalcnv_c3)) then
++      Model%imfshalcnv = -1
++    endif
++
+ !--- output information about the run
+     if (Model%me == Model%master) then
+       if (Model%lsm == 1) then
+@@ -6266,7 +6303,6 @@ module GFS_typedefs
+         if (.not. Model%cscnv) then
+           if (Model%ras) then
+             print *,' RAS Convection scheme used with ccwf=',Model%ccwf
+-            Model%imfdeepcnv = -1
+           else
+             if (Model%imfdeepcnv == 0) then
+                print *,' old SAS Convection scheme before July 2010 used'
+@@ -6310,7 +6346,6 @@ module GFS_typedefs
+         print *,' MYJ PBL scheme used'
+       endif
+       if (.not. Model%shal_cnv) then
+-        Model%imfshalcnv = -1
+         print *,' No shallow convection used'
+       else
+         if (Model%imfshalcnv == 0) then
+@@ -6327,7 +6362,6 @@ module GFS_typedefs
+           print *,' New unified cumulus scheme'
+         else
+           print *,' unknown mass-flux scheme in use - defaulting to no shallow convection'
+-          Model%imfshalcnv = -1
+         endif
+       endif
+       if (Model%do_gwd) then
+diff --git a/ccpp/data/GFS_typedefs.meta b/ccpp/data/GFS_typedefs.meta
+index 2c543e5..a79e34b 100644
+--- a/ccpp/data/GFS_typedefs.meta
++++ b/ccpp/data/GFS_typedefs.meta
+@@ -318,6 +318,7 @@
+   dimensions = (horizontal_dimension,vertical_layer_dimension)
+   type = real
+   kind = kind_phys
++  active = (index_of_mass_number_concentration_of_cloud_ice_in_tracer_concentration_array > 0)
+ [qgrs(:,:,index_of_mass_number_concentration_of_rain_in_tracer_concentration_array)]
+   standard_name = physics_timestep_initial_mass_number_concentration_of_rain_water_in_air
+   long_name = number concentration of rain at the beginning of the physics timestep
+@@ -608,6 +609,7 @@
+   dimensions = (horizontal_dimension,vertical_layer_dimension)
+   type = real
+   kind = kind_phys
++  active = (index_of_mass_number_concentration_of_cloud_ice_in_tracer_concentration_array > 0)
+ [gq0(:,:,index_of_mass_number_concentration_of_rain_in_tracer_concentration_array)]
+   standard_name = mass_number_concentration_of_rain
+   long_name = number concentration of rain
+diff --git a/ccpp/driver/MPAS_init.F90 b/ccpp/driver/MPAS_init.F90
+index 09a1c61..1354a25 100644
+--- a/ccpp/driver/MPAS_init.F90
++++ b/ccpp/driver/MPAS_init.F90
+@@ -62,6 +62,14 @@ contains
+          Init_parm%input_nml_file, Init_parm%blksz, Init_parm%restart, Init_parm%mpi_comm,   &
+          Init_parm%fcst_ntasks, nthrds)
+ 
++    ! A local CCPP block index is not a stable identity under MPAS domain
++    ! decomposition.  Require the MPAS host to provide McICA seeds keyed to the
++    ! global MPAS cell whenever stochastic radiation subcolumns are active.
++    if (Model%isubc_lw == 2 .or. Model%isubc_sw == 2) then
++       Model%lrseeds = .true.
++       Model%nrstreams = max(Model%nrstreams, 2)
++    endif
++
+     ! Allocate data containers for physics.
+     call Grid%create(Model)
+     call Diag%create(Model)
+diff --git a/ccpp/suites/suite_MPAS_GFS_v17_target.xml b/ccpp/suites/suite_MPAS_GFS_v17_target.xml
+new file mode 100644
+index 0000000..6c7d3fc
+--- /dev/null
++++ b/ccpp/suites/suite_MPAS_GFS_v17_target.xml
+@@ -0,0 +1,90 @@
++<?xml version="1.0" ?>
++<suite name="MPAS_GFS_v17_target" version="1.0">
++  <!--GFS v17 physics for the MPAS dynamical core: RRTMGP radiation, TEMPO microphysics and ugwpv1_gsldrag gravity wave drag, as in FV3_GFS_v17_p8_ugwpv1_tempo.-->
++  <group name="time_vary">
++    <subcycle loop="1">
++      <scheme>GFS_time_vary_pre</scheme>
++      <scheme>GFS_rrtmgp_setup</scheme>
++      <scheme>GFS_rad_time_vary</scheme>
++      <scheme>GFS_phys_time_vary</scheme>
++    </subcycle>
++  </group>
++  <group name="radiation">
++    <subcycle loop="1">
++      <scheme>GFS_rrtmgp_pre</scheme>
++      <scheme>GFS_radiation_surface</scheme>
++      <scheme>GFS_rrtmgp_cloud_mp</scheme>
++      <scheme>GFS_rrtmgp_cloud_overlap</scheme>
++      <scheme>GFS_cloud_diagnostics</scheme>
++      <scheme>rrtmgp_aerosol_optics</scheme>
++      <scheme>rrtmgp_sw_main</scheme>
++      <scheme>rrtmgp_lw_main</scheme>
++      <scheme>GFS_radiation_post</scheme>
++    </subcycle>
++  </group>
++  <group name="physics">
++    <subcycle loop="1">
++      <scheme>get_prs_fv3</scheme>
++      <scheme>GFS_suite_interstitial_1</scheme>
++      <scheme>GFS_surface_generic_pre</scheme>
++      <scheme>GFS_surface_composites_pre</scheme>
++      <scheme>dcyc2t3</scheme>
++      <scheme>GFS_surface_composites_inter</scheme>
++      <scheme>GFS_suite_interstitial_2</scheme>
++    </subcycle>
++    <subcycle loop="2">
++      <scheme>sfc_diff</scheme>
++      <scheme>GFS_surface_loop_control_part1</scheme>
++      <scheme>sfc_nst_pre</scheme>
++      <scheme>sfc_nst</scheme>
++      <scheme>sfc_nst_post</scheme>
++      <scheme>noahmpdrv</scheme>
++      <scheme>sfc_land</scheme>
++      <scheme>sfc_sice</scheme>
++      <scheme>GFS_surface_loop_control_part2</scheme>
++    </subcycle>
++    <subcycle loop="1">
++      <scheme>GFS_surface_composites_post</scheme>
++      <scheme>sfc_diag</scheme>
++      <scheme>sfc_diag_post</scheme>
++      <scheme>GFS_surface_generic_post</scheme>
++      <scheme>GFS_PBL_generic_pre</scheme>
++      <scheme>satmedmfvdifq</scheme>
++      <scheme>GFS_PBL_generic_post</scheme>
++      <scheme>GFS_GWD_generic_pre</scheme>
++      <scheme>ugwpv1_gsldrag</scheme>
++      <scheme>ugwpv1_gsldrag_post</scheme>
++      <scheme>GFS_GWD_generic_post</scheme>
++    </subcycle>
++    <subcycle loop="1">
++      <scheme>GFS_mpas_stateout_update</scheme>
++    </subcycle>
++  </group>
++  <group name="microphysics">
++    <subcycle loop="1">
++      <scheme>get_prs_fv3</scheme>
++      <scheme>GFS_photochemistry</scheme>
++      <scheme>GFS_photochemistry_post</scheme>
++      <scheme>get_phi_fv3</scheme>
++      <scheme>GFS_suite_interstitial_3</scheme>
++      <scheme>samfdeepcnv</scheme>
++      <scheme>GFS_DCNV_generic_post</scheme>
++      <scheme>samfshalcnv</scheme>
++      <scheme>GFS_SCNV_generic_post</scheme>
++      <scheme>GFS_suite_interstitial_4</scheme>
++      <scheme>cnvc90</scheme>
++    </subcycle>
++    <subcycle loop="1">
++      <scheme>mp_tempo</scheme>
++    </subcycle>
++    <subcycle loop="1">
++      <scheme>mp_tempo_post</scheme>
++      <scheme>GFS_MP_generic_post</scheme>
++      <scheme>maximum_hourly_diagnostics</scheme>
++    </subcycle>
++    <subcycle loop="1">
++      <scheme>GFS_stochastics</scheme>
++      <scheme>GFS_physics_post</scheme>
++    </subcycle>
++  </group>
++</suite>
+diff --git a/mpas/CMakeLists.txt b/mpas/CMakeLists.txt
+index 2937e70..b2b23a5 100644
+--- a/mpas/CMakeLists.txt
++++ b/mpas/CMakeLists.txt
+@@ -44,6 +44,7 @@ install(DIRECTORY ${CMAKE_BINARY_DIR}/${MPAS_MODULE_DIR}/ DESTINATION ${CMAKE_IN
+ ###############################################################################
+ add_definitions(-DMPAS_CAM_DYCORE)
+ add_definitions(-DMPAS_UFS_DYCORE)
++list(APPEND CPP_EXTRA_FLAGS -DMPAS_CAM_DYCORE -DMPAS_UFS_DYCORE)
+ 
+ # MPAS Utilities (Externals)
+ add_subdirectory(MPAS-Model/src/external/ezxml)
+@@ -61,8 +62,21 @@ add_subdirectory(MPAS-Model/src/tools/input_gen) # Targets: namelist_gen, stream
+ # MPAS Registry
+ add_subdirectory(MPAS-Model/src/tools/registry)  # Targets: mpas_parse_<core_name>
+ 
++add_library(mpas_ufs_physconst_compat STATIC physconst_ufs_mpas_rrfs_compat.F90)
++set_target_properties(mpas_ufs_physconst_compat PROPERTIES
++  Fortran_MODULE_DIRECTORY ${CMAKE_BINARY_DIR}/mpas-ufs-physconst-compat-mod)
++target_include_directories(mpas_ufs_physconst_compat PUBLIC
++  $<BUILD_INTERFACE:${CMAKE_BINARY_DIR}/mpas-ufs-physconst-compat-mod>)
++install(TARGETS mpas_ufs_physconst_compat
++  EXPORT ${PROJECT_NAME}Exports
++  ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
++
+ # MPAS framework
+ add_subdirectory(MPAS-Model/src/framework)       # Target: MPAS::framework
++add_dependencies(framework mpas_ufs_physconst_compat)
++target_include_directories(framework PUBLIC
++  $<BUILD_INTERFACE:${CMAKE_BINARY_DIR}/mpas-ufs-physconst-compat-mod>)
++target_link_libraries(framework PUBLIC mpas_ufs_physconst_compat)
+ 
+ # MPAS operators
+ add_subdirectory(MPAS-Model/src/operators)       # Target: MPAS::operators
+diff --git a/mpas/module_mpas_config.F90 b/mpas/module_mpas_config.F90
+index 7dc8f42..af6e95b 100644
+--- a/mpas/module_mpas_config.F90
++++ b/mpas/module_mpas_config.F90
+@@ -5,6 +5,7 @@
+ ! #########################################################################################
+ module module_mpas_config
+   use MPAS_typedefs, only: r8 => kind_dbl_prec, r4 => kind_sngl_prec
++  use mpas_kind_types, only: RKIND
+   use physcons, only: pi => con_pi
+   use mpi_f08
+   use pio, only : iosystem_desc_t, file_desc_t, io_desc_t
+@@ -124,7 +125,7 @@ module module_mpas_config
+        nVerticesSolve,  & ! number of vertices (vorticity) that a task solves
+        nVertLevelsSolve
+ 
+-  real(r4), pointer :: latCell(:), lonCell(:)
++  real(RKIND), pointer :: latCell(:), lonCell(:)
+ 
+   !> Global gridded data
+   integer :: nCellsGlobal     ! global number of cells/columns
+@@ -132,8 +133,8 @@ module module_mpas_config
+   integer :: nVerticesGlobal  ! global number of vertices
+ 
+   !> GridCell Longitue/Latitue/Area
+-  real(r4), allocatable :: latCellGlobal(:)
+-  real(r4), allocatable :: lonCellGlobal(:)
+-  real(r4), allocatable :: areaCellGlobal(:)
++  real(RKIND), allocatable :: latCellGlobal(:)
++  real(RKIND), allocatable :: lonCellGlobal(:)
++  real(RKIND), allocatable :: areaCellGlobal(:)
+ 
+ end module module_mpas_config
+diff --git a/mpas/physconst_ufs_mpas_rrfs_compat.F90 b/mpas/physconst_ufs_mpas_rrfs_compat.F90
+new file mode 100644
+index 0000000..4933ce8
+--- /dev/null
++++ b/mpas/physconst_ufs_mpas_rrfs_compat.F90
+@@ -0,0 +1,21 @@
++module physconst
++  use, intrinsic :: iso_fortran_env, only : real64
++
++  implicit none
++  public
++
++  integer, parameter :: r8 = real64
++
++  ! CAM-name compatibility constants for MPAS_CAM_DYCORE builds hosted by UFS.
++  ! Values mirror the GFS/CCPP physcons constants used by the MPAS CCPP path.
++  real(r8), parameter :: pi     = 4.0_r8 * atan(1.0_r8)
++  real(r8), parameter :: rearth = 6.3712e6_r8
++  real(r8), parameter :: omega  = 7.2921e-5_r8
++  real(r8), parameter :: gravit = 9.80665_r8
++  real(r8), parameter :: rair   = 287.05_r8
++  real(r8), parameter :: rh2o   = 461.50_r8
++  real(r8), parameter :: cpair  = 1004.6_r8
++  real(r8), parameter :: tmelt  = 273.15_r8
++  real(r8), parameter :: latvap = 2.5000e6_r8
++  real(r8), parameter :: latice = 3.3358e5_r8
++end module physconst
+diff --git a/mpas/ufs_mpas_constituents.F90 b/mpas/ufs_mpas_constituents.F90
+index 59e15b5..9845dd9 100644
+--- a/mpas/ufs_mpas_constituents.F90
++++ b/mpas/ufs_mpas_constituents.F90
+@@ -15,10 +15,35 @@ module ufs_mpas_constituents
+ 
+   ! These are setup during ATM initialization.
+   character(StrKIND), allocatable :: constituent_name(:)
++  character(StrKIND), allocatable :: constituent_units(:)
+   integer, allocatable :: index_constituent_to_mpas_scalar(:)
+   integer, allocatable :: index_mpas_scalar_to_constituent(:)
+   logical, allocatable :: is_water_species(:)
++
+ contains
++
++  logical function uses_dry_plus_vapor_mass_basis(constituent_index)
++    integer, intent(in) :: constituent_index
++    character(len=StrKIND) :: units
++
++    uses_dry_plus_vapor_mass_basis = .false.
++    if (.not. allocated(constituent_units)) return
++    if (constituent_index < 1 .or. constituent_index > size(constituent_units)) return
++
++    ! qv is handled by the exact dry-mixing-ratio <-> specific-humidity map.
++    if (allocated(constituent_name)) then
++       if (trim(constituent_name(constituent_index)) == 'qv') return
++    endif
++
++    units = adjustl(constituent_units(constituent_index))
++    ! MPAS transports scalar values per unit dry-air mass. CCPP/FV3 defines
++    ! mass-specific tracers per unit dry-air-plus-vapor mass. This includes
++    ! hydrometeor mass, number, volume, reflectivity, ozone, aerosol, and
++    ! chemistry tracers whose declared denominator is kg. Intrinsic quantities
++    ! such as TKE (m2 s-2), fractions, and velocities must not be rescaled.
++    uses_dry_plus_vapor_mass_basis = index(trim(units), 'kg-1') > 0 .or. &
++         index(trim(units), 'kg kg-1') > 0
++  end function uses_dry_plus_vapor_mass_basis
+   !> #########################################################################################
+   !>
+   !> \brief  Define the names of constituents at run-time
+@@ -97,8 +122,9 @@ contains
+     end if
+ 
+     !
+-    ! In UFS, the first scalar (if there are any) is always qv (specific humidity); if this is not
+-    ! the case, something has gone wrong
++    ! In the UFS constituent list, the first scalar (if there are any) is always qv.
++    ! MPAS stores qv as a dry-air mixing ratio; the host coupling converts it to the
++    ! CCPP moist-air specific humidity convention at the physics boundary.
+     !
+     if (size(constituent_name) > 0) then
+        if (trim(constituent_name(1)) /= 'qv') then
+@@ -157,6 +183,16 @@ contains
+        ufs_from_mpas_cnst(mpas_from_ufs_cnst(i)) = i
+     end do
+ 
++    if (allocated(index_mpas_scalar_to_constituent)) deallocate(index_mpas_scalar_to_constituent)
++    if (allocated(index_constituent_to_mpas_scalar)) deallocate(index_constituent_to_mpas_scalar)
++    allocate(index_mpas_scalar_to_constituent(num_scalars), index_constituent_to_mpas_scalar(num_scalars), stat=ierr)
++    if( ierr /= 0 ) then
++       call mpas_log_write(trim(subname)//'ERROR: failed to allocate global constituent mapping arrays', &
++                           messageType=MPAS_LOG_CRIT)
++    end if
++    index_mpas_scalar_to_constituent(:) = mpas_from_ufs_cnst(:)
++    index_constituent_to_mpas_scalar(:) = ufs_from_mpas_cnst(:)
++
+     timeLevs = 2
+ 
+     do i = 1, timeLevs
+diff --git a/mpas/ufs_mpas_io.F90 b/mpas/ufs_mpas_io.F90
+index 926963d..d87796d 100644
+--- a/mpas/ufs_mpas_io.F90
++++ b/mpas/ufs_mpas_io.F90
+@@ -192,6 +192,22 @@ module ufs_mpas_io
+   !> Only variables needed to initialize the CCPP physics surface schemes are included.
+   !> #########################################################################################
+   type(var_info_type), parameter :: sfc_input_var_info_list(*) = [ &
++       var_info_type('ufs_sfc_znt'                     , 'real'      , 1), &
++       var_info_type('ufs_sfc_z0'                      , 'real'      , 1), &
++       var_info_type('ufs_sfc_alvsf'                   , 'real'      , 1), &
++       var_info_type('ufs_sfc_alnsf'                   , 'real'      , 1), &
++       var_info_type('ufs_sfc_alvwf'                   , 'real'      , 1), &
++       var_info_type('ufs_sfc_alnwf'                   , 'real'      , 1), &
++       var_info_type('ufs_sfc_canwat'                  , 'real'      , 1), &
++       var_info_type('ufs_sfc_f10m'                    , 'real'      , 1), &
++       var_info_type('ufs_sfc_ffhh'                    , 'real'      , 1), &
++       var_info_type('ufs_sfc_ffmm'                    , 'real'      , 1), &
++       var_info_type('ufs_sfc_ust'                     , 'real'      , 1), &
++       var_info_type('ufs_sfc_hice'                    , 'real'      , 1), &
++       var_info_type('ufs_sfc_q2'                      , 'real'      , 1), &
++       var_info_type('ufs_sfc_t2m'                     , 'real'      , 1), &
++       var_info_type('ufs_sfc_tg3'                     , 'real'      , 1), &
++       var_info_type('ufs_sfc_tisfc'                   , 'real'      , 1), &
+        var_info_type('isltyp'                          , 'integer'   , 1), &
+        var_info_type('ivgtyp'                          , 'integer'   , 1), &
+        var_info_type('sfc_albbck'                      , 'real'      , 1), &
+@@ -219,11 +235,6 @@ module ufs_mpas_io
+        var_info_type('snoalb'                          , 'real'      , 1), &
+        var_info_type('greenfrac'                       , 'real'      , 2), &
+        var_info_type('albedo12m'                       , 'real'      , 2), &
+-       var_info_type('soilcomp'                        , 'real'      , 2), &
+-       var_info_type('soilcl1'                         , 'real'      , 1), &
+-       var_info_type('soilcl2'                         , 'real'      , 1), &
+-       var_info_type('soilcl3'                         , 'real'      , 1), &
+-       var_info_type('soilcl4'                         , 'real'      , 1), &
+        var_info_type('var2d'                           , 'real'      , 1), &
+        var_info_type('con'                             , 'real'      , 1), &
+        var_info_type('oa1'                             , 'real'      , 1), &
+@@ -233,7 +244,31 @@ module ufs_mpas_io
+        var_info_type('ol1'                             , 'real'      , 1), &
+        var_info_type('ol2'                             , 'real'      , 1), &
+        var_info_type('ol3'                             , 'real'      , 1), &
+-       var_info_type('ol4'                             , 'real'      , 1)  &
++       var_info_type('ol4'                             , 'real'      , 1), &
++       var_info_type('gwd_theta'                       , 'real'      , 1), &
++       var_info_type('gwd_gamma'                       , 'real'      , 1), &
++       var_info_type('gwd_sigma'                       , 'real'      , 1), &
++       var_info_type('gwd_elvmax'                      , 'real'      , 1), &
++       var_info_type('var2dls'                         , 'real'      , 1), &
++       var_info_type('conls'                           , 'real'      , 1), &
++       var_info_type('oa1ls'                           , 'real'      , 1), &
++       var_info_type('oa2ls'                           , 'real'      , 1), &
++       var_info_type('oa3ls'                           , 'real'      , 1), &
++       var_info_type('oa4ls'                           , 'real'      , 1), &
++       var_info_type('ol1ls'                           , 'real'      , 1), &
++       var_info_type('ol2ls'                           , 'real'      , 1), &
++       var_info_type('ol3ls'                           , 'real'      , 1), &
++       var_info_type('ol4ls'                           , 'real'      , 1), &
++       var_info_type('var2dss'                         , 'real'      , 1), &
++       var_info_type('conss'                           , 'real'      , 1), &
++       var_info_type('oa1ss'                           , 'real'      , 1), &
++       var_info_type('oa2ss'                           , 'real'      , 1), &
++       var_info_type('oa3ss'                           , 'real'      , 1), &
++       var_info_type('oa4ss'                           , 'real'      , 1), &
++       var_info_type('ol1ss'                           , 'real'      , 1), &
++       var_info_type('ol2ss'                           , 'real'      , 1), &
++       var_info_type('ol3ss'                           , 'real'      , 1), &
++       var_info_type('ol4ss'                           , 'real'      , 1)  &
+        ]
+ 
+   !> #########################################################################################
+@@ -264,8 +299,66 @@ module ufs_mpas_io
+        var_info_type('rw'                              , 'real'      , 2), &
+        var_info_type('rw_p'                            , 'real'      , 2), &
+        var_info_type('rho_p'                           , 'real'      , 2), &
+-       var_info_type('surface_pressure'                , 'real'      , 1)  &
+-    ]
++       var_info_type('rho_edge'                        , 'real'      , 2), &
++       var_info_type('pv_edge'                         , 'real'      , 2), &
++       var_info_type('ruAvg'                           , 'real'      , 2), &
++       var_info_type('wwAvg'                           , 'real'      , 2), &
++       var_info_type('ruAvg_split'                     , 'real'      , 2), &
++       var_info_type('wwAvg_split'                     , 'real'      , 2), &
++       var_info_type('ru_save'                         , 'real'      , 2), &
++       var_info_type('rw_save'                         , 'real'      , 2), &
++       var_info_type('rtheta_pp'                       , 'real'      , 2), &
++       var_info_type('rtheta_p_save'                   , 'real'      , 2), &
++       var_info_type('rtheta_pp_old'                   , 'real'      , 2), &
++       var_info_type('rho_pp'                          , 'real'      , 2), &
++       var_info_type('rho_p_save'                      , 'real'      , 2), &
++       var_info_type('rho_zz_old_split'                , 'real'      , 2), &
++       var_info_type('kdiff'                           , 'real'      , 2), &
++       var_info_type('surface_pressure'                , 'real'      , 1), &
++       var_info_type('isltyp'                          , 'integer'   , 1), &
++       var_info_type('ivgtyp'                          , 'integer'   , 1), &
++       var_info_type('sfc_albbck'                      , 'real'      , 1), &
++       var_info_type('skintemp'                        , 'real'      , 1), &
++       var_info_type('snow'                            , 'real'      , 1), &
++       var_info_type('snowc'                           , 'real'      , 1), &
++       var_info_type('snowh'                           , 'real'      , 1), &
++       var_info_type('sst'                             , 'real'      , 1), &
++       var_info_type('tmn'                             , 'real'      , 1), &
++       var_info_type('vegfra'                          , 'real'      , 1), &
++       var_info_type('seaice'                          , 'real'      , 1), &
++       var_info_type('xice'                            , 'real'      , 1), &
++       var_info_type('xland'                           , 'real'      , 1), &
++       var_info_type('dzs'                             , 'real'      , 2), &
++       var_info_type('sh2o'                            , 'real'      , 2), &
++       var_info_type('smois'                           , 'real'      , 2), &
++       var_info_type('tslb'                            , 'real'      , 2), &
++       var_info_type('ter'                             , 'real'      , 1), &
++       var_info_type('landmask'                        , 'integer'   , 1), &
++       var_info_type('mminlu'                          , 'character' , 0), &
++       var_info_type('isice_lu'                        , 'integer'   , 0), &
++       var_info_type('iswater_lu'                      , 'integer'   , 0), &
++       var_info_type('shdmin'                          , 'real'      , 1), &
++       var_info_type('shdmax'                          , 'real'      , 1), &
++       var_info_type('snoalb'                          , 'real'      , 1), &
++       var_info_type('greenfrac'                       , 'real'      , 2), &
++       var_info_type('albedo12m'                       , 'real'      , 2), &
++       var_info_type('var2d'                           , 'real'      , 1), &
++       var_info_type('con'                             , 'real'      , 1), &
++       var_info_type('oa1'                             , 'real'      , 1), &
++       var_info_type('oa2'                             , 'real'      , 1), &
++       var_info_type('oa3'                             , 'real'      , 1), &
++       var_info_type('oa4'                             , 'real'      , 1), &
++       var_info_type('ol1'                             , 'real'      , 1), &
++       var_info_type('ol2'                             , 'real'      , 1), &
++       var_info_type('ol3'                             , 'real'      , 1), &
++       var_info_type('ol4'                             , 'real'      , 1), &
++       var_info_type('gwd_theta'                       , 'real'      , 1), &
++       var_info_type('gwd_gamma'                       , 'real'      , 1), &
++       var_info_type('gwd_sigma'                       , 'real'      , 1), &
++       var_info_type('gwd_elvmax'                      , 'real'      , 1)  &
++       ! The large- and small-scale orography fields for UGWP are static and are
++       ! read from the static file on restart.
++       ]
+ 
+   !> #########################################################################################
+   !> This list corresponds to the "output" stream in MPAS registry.
+diff --git a/ufsatm_cap.F90 b/ufsatm_cap.F90
+index e494ae6..e18d243 100644
+--- a/ufsatm_cap.F90
++++ b/ufsatm_cap.F90
+@@ -1268,7 +1268,13 @@ module ufsatm_cap_mod
+         endif
+       endif ! end loutput_fh
+     endif
+-    if(mype==0) print *,'output_fh=',output_fh(1:size(output_fh)),'lflname_fulltime=',lflname_fulltime
++    if (mype == 0) then
++      if (allocated(output_fh)) then
++        print *,'output_fh=',output_fh(1:size(output_fh)),'lflname_fulltime=',lflname_fulltime
++      else
++        print *,'output_fh disabled; lflname_fulltime=',lflname_fulltime
++      endif
++    endif
+     if ( quilting ) then
+       do i=1, write_groups
+         call ESMF_InfoGetFromHost(wrtState(i), info=info, rc=rc)
+@@ -1694,7 +1700,7 @@ module ufsatm_cap_mod
+     type(ESMF_Clock)            :: dclock, mclock
+     type(ESMF_TimeInterval)     :: dtimestep, mtimestep
+     type(ESMF_Time)             :: mcurrtime, mstoptime
+-    integer :: dtime, ifout
++    integer :: dtime, ifout, nout_times, nrestart_times
+ 
+ !-----------------------------------------------------------------------------
+ 
+@@ -1721,19 +1727,31 @@ module ufsatm_cap_mod
+     call ESMF_TimeIntervalGet( dtimestep, s=dtime, rc=rc )
+     if (ESMF_LogFoundError(rcToCheck=rc, msg=ESMF_LOGERR_PASSTHRU, line=__LINE__, file=__FILE__)) return
+     call init_is_restart_fh(mcurrTime, dtime, .false., outputfh_info, key='output_fh')
+-    allocate(mpas_output_times(size(outputfh_info%restartFhTimes)))
+-    do ifout =1,size(outputfh_info%restartFhTimes)
+-       mpas_output_times(ifout)%t = outputfh_info%restartFhTimes(ifout)
+-    end do
++    if (allocated(mpas_output_times)) deallocate(mpas_output_times)
++    if (allocated(outputfh_info%restartFhTimes)) then
++      nout_times = size(outputfh_info%restartFhTimes)
++      allocate(mpas_output_times(nout_times))
++      do ifout =1,nout_times
++         mpas_output_times(ifout)%t = outputfh_info%restartFhTimes(ifout)
++      end do
++    else
++      allocate(mpas_output_times(0))
++    endif
+ 
+     ! Setup MPAS history stream times.
+     call ESMF_TimeIntervalGet( dtimestep, s=dtime, rc=rc )
+     if (ESMF_LogFoundError(rcToCheck=rc, msg=ESMF_LOGERR_PASSTHRU, line=__LINE__, file=__FILE__)) return
+     call init_is_restart_fh(mcurrTime, dtime, .false., restartfh_info)
+-    allocate(mpas_restart_times(size(restartfh_info%restartFhTimes)))
+-    do ifout =1,size(restartfh_info%restartFhTimes)
+-       mpas_restart_times(ifout)%t = restartfh_info%restartFhTimes(ifout)
+-    end do
++    if (allocated(mpas_restart_times)) deallocate(mpas_restart_times)
++    if (allocated(restartfh_info%restartFhTimes)) then
++      nrestart_times = size(restartfh_info%restartFhTimes)
++      allocate(mpas_restart_times(nrestart_times))
++      do ifout =1,nrestart_times
++         mpas_restart_times(ifout)%t = restartfh_info%restartFhTimes(ifout)
++      end do
++    else
++      allocate(mpas_restart_times(0))
++    endif
+ 
+     ! Setup MPAS diagnostic stream times.
+     ! NOT YET IMPLEMENTED

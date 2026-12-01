@@ -1,0 +1,171 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Xiaoxu Tian <ianicweather@gmail.com>
+Date: Mon, 30 Nov 2026 21:23:55 -0500
+Subject: [PATCH] Build the MPAS atmosphere application
+
+- configure_apps: no stochastic physics with MPAS; it updates the FV3 domain.
+- UFSDriver: register the coupler-list method only when there is more than
+  one component.
+- Allow a shared ESMF (USE_ESMF_STATIC_LIBS=OFF), linked with the C++ driver.
+- CDEPS shr_is_restart_fh: optional key, so the atmosphere cap can read
+  output_fh with the same interval form (fh -1) as restart_fh.
+---
+ .../ufs/cdeps_share/shr_is_restart_fh_mod.F90 | 32 ++++++++++++++++---
+ CMakeLists.txt                                | 11 +++++--
+ cmake/configure_apps.cmake                    |  2 ++
+ driver/UFSDriver.F90                          | 15 ++++++---
+ 4 files changed, 49 insertions(+), 11 deletions(-)
+
+diff --git a/CDEPS-interface/ufs/cdeps_share/shr_is_restart_fh_mod.F90 b/CDEPS-interface/ufs/cdeps_share/shr_is_restart_fh_mod.F90
+index 205f1f6..983049b 100644
+--- a/CDEPS-interface/ufs/cdeps_share/shr_is_restart_fh_mod.F90
++++ b/CDEPS-interface/ufs/cdeps_share/shr_is_restart_fh_mod.F90
+@@ -24,7 +24,7 @@ module shr_is_restart_fh_mod
+ contains
+ 
+   !-----------------------------------------------------------------------
+-  subroutine init_is_restart_fh(currentTime, dtime, lLog, restartfh_info)
++  subroutine init_is_restart_fh(currentTime, dtime, lLog, restartfh_info, key)
+     !
+     ! !DESCRIPTION:
+     ! Process restart_fh attribute from model_configure in UFS
+@@ -36,16 +36,24 @@ contains
+     integer, intent(in)         :: dtime ! time step (s)
+     logical, intent(in)         :: lLog ! If true, this task logs restart_fh info
+     type(is_restart_fh_type), intent(out) :: restartfh_info !restart_fh info for each task
++    character(len=*), intent(in), optional :: key
+     !
+     ! !LOCAL VARIABLES:
+     character(len=256)           :: timestr
+-    integer                      :: n, nfh, fh_s, rc
++    integer                      :: n, nfh, fh_s, rc, nhours_fcst, ntimeout, fhi, ifh
+     logical                      :: isPresent
+     real(kind=ESMF_KIND_R8), allocatable :: restart_fh(:)
+     type(ESMF_TimeInterval)      :: fhInterval
+     type(ESMF_Config)            :: CF_mc
++    character(len=64)            :: key_name
+     !-----------------------------------------------------------------------
+ 
++    if (present(key)) then
++       key_name = trim(key)//':'
++    else
++       key_name = 'restart_fh:'
++    end if
++
+     ! set up Times to write non-interval restarts
+     inquire(FILE='model_configure', EXIST=isPresent)
+     if (isPresent) then !model_configure exists. this is ufs run
+@@ -53,13 +61,29 @@ contains
+       call ESMF_ConfigLoadFile(config=CF_mc,filename='model_configure' ,rc=rc)
+       if (ESMF_LogFoundError(rcToCheck=rc, msg=ESMF_LOGERR_PASSTHRU, line=__LINE__, file=__FILE__)) return
+ 
+-      nfh = ESMF_ConfigGetLen(config=CF_mc, label ='restart_fh:',rc=rc)
++      nfh = ESMF_ConfigGetLen(config=CF_mc, label=trim(key_name), rc=rc)
+       if (nfh .gt. 0) then
+         allocate(restart_fh(1:nfh))
+         allocate(restartfh_info%restartFhTimes(1:nfh)) !not deallocated here
+ 
+-        call ESMF_ConfigGetAttribute(CF_mc,valueList=restart_fh,label='restart_fh:', rc=rc)
++        call ESMF_ConfigGetAttribute(CF_mc, valueList=restart_fh, label=trim(key_name), rc=rc)
+         if (ESMF_LogFoundError(rcToCheck=rc, msg=ESMF_LOGERR_PASSTHRU, line=__LINE__, file=__FILE__)) return
++
++        if (nfh == 2 .and. int(restart_fh(2)) == -1) then
++          call ESMF_ConfigGetAttribute(CF_mc, value=nhours_fcst, label='nhours_fcst:', rc=rc)
++          if (ESMF_LogFoundError(rcToCheck=rc, msg=ESMF_LOGERR_PASSTHRU, line=__LINE__, file=__FILE__)) return
++          fhi = int(restart_fh(1))
++          ntimeout = nhours_fcst / fhi
++          nfh = ntimeout
++          deallocate(restart_fh)
++          deallocate(restartfh_info%restartFhTimes)
++          allocate(restart_fh(1:nfh))
++          allocate(restartfh_info%restartFhTimes(1:nfh))
++          do ifh = 1, nfh
++            restart_fh(ifh) = ifh * fhi
++          end do
++        end if
++
+         ! create a list of times at each restart_fh
+         do n = 1,nfh
+           fh_s = NINT(3600*restart_fh(n))
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 4f68041..1b8e32b 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -162,7 +162,9 @@ if(OPENMP)
+ endif()
+ 
+ find_package(NetCDF 4.7.4 REQUIRED C Fortran)
+-set(USE_ESMF_STATIC_LIBS ON)
++if(NOT DEFINED USE_ESMF_STATIC_LIBS)
++  set(USE_ESMF_STATIC_LIBS ON)
++endif()
+ find_package(ESMF 8.8.0 MODULE REQUIRED)
+ if(FMS)
+   find_package(FMS 2022.04 REQUIRED COMPONENTS R4 R8)
+@@ -409,7 +411,12 @@ target_link_libraries(ufs PUBLIC "${_ufs_libs_public}")
+ add_executable(ufs_model driver/UFS.F90)
+ add_dependencies(ufs_model ufs)
+ target_link_libraries(ufs_model ufs ESMF::ESMF w3emc::w3emc_d)
+-set_target_properties(ufs_model PROPERTIES LINKER_LANGUAGE Fortran)
++if(USE_ESMF_STATIC_LIBS)
++  set_target_properties(ufs_model PROPERTIES LINKER_LANGUAGE Fortran)
++else()
++  # A shared ESMF carries C++ dependencies that the Fortran link driver does not add
++  set_target_properties(ufs_model PROPERTIES LINKER_LANGUAGE CXX)
++endif()
+ 
+ ###############################################################################
+ ### Install
+diff --git a/cmake/configure_apps.cmake b/cmake/configure_apps.cmake
+index c203ca9..9be8fb2 100644
+--- a/cmake/configure_apps.cmake
++++ b/cmake/configure_apps.cmake
+@@ -38,6 +38,8 @@ if(APP MATCHES "^(ATM|ATMW|ATMWM|ATMAQ|ATML|ATMF|ATML-LM4|ATMMPAS)$")
+     #          rely on different dycores, this logic will need to expand to choose the
+     #          correct dycore.
+     set(FV3      OFF CACHE BOOL "Disable FV3 dycore"         FORCE)
++    # Stochastic physics updates the FV3 domain, which an MPAS build does not have
++    set(STOCH_PHYS OFF CACHE BOOL "Disable FV3 stochastic physics for MPAS dycore" FORCE)
+     message("Configuring UFS app in Atmosphere with MPAS dycore")
+   elseif(APP MATCHES "ATML-LM4")
+     set(CMEPS    ON  CACHE BOOL "Enable CMEPS"               FORCE)
+diff --git a/driver/UFSDriver.F90 b/driver/UFSDriver.F90
+index 36f12d2..7b49fbb 100644
+--- a/driver/UFSDriver.F90
++++ b/driver/UFSDriver.F90
+@@ -164,6 +164,7 @@
+ !---------------------
+ !
+       type(ESMF_Config)             :: config
++      integer                       :: componentCount
+ !
+ !-----------------------------------------------------------------------
+ !***********************************************************************
+@@ -201,11 +202,6 @@
+       if (ChkErr(rc,__LINE__,u_FILE_u)) return
+ #endif
+ 
+-      ! register an internal initialization method
+-      call NUOPC_CompSetInternalEntryPoint(driver, ESMF_METHOD_INITIALIZE, &
+-        phaseLabelList=(/"IPDv04p2"/), userRoutine=ModifyCplLists, rc=rc)
+-      if (ChkErr(rc,__LINE__,u_FILE_u)) return
+-
+       ! create, open, and set the config
+       config = ESMF_ConfigCreate(rc=RC)
+       if (ChkErr(rc,__LINE__,u_FILE_u)) return
+@@ -214,6 +210,15 @@
+       call ESMF_GridCompSet(driver, config=config, rc=RC)
+       if (ChkErr(rc,__LINE__,u_FILE_u)) return
+ 
++      ! A run with one component has no connectors to modify
++      componentCount = ESMF_ConfigGetLen(config, label="EARTH_component_list:", rc=rc)
++      if (ChkErr(rc,__LINE__,u_FILE_u)) return
++      if (componentCount > 1) then
++        call NUOPC_CompSetInternalEntryPoint(driver, ESMF_METHOD_INITIALIZE, &
++          phaseLabelList=(/"IPDv04p2"/), userRoutine=ModifyCplLists, rc=rc)
++        if (ChkErr(rc,__LINE__,u_FILE_u)) return
++      endif
++
+       ! Load the required entries from the fd_ufs.yaml file
+       call NUOPC_FieldDictionarySetup("fd_ufs.yaml", rc=rc)
+       if (ChkErr(rc,__LINE__,u_FILE_u)) return

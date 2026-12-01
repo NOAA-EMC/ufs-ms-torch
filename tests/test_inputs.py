@@ -90,3 +90,37 @@ def test_bucket_length_follows_the_ufs_atmosphere(entries, hours):
 def test_unsupported_bucket_length_is_refused(entries, error):
     with pytest.raises(error, match="fhzero"):
         native_case.bucket_hours(entries)
+
+
+def _case_tool():
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[1] / "scripts" / "case.py"
+    spec = importlib.util.spec_from_file_location("case_tool", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_all_twelve_aerosol_months_have_a_public_source():
+    months = _case_tool().aerosol_months()
+    assert sorted(f["path"] for f in months) == [f"aeroclim.m{m:02d}.nc" for m in range(1, 13)]
+    assert all(f["url"].startswith("https://") and len(f["sha256"]) == 64 for f in months)
+
+
+def test_fetch_adds_the_aerosol_months_only_when_asked(tmp_path, monkeypatch):
+    tool = _case_tool()
+    (tmp_path / "input.nml").write_text("&x\n/\n")
+    (tmp_path / "aer.nc").write_bytes(b"month")
+    entry = {"path": "aeroclim.m02.nc", "bytes": 5, "sha256": hashlib.sha256(b"month").hexdigest(), "local": "aer.nc"}
+    monkeypatch.setattr(tool, "aerosol_months", lambda: [entry])
+    nml = tmp_path / "input.nml"
+    manifest = tmp_path / "case.toml"
+    manifest.write_text(f'[case]\nid = "t"\n\n[[file]]\npath = "input.nml"\nbytes = {nml.stat().st_size}\n'
+                        f'sha256 = "{hashlib.sha256(nml.read_bytes()).hexdigest()}"\nrole = "input.nml"\n'
+                        'local = "input.nml"\n')
+    for flag, present in ((False, False), (True, True)):
+        dest = tmp_path / f"run{int(flag)}"
+        assert tool.fetch(manifest, dest, base_url=None, urls=None, jobs=1, all_aerosol_months=flag) == 0
+        assert (dest / "aeroclim.m02.nc").exists() == present

@@ -1,7 +1,7 @@
 """Experiment cases: a manifest per case, and the runtime folder fetched from it.
 
     python scripts/case.py export RUN_DIR CASE_ID MANIFEST [--production-diagnostics]
-    python scripts/case.py fetch MANIFEST DEST [--base-url URL | --urls FILE] [--jobs 8] [--ic IC]
+    python scripts/case.py fetch MANIFEST DEST [--base-url URL | --urls FILE] [--jobs 8] [--ic IC] [--all-aerosol-months]
     python scripts/case.py verify MANIFEST DEST [--ic IC]
 
 A manifest (TOML) names the case and lists every file the forecast reads (``native_case.runtime_inputs``) by its
@@ -14,7 +14,8 @@ already present with the right hash. A file with no source (an initial condition
 place by the user; fetch lists such files and returns 1. ``--ic IC`` makes a run folder for another date instead:
 the case's mesh, tables and namelists, ``IC`` linked into it, the namelists set to its name and start time, and the
 aerosol months and CO2 years that date needs, from ``cases/dated-inputs.toml``. ``verify`` checks every file
-against its SHA256; with ``--ic IC``, it checks the folder that ``fetch --ic IC`` made.
+against its SHA256; with ``--ic IC``, it checks the folder that ``fetch --ic IC`` made. ``--all-aerosol-months``
+also fetches the aerosol months the date does not need: the Fortran model (``ufs-fortran/``) requires all twelve.
 
 ``--production-diagnostics`` publishes the run folder's ``input.nml`` with the GFS production diagnostics
 (``ufs_mpas_ccpp.native_case.PERFORMANCE_PHYSICS``: no 3-D tendency diagnostics, no clear-sky heating rates),
@@ -158,8 +159,13 @@ def _dated_files(dest: Path) -> list[dict]:
     return [pool[name] for name in sorted(names)]
 
 
+def aerosol_months() -> list[dict]:
+    """The twelve aerosol climatology months of ``cases/dated-inputs.toml``."""
+    return [f for f in load(DATED)["file"] if f["path"].startswith("aeroclim.m")]
+
+
 def fetch(manifest: Path, dest: Path, *, base_url: str | None, urls: Path | None, jobs: int,
-          ic: Path | None = None) -> int:
+          ic: Path | None = None, all_aerosol_months: bool = False) -> int:
     """Fetch the case into ``dest``; with ``ic``, a run folder for that initial condition and its date instead."""
     case = load(manifest)
     if ic is not None:
@@ -226,6 +232,8 @@ def fetch(manifest: Path, dest: Path, *, base_url: str | None, urls: Path | None
         link.symlink_to(ic.resolve())
         _set_namelists(dest, dest, ic.name, _start(ic))
         run(_dated_files(dest))
+    if all_aerosol_months and not missing:
+        run(aerosol_months())
     if missing:
         print(f"no source for {', '.join(missing)}: put the file in {dest} (see cases/README.md)", flush=True)
     return 1 if missing else 0
@@ -272,6 +280,7 @@ def main(argv=None) -> int:
     source.add_argument("--urls", type=Path)
     f.add_argument("--jobs", type=int, default=8)
     f.add_argument("--ic", type=Path, help="initial condition for another date: a run folder for it (linked, not copied)")
+    f.add_argument("--all-aerosol-months", action="store_true", help="all twelve aerosol months, as ufs-fortran needs")
     v = sub.add_parser("verify")
     v.add_argument("manifest", type=Path)
     v.add_argument("dest", type=Path)
@@ -281,7 +290,7 @@ def main(argv=None) -> int:
         export(options.run_dir, options.case_id, options.manifest, production_diagnostics=options.production_diagnostics)
     elif options.command == "fetch":
         return fetch(options.manifest, options.dest, base_url=options.base_url, urls=options.urls, jobs=options.jobs,
-                     ic=options.ic)
+                     ic=options.ic, all_aerosol_months=options.all_aerosol_months)
     else:
         return verify(options.manifest, options.dest, options.ic)
     return 0

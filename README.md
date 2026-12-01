@@ -194,6 +194,12 @@ Radiation (RRTMGP)
 - The latitude index of the CO2 table is bounded at both ends, so a polar column
   reads the first table row.
 
+## Fortran model
+
+[`ufs-fortran/`](ufs-fortran/README.md) builds the matching Fortran model: the UFS atmosphere with the MPAS
+dynamical core, from pinned public upstream commits plus patches that hold the changes above. It runs the same
+cases.
+
 ## Status
 
 CPU in float64 is the reference configuration. GPU and float32 runs work; their

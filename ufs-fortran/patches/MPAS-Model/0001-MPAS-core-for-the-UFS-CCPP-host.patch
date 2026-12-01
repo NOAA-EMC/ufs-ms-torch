@@ -1,0 +1,470 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Xiaoxu Tian <ianicweather@gmail.com>
+Date: Mon, 30 Nov 2026 21:23:55 -0500
+Subject: [PATCH] MPAS core for the UFS CCPP host
+
+- Build without the MPAS physics (DO_PHYSICS off): guard the MPAS physics
+  diagnostics and keep the tracers allocated without MPAS physics packages.
+- Registry: analysed surface fields (ufs_sfc_*) and the subgrid-orography
+  fields (gwd_theta, gwd_gamma, gwd_sigma, gwd_elvmax) that initialise the
+  CCPP host; the TKE tracer; config_ufs_ccpp_gwd_static to read the UGWP
+  orography without MPAS physics.
+- A halo group for the state the host commits after physics.
+- Compute the derived constants before core initialisation in a CAM/UFS build.
+- Write the restart timestamp only when a restart stream exists.
+- PnetCDF targets visible to the whole build.
+---
+ cmake/Modules/FindPnetCDF.cmake               |   6 +-
+ src/core_atmosphere/Registry.xml              | 105 +++++++++++++++---
+ src/core_atmosphere/mpas_atm_core.F           |  28 +++--
+ src/core_atmosphere/mpas_atm_core_interface.F |  17 +++
+ src/core_atmosphere/mpas_atm_halos.F          |  21 ++++
+ src/driver/mpas_subdriver.F                   |  11 ++
+ src/framework/CMakeLists.txt                  |  12 ++
+ 7 files changed, 175 insertions(+), 25 deletions(-)
+
+diff --git a/cmake/Modules/FindPnetCDF.cmake b/cmake/Modules/FindPnetCDF.cmake
+index 34a8ab1..80f0a12 100644
+--- a/cmake/Modules/FindPnetCDF.cmake
++++ b/cmake/Modules/FindPnetCDF.cmake
+@@ -131,7 +131,7 @@ set(_new_components)
+ 
+ # PnetCDF::PnetCDF_Fortran imported interface target
+ if(PnetCDF_Fortran_FOUND AND NOT TARGET PnetCDF::PnetCDF_Fortran)
+-    add_library(PnetCDF::PnetCDF_Fortran INTERFACE IMPORTED)
++    add_library(PnetCDF::PnetCDF_Fortran INTERFACE IMPORTED GLOBAL)
+     set_target_properties(PnetCDF::PnetCDF_Fortran PROPERTIES INTERFACE_INCLUDE_DIRECTORIES ${PnetCDF_INCLUDE_DIR}
+                                                               INTERFACE_LINK_DIRECTORIES ${PnetCDF_LIB_DIR}
+                                                               INTERFACE_LINK_LIBRARIES pnetcdf)
+@@ -143,7 +143,7 @@ endif()
+ 
+ # PnetCDF::PnetCDF_C imported interface target
+ if(PnetCDF_C_FOUND AND NOT TARGET PnetCDF::PnetCDF_C)
+-    add_library(PnetCDF::PnetCDF_C INTERFACE IMPORTED)
++    add_library(PnetCDF::PnetCDF_C INTERFACE IMPORTED GLOBAL)
+     set_target_properties(PnetCDF::PnetCDF_C PROPERTIES INTERFACE_INCLUDE_DIRECTORIES ${PnetCDF_INCLUDE_DIR}
+                                                         INTERFACE_LINK_DIRECTORIES ${PnetCDF_LIB_DIR}
+                                                         INTERFACE_LINK_LIBRARIES pnetcdf)
+@@ -152,7 +152,7 @@ endif()
+ 
+ # PnetCDF::PnetCDF_CXX imported interface target
+ if(PnetCDF_CXX_FOUND AND NOT TARGET PnetCDF::PnetCDF_CXX)
+-    add_library(PnetCDF::PnetCDF_CXX INTERFACE IMPORTED)
++    add_library(PnetCDF::PnetCDF_CXX INTERFACE IMPORTED GLOBAL)
+     set_target_properties(PnetCDF::PnetCDF_CXX PROPERTIES INTERFACE_INCLUDE_DIRECTORIES ${PnetCDF_INCLUDE_DIR}
+                                                           INTERFACE_LINK_DIRECTORIES ${PnetCDF_LIB_DIR}
+                                                           INTERFACE_LINK_LIBRARIES pnetcdf)
+diff --git a/src/core_atmosphere/Registry.xml b/src/core_atmosphere/Registry.xml
+index 21924dc..64ceef0 100644
+--- a/src/core_atmosphere/Registry.xml
++++ b/src/core_atmosphere/Registry.xml
+@@ -409,6 +409,12 @@
+                      units="-"
+                      description="Whether this run is within the JEDI data assimilation framework; used to add temperature and specific humidity as diagnostics"
+                      possible_values=".true. or .false."/>
++#ifdef MPAS_UFS_DYCORE
++                <nml_option name="config_ufs_ccpp_gwd_static" type="logical" default_value="false"
++                     units="-"
++                     description="Whether the UFS CCPP host reads MPAS-native UGWP static orography without enabling MPAS native physics"
++                     possible_values=".true. or .false."/>
++#endif
+         </nml_record>
+ 
+         <nml_record name="development" in_defaults="false">
+@@ -617,6 +623,23 @@
+ 			<var name="h_oml_initial"/>
+ #endif
+ #ifdef MPAS_UFS_DYCORE
++                        <!-- Analyzed surface fields that initialize the CCPP host -->
++                        <var name="ufs_sfc_znt"/>
++                        <var name="ufs_sfc_z0"/>
++                        <var name="ufs_sfc_alvsf"/>
++                        <var name="ufs_sfc_alnsf"/>
++                        <var name="ufs_sfc_alvwf"/>
++                        <var name="ufs_sfc_alnwf"/>
++                        <var name="ufs_sfc_canwat"/>
++                        <var name="ufs_sfc_f10m"/>
++                        <var name="ufs_sfc_ffhh"/>
++                        <var name="ufs_sfc_ffmm"/>
++                        <var name="ufs_sfc_ust"/>
++                        <var name="ufs_sfc_hice"/>
++                        <var name="ufs_sfc_q2"/>
++                        <var name="ufs_sfc_t2m"/>
++                        <var name="ufs_sfc_tg3"/>
++                        <var name="ufs_sfc_tisfc"/>
+                         <var name="swdnb"/>
+ 			<var name="swdnbc"/>
+ 			<var name="swdnt"/>
+@@ -1294,7 +1317,7 @@
+                         <var_array name="lbc_scalars" />
+                 </stream>
+ 
+-#ifdef DO_PHYSICS
++#if defined(DO_PHYSICS) || defined(MPAS_UFS_DYCORE)
+                 <stream name="ugwp_oro_data_in"
+                         type="input"
+                         filename_template="x1.40962.ugwp_oro_data.nc"
+@@ -1324,6 +1347,7 @@
+                         <var name="ol4ss"/>
+                 </stream>
+ 
++#ifdef DO_PHYSICS
+                 <stream name="ugwp_ngw_in"
+                         type="input"
+                         filename_template="ugwp_limb_tau.nc"
+@@ -1335,6 +1359,7 @@
+                         <var name="DAYS"/>
+                         <var name="ABSMF"/>
+                 </stream>
++#endif
+ #endif
+ 
+ 		<stream name="da_state"
+@@ -2023,36 +2048,29 @@
+                              description="Water vapor mixing ratio"/>
+ 
+                         <var name="qc" array_group="moist" units="kg kg^{-1}"
+-                             description="Cloud water mixing ratio"
+-                             packages="bl_mynn_in;bl_mynnedmf_in;bl_ysu_in;bl_myj_in;cu_ntiedtke_in;mp_kessler_in;mp_thompson_in;mp_thompson_aers_in;mp_wsm6_in;mp_nssl2m_in;mp_tempo_in"/>
++                             description="Cloud water mixing ratio"/>
+ 
+                         <var name="qr" array_group="moist" units="kg kg^{-1}"
+-                             description="Rain water mixing ratio"
+-                             packages="mp_kessler_in;mp_thompson_in;mp_thompson_aers_in;mp_wsm6_in;mp_nssl2m_in;mp_tempo_in"/>
++                             description="Rain water mixing ratio"/>
+ 
+                         <var name="qi" array_group="moist" units="kg kg^{-1}"
+-                             description="Ice mixing ratio"
+-                             packages="bl_mynn_in;bl_mynnedmf_in;bl_ysu_in;bl_myj_in;cu_ntiedtke_in;mp_thompson_in;mp_thompson_aers_in;mp_wsm6_in;mp_nssl2m_in;mp_tempo_in"/>
++                             description="Ice mixing ratio"/>
+ 
+                         <var name="qs" array_group="moist" units="kg kg^{-1}"
+-                             description="Snow mixing ratio"
+-                             packages="bl_mynn_in;bl_mynnedmf_in;mp_thompson_in;mp_thompson_aers_in;mp_wsm6_in;mp_nssl2m_in;mp_tempo_in"/>
++                             description="Snow mixing ratio"/>
+ 
+                         <var name="qg" array_group="moist" units="kg kg^{-1}"
+-                             description="Graupel mixing ratio"
+-                             packages="mp_thompson_in;mp_thompson_aers_in;mp_wsm6_in;mp_nssl2m_in;mp_tempo_in"/>
++                             description="Graupel mixing ratio"/>
+ 
+                         <var name="qh" array_group="moist" units="kg kg^{-1}"
+                              description="Hail mixing ratio"
+                              packages="mp_nssl2m_in"/>
+ 
+                         <var name="ni" array_group="number" units="nb kg^{-1}"
+-                             description="Cloud ice number concentration"
+-                             packages="bl_mynn_in;bl_mynnedmf_in;mp_thompson_in;mp_thompson_aers_in;mp_nssl2m_in;mp_tempo_in"/>
++                             description="Cloud ice number concentration"/>
+ 
+                         <var name="nr" array_group="number" units="nb kg^{-1}"
+-                             description="Rain number concentration"
+-                             packages="mp_thompson_in;mp_thompson_aers_in;mp_nssl2m_in;mp_tempo_in"/>
++                             description="Rain number concentration"/>
+                         
+                         <var name="ns" array_group="number" units="nb kg^{-1}"
+                              description="Snow number concentration"
+@@ -2101,6 +2119,9 @@
+                         <var name="nwfa" array_group="number" units="nb kg^{-1}"
+                              description="Water-friendly aerosol number concentration"
+                              packages="mp_thompson_aers_in;tempo_aerosolaware_in"/>
++
++                        <var name="tke" array_group="turbulence" units="m^2 s^{-2}"
++                             description="Turbulent kinetic energy for the prognostic tke LES scheme"/>
+                 </var_array>
+ #endif
+ #endif
+@@ -4467,6 +4488,40 @@
+ 	<!-- ================================================================================================== -->
+ #ifdef MPAS_UFS_DYCORE
+         <var_struct name="sfc_input" time_levs="1">
++                <!-- Analyzed surface fields that initialize the CCPP host -->
++                <var name="ufs_sfc_znt" type="real" dimensions="nCells Time" units="m"
++                     description="analyzed aerodynamic roughness length"/>
++                <var name="ufs_sfc_z0" type="real" dimensions="nCells Time" units="m"
++                     description="analyzed baseline roughness length"/>
++                <var name="ufs_sfc_alvsf" type="real" dimensions="nCells Time" units="unitless"
++                     description="analyzed visible strong-cosine surface albedo"/>
++                <var name="ufs_sfc_alnsf" type="real" dimensions="nCells Time" units="unitless"
++                     description="analyzed near-IR strong-cosine surface albedo"/>
++                <var name="ufs_sfc_alvwf" type="real" dimensions="nCells Time" units="unitless"
++                     description="analyzed visible weak-cosine surface albedo"/>
++                <var name="ufs_sfc_alnwf" type="real" dimensions="nCells Time" units="unitless"
++                     description="analyzed near-IR weak-cosine surface albedo"/>
++                <var name="ufs_sfc_canwat" type="real" dimensions="nCells Time" units="kg m^{-2}"
++                     description="analyzed canopy water equivalent"/>
++                <var name="ufs_sfc_f10m" type="real" dimensions="nCells Time" units="unitless"
++                     description="10 m to lowest-model-wind ratio"/>
++                <var name="ufs_sfc_ffhh" type="real" dimensions="nCells Time" units="unitless"
++                     description="surface heat exchange coefficient factor"/>
++                <var name="ufs_sfc_ffmm" type="real" dimensions="nCells Time" units="unitless"
++                     description="surface momentum exchange coefficient factor"/>
++                <var name="ufs_sfc_ust" type="real" dimensions="nCells Time" units="m s^{-1}"
++                     description="analyzed friction velocity"/>
++                <var name="ufs_sfc_hice" type="real" dimensions="nCells Time" units="m"
++                     description="analyzed sea-ice thickness"/>
++                <var name="ufs_sfc_q2" type="real" dimensions="nCells Time" units="kg kg^{-1}"
++                     description="analyzed 2 m specific humidity"/>
++                <var name="ufs_sfc_t2m" type="real" dimensions="nCells Time" units="K"
++                     description="analyzed 2 m air temperature"/>
++                <var name="ufs_sfc_tg3" type="real" dimensions="nCells Time" units="K"
++                     description="analyzed deep ground temperature"/>
++                <var name="ufs_sfc_tisfc" type="real" dimensions="nCells Time" units="K"
++                     description="analyzed sea-ice surface temperature"/>
++
+                 <!-- ================================================================================================== -->
+                 <!-- ... SURFACE CHARACTERISTICS THAT NEED TO BE READ FROM GRID.NC:                                     -->
+                 <!-- ================================================================================================== -->
+@@ -4584,6 +4639,14 @@
+ 
+                 <var name="ol4" type="real" dimensions="nCells" units="unitless"
+                      description="effective orographic length for north-westerly flow"/>
++                <var name="gwd_theta" type="real" dimensions="nCells" units="rad"
++                     description="orientation angle of the principal axis of subgrid orography"/>
++                <var name="gwd_gamma" type="real" dimensions="nCells" units="unitless"
++                     description="anisotropy of the subgrid-orography gradient correlation tensor"/>
++                <var name="gwd_sigma" type="real" dimensions="nCells" units="unitless"
++                     description="magnitude of the subgrid-orography gradient correlation tensor"/>
++                <var name="gwd_elvmax" type="real" dimensions="nCells" units="m"
++                     description="maximum subgrid orography elevation"/>
+                 <!-- GSL GWDO fields - meso-scale -->
+                 <var name="var2dls" type="real" dimensions="nCells" units="m"
+                      description="standard deviation of subgrid-scale orography (meso-scale GWD)"
+@@ -4857,6 +4920,18 @@
+                 <var name="ol4" type="real" dimensions="nCells" units="unitless"
+                      description="effective orographic length for north-westerly flow"/>
+ 
++                <var name="gwd_theta" type="real" dimensions="nCells" units="rad"
++                     description="orientation angle of the principal axis of subgrid orography"/>
++
++                <var name="gwd_gamma" type="real" dimensions="nCells" units="unitless"
++                     description="anisotropy of the subgrid-orography gradient correlation tensor"/>
++
++                <var name="gwd_sigma" type="real" dimensions="nCells" units="unitless"
++                     description="magnitude of the subgrid-orography gradient correlation tensor"/>
++
++                <var name="gwd_elvmax" type="real" dimensions="nCells" units="m"
++                     description="maximum subgrid orography elevation"/>
++
+                 <!-- GSL GWDO fields - meso-scale -->
+                 <var name="var2dls" type="real" dimensions="nCells" units="m"
+                      description="standard deviation of subgrid-scale orography (meso-scale GWD)"
+diff --git a/src/core_atmosphere/mpas_atm_core.F b/src/core_atmosphere/mpas_atm_core.F
+index e10171e..d6f0fd2 100644
+--- a/src/core_atmosphere/mpas_atm_core.F
++++ b/src/core_atmosphere/mpas_atm_core.F
+@@ -294,8 +294,10 @@ module atm_core
+ 
+       call exchange_halo_group(domain, 'initialization:pv_edge,ru,rw')
+ 
++#ifdef DO_PHYSICS
+       call mpas_atm_diag_setup(domain % streamManager, domain % blocklist % configs, &
+                                domain % blocklist % structs, domain % clock, domain % dminfo)
++#endif
+ 
+       !
+       ! Prepare the dynamics for integration
+@@ -691,11 +693,13 @@ module atm_core
+             block_ptr => block_ptr % next
+          end do
+       end if
++#ifdef DO_PHYSICS
+       call mpas_timer_start('diagnostic_fields')
+       call mpas_atm_diag_reset()
+       call mpas_atm_diag_update(domain % blocklist % configs, domain % streamManager,dt)
+       call mpas_atm_diag_compute()
+       call mpas_timer_stop('diagnostic_fields')
++#endif
+ 
+       call mpas_dmpar_get_time(diag_stop_time)
+ 
+@@ -716,9 +720,11 @@ module atm_core
+          call mpas_log_write('Timing for stream output: $r s', realArgs=(/real(output_stop_time - output_start_time, kind=RKIND)/))
+       end if
+ 
++#ifdef DO_PHYSICS
+       call mpas_timer_start('diagnostic_fields')
+       call mpas_atm_diag_reset()
+       call mpas_timer_stop('diagnostic_fields')
++#endif
+ 
+       call mpas_stream_mgr_reset_alarms(domain % streamManager, direction=MPAS_STREAM_OUTPUT, ierr=ierr)
+ 
+@@ -855,8 +861,10 @@ module atm_core
+          end if
+ 
+          call mpas_timer_start('diagnostic_fields')
++#ifdef DO_PHYSICS
+          call mpas_atm_diag_update(domain % blocklist % configs, domain % streamManager,dt)
+          call mpas_atm_diag_compute()
++#endif
+          call mpas_timer_stop('diagnostic_fields')
+          call mpas_dmpar_get_time(diag_stop_time)
+ 
+@@ -886,7 +894,9 @@ module atm_core
+ #ifdef DO_PHYSICS
+                call mpas_pool_get_subpool(block_ptr % structs, 'diag_physics', diag_physics)
+ #endif
++#ifdef DO_PHYSICS
+                call atm_reset_diagnostics(diag_physics)
++#endif
+ 
+                block_ptr => block_ptr % next
+             end do
+@@ -895,19 +905,23 @@ module atm_core
+ 
+          ! Only after we've successfully written the restart file should we we
+          !    write the restart_timestamp file
+-         if (MPAS_stream_mgr_ringing_alarms(domain % streamManager, streamID='restart', direction=MPAS_STREAM_OUTPUT, ierr=ierr)) then
+-            if (domain % dminfo % my_proc_id == 0) then
+-               call mpas_new_unit(iounit)
+-               open(iounit,file=trim(config_restart_timestamp_name),form='formatted',status='replace')
+-               write(iounit,*) trim(timeStamp)
+-               close(iounit)
+-               call mpas_release_unit(iounit)
++         if (MPAS_stream_mgr_stream_exists(domain % streamManager, 'restart')) then
++            if (MPAS_stream_mgr_ringing_alarms(domain % streamManager, streamID='restart', direction=MPAS_STREAM_OUTPUT, ierr=ierr)) then
++               if (domain % dminfo % my_proc_id == 0) then
++                  call mpas_new_unit(iounit)
++                  open(iounit,file=trim(config_restart_timestamp_name),form='formatted',status='replace')
++                  write(iounit,*) trim(timeStamp)
++                  close(iounit)
++                  call mpas_release_unit(iounit)
++               end if
+             end if
+          end if
+ 
++#ifdef DO_PHYSICS
+          call mpas_timer_start('diagnostic_fields')
+          call mpas_atm_diag_reset()
+          call mpas_timer_stop('diagnostic_fields')
++#endif
+ 
+          call mpas_stream_mgr_reset_alarms(domain % streamManager, direction=MPAS_STREAM_OUTPUT, ierr=ierr)
+ 
+diff --git a/src/core_atmosphere/mpas_atm_core_interface.F b/src/core_atmosphere/mpas_atm_core_interface.F
+index d3ca133..ab08c8e 100644
+--- a/src/core_atmosphere/mpas_atm_core_interface.F
++++ b/src/core_atmosphere/mpas_atm_core_interface.F
+@@ -130,6 +130,9 @@ module atm_core_interface
+       character(len=StrKIND), pointer :: config_gwdo_scheme
+       logical, pointer :: config_ngw_scheme
+       logical, pointer :: config_ugwp_diags
++#ifdef MPAS_UFS_DYCORE
++      logical, pointer :: config_ufs_ccpp_gwd_static
++#endif
+       character(len=StrKIND) :: attvalue
+       integer :: local_ierr
+ 
+@@ -259,6 +262,20 @@ module atm_core_interface
+ 
+ #endif
+ 
++#if defined(MPAS_UFS_DYCORE) && !defined(DO_PHYSICS)
++      ! CCPP may use UGWP while native MPAS physics remains intentionally compiled out.
++      nullify(config_ufs_ccpp_gwd_static)
++      call mpas_pool_get_config(configs, 'config_ufs_ccpp_gwd_static', config_ufs_ccpp_gwd_static)
++      nullify(ugwp_orog_streamActive)
++      call mpas_pool_get_package(packages, 'ugwp_orog_streamActive', ugwp_orog_streamActive)
++      if (associated(config_ufs_ccpp_gwd_static) .and. associated(ugwp_orog_streamActive)) then
++         ugwp_orog_streamActive = config_ufs_ccpp_gwd_static
++      else
++         ierr = ierr + 1
++         call mpas_log_write("Package setup failed for UFS CCPP UGWP static input.", messageType=MPAS_LOG_ERR)
++      end if
++#endif
++
+    end function atm_setup_packages
+ 
+ 
+diff --git a/src/core_atmosphere/mpas_atm_halos.F b/src/core_atmosphere/mpas_atm_halos.F
+index b54cdd4..abbbba5 100644
+--- a/src/core_atmosphere/mpas_atm_halos.F
++++ b/src/core_atmosphere/mpas_atm_halos.F
+@@ -97,6 +97,16 @@ module mpas_atm_halos
+          call mpas_dmpar_exch_group_add_field(domain, 'dynamics:theta_m,scalars,pressure_p,rtheta_p', 'rtheta_p', &
+                                               timeLevel=1, haloLayers=(/1,2/))
+ 
++         call mpas_dmpar_exch_group_create(domain, 'dynamics:mpas_ccpp_commit')
++         call mpas_dmpar_exch_group_add_field(domain, 'dynamics:mpas_ccpp_commit', 'theta_m', timeLevel=1, haloLayers=(/1,2/))
++         call mpas_dmpar_exch_group_add_field(domain, 'dynamics:mpas_ccpp_commit', 'rho_zz', timeLevel=1, haloLayers=(/1,2/))
++         call mpas_dmpar_exch_group_add_field(domain, 'dynamics:mpas_ccpp_commit', 'scalars', timeLevel=1, haloLayers=(/1,2/))
++         call mpas_dmpar_exch_group_add_field(domain, 'dynamics:mpas_ccpp_commit', 'u', timeLevel=1, haloLayers=(/1,2,3/))
++         call mpas_dmpar_exch_group_add_field(domain, 'dynamics:mpas_ccpp_commit', 'ru', timeLevel=1, haloLayers=(/1,2,3/))
++         call mpas_dmpar_exch_group_add_field(domain, 'dynamics:mpas_ccpp_commit', 'pressure_p', timeLevel=1, haloLayers=(/1,2/))
++         call mpas_dmpar_exch_group_add_field(domain, 'dynamics:mpas_ccpp_commit', 'rtheta_p', timeLevel=1, haloLayers=(/1,2/))
++         call mpas_dmpar_exch_group_add_field(domain, 'dynamics:mpas_ccpp_commit', 'exner', timeLevel=1, haloLayers=(/1,2/))
++
+          !CR: SMALLER STENCIL?: call mpas_dmpar_exch_halo_field(block % diag % rw_p, (/ 1 /))
+          !CR: SMALLER STENCIL?: call mpas_dmpar_exch_halo_field(block % diag % ru_p, (/ 2 /))
+          call mpas_dmpar_exch_group_create(domain, 'dynamics:rw_p,ru_p,rho_pp,rtheta_pp')
+@@ -227,6 +237,17 @@ module mpas_atm_halos
+                                              timeLevel=1, haloLayers=(/1,2/))
+          call mpas_halo_exch_group_complete(domain, 'dynamics:theta_m,scalars,pressure_p,rtheta_p')
+ 
++         call mpas_halo_exch_group_create(domain, 'dynamics:mpas_ccpp_commit')
++         call mpas_halo_exch_group_add_field(domain, 'dynamics:mpas_ccpp_commit', 'theta_m', timeLevel=1, haloLayers=(/1,2/))
++         call mpas_halo_exch_group_add_field(domain, 'dynamics:mpas_ccpp_commit', 'rho_zz', timeLevel=1, haloLayers=(/1,2/))
++         call mpas_halo_exch_group_add_field(domain, 'dynamics:mpas_ccpp_commit', 'scalars', timeLevel=1, haloLayers=(/1,2/))
++         call mpas_halo_exch_group_add_field(domain, 'dynamics:mpas_ccpp_commit', 'u', timeLevel=1, haloLayers=(/1,2,3/))
++         call mpas_halo_exch_group_add_field(domain, 'dynamics:mpas_ccpp_commit', 'ru', timeLevel=1, haloLayers=(/1,2,3/))
++         call mpas_halo_exch_group_add_field(domain, 'dynamics:mpas_ccpp_commit', 'pressure_p', timeLevel=1, haloLayers=(/1,2/))
++         call mpas_halo_exch_group_add_field(domain, 'dynamics:mpas_ccpp_commit', 'rtheta_p', timeLevel=1, haloLayers=(/1,2/))
++         call mpas_halo_exch_group_add_field(domain, 'dynamics:mpas_ccpp_commit', 'exner', timeLevel=1, haloLayers=(/1,2/))
++         call mpas_halo_exch_group_complete(domain, 'dynamics:mpas_ccpp_commit')
++
+          call mpas_halo_exch_group_create(domain, 'dynamics:rw_p,ru_p,rho_pp,rtheta_pp')
+          call mpas_halo_exch_group_add_field(domain, 'dynamics:rw_p,ru_p,rho_pp,rtheta_pp', 'rw_p', &
+                                              timeLevel=1, haloLayers=(/1/))
+diff --git a/src/driver/mpas_subdriver.F b/src/driver/mpas_subdriver.F
+index 107dd3d..7b4bda7 100644
+--- a/src/driver/mpas_subdriver.F
++++ b/src/driver/mpas_subdriver.F
+@@ -51,6 +51,9 @@ module mpas_subdriver
+       use mpas_bootstrapping, only : mpas_bootstrap_framework_phase1, mpas_bootstrap_framework_phase2
+       use mpas_log
+       use mpas_stream_inquiry, only : MPAS_stream_inquiry_new_streaminfo
++#ifdef MPAS_CAM_DYCORE
++      use mpas_constants, only : mpas_constants_compute_derived
++#endif
+  
+       implicit none
+ 
+@@ -389,6 +392,14 @@ module mpas_subdriver
+       !
+       call mpas_bootstrap_framework_phase2(domain_ptr)
+ 
++      !
++      ! UFS/CAM-mode MPAS constants are provided by the physconst compatibility
++      ! module and must be materialized before the atmosphere core initializes.
++      !
++#ifdef MPAS_CAM_DYCORE
++      call mpas_constants_compute_derived()
++#endif
++
+       !
+       ! Initialize core
+       !
+diff --git a/src/framework/CMakeLists.txt b/src/framework/CMakeLists.txt
+index 8273e8e..4b1429b 100644
+--- a/src/framework/CMakeLists.txt
++++ b/src/framework/CMakeLists.txt
+@@ -58,6 +58,18 @@ add_library(${PROJECT_NAME}::framework ALIAS framework)
+ 
+ set_target_properties(framework PROPERTIES OUTPUT_NAME mpas_framework)
+ 
++if (NOT TARGET PnetCDF::PnetCDF_Fortran)
++    add_library(PnetCDF::PnetCDF_Fortran INTERFACE IMPORTED GLOBAL)
++    set_target_properties(PnetCDF::PnetCDF_Fortran PROPERTIES
++        INTERFACE_INCLUDE_DIRECTORIES "${PnetCDF_INCLUDE_DIR};${PnetCDF_MODULE_DIR}"
++        INTERFACE_LINK_DIRECTORIES "${PnetCDF_LIB_DIR}")
++    if(PnetCDF_LIBRARY)
++        target_link_libraries(PnetCDF::PnetCDF_Fortran INTERFACE "${PnetCDF_LIBRARY}")
++    else()
++        target_link_libraries(PnetCDF::PnetCDF_Fortran INTERFACE -lpnetcdf)
++    endif()
++endif()
++
+ set(FRAMEWORK_LINK_LIBRARIES
+         ${PROJECT_NAME}::external::esmf
+         ${PROJECT_NAME}::external::ezxml

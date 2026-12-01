@@ -1,0 +1,1200 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Xiaoxu Tian <ianicweather@gmail.com>
+Date: Mon, 30 Nov 2026 21:23:36 -0500
+Subject: [PATCH 2/3] Close the water and energy budgets of convection,
+ microphysics and land
+
+- samfdeepcnv/samfshalcnv: evaporate rain on the moist-mass basis of the host
+  tracers with the latent heat at the physics-entry temperature; add the heat
+  of fusion of detrained ice.
+- GFS_DCNV/SCNV_generic_post: SAMF's column water does not close; scale each
+  column's vapour so that its water change plus the convective rain is zero,
+  with the matching latent heat (the correction must stay below 1 % of the
+  column vapour per 300 s). Split clw for TEMPO.
+- mp_tempo: pass the physics-entry humidity and temperature, so the heat of
+  phase changes and falling hydrometeors uses a fixed mass and reference.
+- noahmpdrv: evaporation from its components (ecan + etran + edir).
+- Noah-MP glacier: resynchronise the snow water equivalent with the layer
+  masses; initialise the subsurface runoff.
+- GFS_GWD_generic_post: keep tracers non-negative when tendencies are applied.
+- satmedmfvdifq: zero the tracer tendency before accumulation.
+---
+ physics/CONV/SAMF/samfdeepcnv.f               |  45 +++-
+ physics/CONV/SAMF/samfdeepcnv.meta            |  16 ++
+ physics/CONV/SAMF/samfshalcnv.f               |  40 +++-
+ physics/CONV/SAMF/samfshalcnv.meta            |  16 ++
+ .../UFS_SCM_NEPTUNE/GFS_DCNV_generic_post.F90 | 225 +++++++++++++++++-
+ .../GFS_DCNV_generic_post.meta                |  54 +++++
+ .../UFS_SCM_NEPTUNE/GFS_GWD_generic_post.F90  |   4 +-
+ .../UFS_SCM_NEPTUNE/GFS_SCNV_generic_post.F90 | 220 ++++++++++++++++-
+ .../GFS_SCNV_generic_post.meta                |  55 +++++
+ physics/MP/TEMPO/mp_tempo.F90                 |   8 +-
+ physics/MP/TEMPO/mp_tempo.meta                |  16 ++
+ physics/PBL/SATMEDMF/satmedmfvdifq.F          |   1 +
+ .../Land/Noahmp/module_sf_noahmp_glacier.F90  |   9 +
+ .../Land/Noahmp/module_sf_noahmplsm.F90       |   1 +
+ physics/SFC_Models/Land/Noahmp/noahmpdrv.F90  |   6 +-
+ 15 files changed, 690 insertions(+), 26 deletions(-)
+
+diff --git a/physics/CONV/SAMF/samfdeepcnv.f b/physics/CONV/SAMF/samfdeepcnv.f
+index db1e444..dc2b71e 100644
+--- a/physics/CONV/SAMF/samfdeepcnv.f
++++ b/physics/CONV/SAMF/samfdeepcnv.f
+@@ -86,7 +86,7 @@
+      &    do_ca, ca_closure, ca_entr, ca_trigger, nthresh,ca_deep,      &
+      &    rainevap,sigmain,sigmaout,omegain,omegaout,betadcu,betamcu,   &
+      &    betascu,maxMF,do_mynnedmf,sigmab_coldstart,cat_adj_deep,      &
+-     &    errmsg,errflg)
++     &    errmsg,errflg,tref,qhost)
+ 
+ !
+       use machine , only : kind_phys
+@@ -121,7 +121,10 @@
+      &                                       tkeh(:,:)
+       
+       real(kind=kind_phys), intent(in) :: qtr(:,:,:), q1(:,:)
+-      real(kind=kind_phys), intent(in) :: t1(:,:), u1(:,:), v1(:,:)
++      real(kind=kind_phys), intent(in) :: tref(:,:), t1(:,:)
++      real(kind=kind_phys), intent(in) :: u1(:,:), v1(:,:)
++      real(kind=kind_phys), intent(in) :: qhost(:,:,:)
++      real(kind=kind_phys) :: evaporation_scale(im,km)
+ 
+       integer, intent(out) :: kbot(:), ktop(:)
+       real(kind=kind_phys), intent(out) :: cldwrk(:),                   &
+@@ -321,6 +324,7 @@ c    &            .743,.813,.886,.947,1.138,1.377,1.896/
+       ten_u = 0._kind_phys
+       ten_v = 0._kind_phys
+       ten_q = 0._kind_phys
++      evaporation_scale = 1.0_kind_phys
+       dqtr  = 0._kind_phys
+ 
+       new_t1 = t1 
+@@ -2452,16 +2456,17 @@ c
+             endif
+ !
+ ! subtract the double counting change rates at jmin+1 & kb beforehand
++! use the humidity of the layer that initializes each plume
+ !
+             if(k == jmin(i)) then
+               dp = 1000. * del(i,k+1)
+               dellaq(i,k+1) = dellaq(i,k+1) -
+-     &            edto(i) * etad(i,k) * tem1 * grav/dp
++     &            edto(i) * etad(i,k) * qo(i,k) * grav/dp
+             endif
+             if(k == kb(i)) then
+               dp = 1000. * del(i,k)
+               dellaq(i,k) = dellaq(i,k) -
+-     &            eta(i,k) * tem1 * grav/dp
++     &            eta(i,k) * qo(i,k) * grav/dp
+             endif
+ !
+           endif
+@@ -3442,10 +3447,25 @@ c
+                 flg(i) = .false.
+               endif
+               if(rn(i) > 0. .and. qevap(i) > 0.) then
+-                new_q1(i,k) = new_q1(i,k) + qevap(i)
+-                new_t1(i,k) = new_t1(i,k) - elocp * qevap(i)
++                tem2 = 1.0_kind_phys-new_q1(i,k)
++                ptem = qevap(i)*tem2*tem2 /
++     &            ((1.0_kind_phys-q(i,k))+qevap(i)*tem2)
++                new_q1(i,k) = new_q1(i,k) + ptem
++                ptem1 = (1.0_kind_phys-new_q1(i,k))/tem2
++                evaporation_scale(i,k) = ptem1
++                do n = 1, nn
++                  if (n /= ntk) then
++                    if (n > 2 .or.
++     &                  new_qtr(i,k,n) > -999.0_kind_phys) then
++                      new_qtr(i,k,n) = new_qtr(i,k,n)*ptem1
++                    endif
++                  endif
++                enddo
++                dq = 2500000.0_kind_phys-rv*273.16_kind_phys
++     &            +(cp-rd)*(rv/rd)*(tref(i,k)-273.16_kind_phys)
++                new_t1(i,k) = new_t1(i,k) - (dq/cp)*qevap(i)
+                 rn(i) = rn(i) - .001 * qevap(i) * tem1
+-                deltv(i) = - elocp*qevap(i)/dt2
++                deltv(i) = - (dq/cp)*qevap(i)/dt2
+                 delq(i) =  + qevap(i)/dt2
+                 delqev(i) = delqev(i) + .001 * qevap(i) * tem1
+               endif
+@@ -3542,12 +3562,18 @@ c
+             if (k >= kbcon(i) .and. k <= ktcon(i)) then
+               tem  = dellal(i,k) * xmb(i) * dt2
+               tem1 = max(0.0, min(1.0, (tcr-new_t1(i,k))*tcrf))
++              tem2 = tem
+               if (new_qtr(i,k,2) > -999.0) then
+                 new_qtr(i,k,1) = new_qtr(i,k,1) + tem * tem1            ! ice
+                 new_qtr(i,k,2) = new_qtr(i,k,2) + tem *(1.0-tem1)       ! water
++                tem2 = tem * tem1
+               else
+                 new_qtr(i,k,1) = new_qtr(i,k,1) + tem
+               endif
++!             latent heat of fusion of the detrained ice
++              new_t1(i,k) = new_t1(i,k) + (333580.0_kind_phys/cp) *
++     &             (1.0_kind_phys-q(i,k))*tem2
++     &             /(1.0_kind_phys-new_q1(i,k))
+             endif
+           endif
+         enddo
+@@ -3702,6 +3728,11 @@ c
+       endif ! (.not.hwrf_samfdeep)
+ 
+       ten_t = (new_t1 - t1)/delt
++      do n = 2, size(qhost,3)
++        ten_q(:,:,n) = (qhost(:,:,n)*evaporation_scale
++     &                   -qhost(:,:,n))/delt
++      enddo
++!     cloud and transported tracers are updated from dqtr
+       ten_q(:,:,1) = (new_q1 - q1)/delt
+       ten_u = (new_u1 - u1)/delt 
+       ten_v = (new_v1 - v1)/delt
+diff --git a/physics/CONV/SAMF/samfdeepcnv.meta b/physics/CONV/SAMF/samfdeepcnv.meta
+index 47cb372..bfa872f 100644
+--- a/physics/CONV/SAMF/samfdeepcnv.meta
++++ b/physics/CONV/SAMF/samfdeepcnv.meta
+@@ -306,6 +306,22 @@
+   type = real
+   kind = kind_phys
+   intent = in
++[tref]
++  standard_name = physics_timestep_initial_air_temperature
++  long_name = air temperature
++  units = K
++  dimensions = (horizontal_loop_extent,vertical_layer_dimension)
++  type = real
++  kind = kind_phys
++  intent = in
++[qhost]
++  standard_name = tracer_concentration
++  long_name = host tracer concentration
++  units = kg kg-1
++  dimensions = (horizontal_loop_extent,vertical_layer_dimension,number_of_tracers)
++  type = real
++  kind = kind_phys
++  intent = in
+ [t1]
+   standard_name = air_temperature
+   long_name = air temperature
+diff --git a/physics/CONV/SAMF/samfshalcnv.f b/physics/CONV/SAMF/samfshalcnv.f
+index e122ccc..670223c 100644
+--- a/physics/CONV/SAMF/samfshalcnv.f
++++ b/physics/CONV/SAMF/samfshalcnv.f
+@@ -59,7 +59,7 @@
+      &     ten_q, dot,ncloud,hpbl,ud_mf,dt_mf,cnvw,cnvc,                &
+      &     clam,c0s,c1,evef,pgcon,asolfac,hwrf_samfshal,                & 
+      &     sigmain,sigmaout,omegain,omegaout,betadcu,betamcu,betascu,   &
+-     &     cat_adj_shal,errmsg,errflg)
++     &     cat_adj_shal,errmsg,errflg,tref,qhost)
+ !
+       use machine , only : kind_phys
+       use funcphys , only : fpvs
+@@ -87,7 +87,10 @@
+       real(kind=kind_phys), intent(in) ::   qtr(:,:,:),                 &
+      &   q1(:,:)
+ 
+-      real(kind=kind_phys), intent(in) :: t1(:,:), u1(:,:), v1(:,:)
++      real(kind=kind_phys), intent(in) :: tref(:,:), t1(:,:)
++      real(kind=kind_phys), intent(in) :: u1(:,:), v1(:,:)
++      real(kind=kind_phys), intent(in) :: qhost(:,:,:)
++      real(kind=kind_phys) :: evaporation_scale(im,km)
+ !
+       integer, intent(out) :: kbot(:), ktop(:)
+       real(kind=kind_phys), intent(out) :: rn(:),                       &
+@@ -265,6 +268,7 @@ c  cloud water
+       ten_u = 0._kind_phys
+       ten_v = 0._kind_phys
+       ten_q = 0._kind_phys
++      evaporation_scale = 1.0_kind_phys
+       dqtr  = 0._kind_phys
+ 
+       new_t1 = t1 
+@@ -2446,9 +2450,24 @@ c
+                 else
+                   rn(i) = rn(i) - tem1
+                 endif
+-                new_q1(i,k) = new_q1(i,k) + qevap(i)
+-                new_t1(i,k) = new_t1(i,k) - elocp * qevap(i)
+-                deltv(i) = - elocp*qevap(i)/dt2
++                tem2 = 1.0_kind_phys-new_q1(i,k)
++                ptem = qevap(i)*tem2*tem2 /
++     &            ((1.0_kind_phys-q(i,k))+qevap(i)*tem2)
++                new_q1(i,k) = new_q1(i,k) + ptem
++                ptem1 = (1.0_kind_phys-new_q1(i,k))/tem2
++                evaporation_scale(i,k) = ptem1
++                do n = 1, nn
++                  if (n /= ntk) then
++                    if (n > 2 .or.
++     &                  new_qtr(i,k,n) > -999.0_kind_phys) then
++                      new_qtr(i,k,n) = new_qtr(i,k,n)*ptem1
++                    endif
++                  endif
++                enddo
++                dq = 2500000.0_kind_phys-rv*273.16_kind_phys
++     &            +(cp-rd)*(rv/rd)*(tref(i,k)-273.16_kind_phys)
++                new_t1(i,k) = new_t1(i,k) - (dq/cp)*qevap(i)
++                deltv(i) = - (dq/cp)*qevap(i)/dt2
+                 delq(i) =  + qevap(i)/dt2
+                 delqev(i) = delqev(i) + tem * qevap(i)
+               endif
+@@ -2530,12 +2549,18 @@ c
+             if (k >= kbcon(i) .and. k <= ktcon(i)) then
+               tem  = dellal(i,k) * xmb(i) * dt2
+               tem1 = max(0.0, min(1.0, (tcr-new_t1(i,k))*tcrf))
++              tem2 = tem
+               if (new_qtr(i,k,2) > -999.0) then
+                 new_qtr(i,k,1) = new_qtr(i,k,1) + tem * tem1            ! ice
+                 new_qtr(i,k,2) = new_qtr(i,k,2) + tem *(1.0-tem1)       ! water
++                tem2 = tem * tem1
+               else
+                 new_qtr(i,k,1) = new_qtr(i,k,1) + tem
+               endif
++!             latent heat of fusion of the detrained ice
++              new_t1(i,k) = new_t1(i,k) + (333580.0_kind_phys/cp) *
++     &             (1.0_kind_phys-q(i,k))*tem2
++     &             /(1.0_kind_phys-new_q1(i,k))
+             endif
+           endif
+         enddo
+@@ -2609,6 +2634,11 @@ c
+       ten_t = (new_t1 - t1)/delt 
+       ten_u = (new_u1 - u1)/delt 
+       ten_v = (new_v1 - v1)/delt
++      do n = 2, size(qhost,3)
++        ten_q(:,:,n) = (qhost(:,:,n)*evaporation_scale
++     &                   -qhost(:,:,n))/delt
++      enddo
++!     cloud and transported tracers are updated from dqtr
+       ten_q(:,:,1) = (new_q1 - q1)/delt
+       dqtr  = (new_qtr - qtr)/delt
+ 
+diff --git a/physics/CONV/SAMF/samfshalcnv.meta b/physics/CONV/SAMF/samfshalcnv.meta
+index e6ecaf1..7b986ec 100644
+--- a/physics/CONV/SAMF/samfshalcnv.meta
++++ b/physics/CONV/SAMF/samfshalcnv.meta
+@@ -306,6 +306,22 @@
+   type = real
+   kind = kind_phys
+   intent = in
++[tref]
++  standard_name = physics_timestep_initial_air_temperature
++  long_name = air temperature
++  units = K
++  dimensions = (horizontal_loop_extent,vertical_layer_dimension)
++  type = real
++  kind = kind_phys
++  intent = in
++[qhost]
++  standard_name = tracer_concentration
++  long_name = host tracer concentration
++  units = kg kg-1
++  dimensions = (horizontal_loop_extent,vertical_layer_dimension,number_of_tracers)
++  type = real
++  kind = kind_phys
++  intent = in
+ [t1]
+   standard_name = air_temperature
+   long_name = air temperature
+diff --git a/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_DCNV_generic_post.F90 b/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_DCNV_generic_post.F90
+index 7280075..51446d6 100644
+--- a/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_DCNV_generic_post.F90
++++ b/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_DCNV_generic_post.F90
+@@ -10,23 +10,26 @@
+ !!
+     subroutine GFS_DCNV_generic_post_run (im, levs, tracers_total, otsptflag,     &
+       imp_physics, imp_physics_gfdl, imp_physics_thompson, imp_physics_nssl,      &
++      imp_physics_tempo,                                                          &
+       imp_physics_wsm6, imp_physics_mg, imp_physics_fer_hires, tend_opt_dcnv,     &
+       lssav, ldiag3d, qdiag3d, ras, cscnv, frain, rain1, dtf, cld1d, gu0, gv0,    &
+       gt0, ten_t, ten_u, ten_v, ten_q, dudt, dvdt, dtdt, dqdt,                    &
+-      delt, ud_mf, dd_mf, dt_mf, con_g, npdf3d, num_p3d, ncnvcld3d, nsamftrac,    &
++      delt, ud_mf, dd_mf, dt_mf, con_g, con_cp, area, prsi, q, tref, npdf3d, num_p3d, ncnvcld3d, nsamftrac, &
+       rainc, cldwrk, upd_mf, dwn_mf, det_mf, dtend, dtidx, index_of_process_dcnv, &
+       index_of_temperature, index_of_x_wind, index_of_y_wind, ntqv, gq0,          &
+       cnvw, cnvc, cnvw_phy_f3d, cnvc_phy_f3d, flag_for_dcnv_generic_tend,         &
+       ntcw,ntiw,ntclamt,ntrw,ntsw,ntrnc,ntsnc,ntgl,                               &
+-      ntgnc, nthl, nthnc, nthv, ntgv, ntrz, ntgz, nthz, ntsigma, ntomega, ntrac,  &
++      ntgnc, ntke, nthl, nthnc, nthv, ntgv, ntrz, ntgz, nthz, ntsigma, ntomega, ntrac, &
+       clw, dclw, satmedmf, trans_trac, errmsg, errflg)
+ 
+ 
+       use machine,               only: kind_phys
++      use physcons,              only: con_hvap, con_rd, con_rv
+ 
+       implicit none
+ 
+       integer, intent(in) :: im, levs, nsamftrac, tracers_total, tend_opt_dcnv
++      integer, intent(in) :: imp_physics_tempo
+       integer, intent(in) :: imp_physics, imp_physics_gfdl, imp_physics_thompson, imp_physics_nssl, imp_physics_wsm6, imp_physics_mg, imp_physics_fer_hires
+       logical, intent(in) :: lssav, ldiag3d, qdiag3d, ras, cscnv
+       logical, intent(in) :: flag_for_dcnv_generic_tend
+@@ -38,7 +41,9 @@
+       real(kind=kind_phys), dimension(:,:,:), intent(inout) :: gq0
+       real(kind=kind_phys), dimension(:,:),   intent(in) :: dd_mf, dt_mf
+       real(kind=kind_phys), dimension(:,:),   intent(in), optional :: ud_mf
+-      real(kind=kind_phys), intent(in) :: con_g
++      real(kind=kind_phys), intent(in) :: con_g, con_cp
++      real(kind=kind_phys), dimension(:), intent(in) :: area
++      real(kind=kind_phys), dimension(:,:), intent(in) :: prsi, q, tref
+       integer, intent(in) :: npdf3d, num_p3d, ncnvcld3d
+       logical, intent(in) :: satmedmf, trans_trac
+ 
+@@ -50,7 +55,7 @@
+       integer, intent(in) :: dtidx(:,:), index_of_process_dcnv, index_of_temperature, &
+            index_of_x_wind, index_of_y_wind, ntqv
+       integer, intent(in) :: ntcw,ntiw,ntclamt,ntrw,ntsw,ntrnc,ntsnc,ntgl,     &
+-                             ntgnc, nthl, nthnc, nthv, ntgv, ntrz, ntgz, nthz, &
++                             ntgnc, ntke, nthl, nthnc, nthv, ntgv, ntrz, ntgz, nthz, &
+                              ntsigma, ntomega, ntrac
+       real(kind=kind_phys), dimension(:,:,:), intent(inout) :: clw
+       real(kind=kind_phys), dimension(:,:,:), intent(in) :: dclw
+@@ -62,6 +67,17 @@
+       integer, intent(out) :: errflg
+ 
+       integer :: i, k, n, idtend, tracers
++      real(kind=kind_phys), allocatable :: save_q(:,:,:)
++      real(kind=kind_phys) :: layer_mass, column_water_delta_kg, column_qv_mass_kg
++      real(kind=kind_phys) :: raw_reconciliation_residual_kg, applied_reconciliation_kg
++      real(kind=kind_phys) :: corrected_reconciliation_residual_kg, reconciled_column_delta_kg
++      real(kind=kind_phys) :: correction_thermal_energy_j, correction_latent_energy_j
++      real(kind=kind_phys) :: correction_energy_residual_j, roundoff_floor_water_kg
++      real(kind=kind_phys) :: reconciliation_fraction, reconciliation_tol, energy_reconciliation_tol
++      real(kind=kind_phys) :: source_qv, reconciled_qv, min_reconciled_qv, qv_roundoff_tol
++      real(kind=kind_phys) :: requested_qv_correction, requested_dry_qv_correction, dry_qv_correction
++      real(kind=kind_phys) :: latent_heat, temperature_correction, dry_basis_rescale
++      integer :: alloc_stat
+ 
+       real(kind=kind_phys), dimension(:,:), intent(in) :: ten_t, ten_u, ten_v
+       real(kind=kind_phys), dimension(:,:,:), intent(inout) :: ten_q
+@@ -72,6 +88,14 @@
+       ! Initialize CCPP error handling variables
+       errmsg = ''
+       errflg = 0
++      if (size(area, 1) /= im .or. size(prsi, 1) /= im .or. size(prsi, 2) /= levs + 1 .or. &
++          size(q, 1) /= im .or. size(q, 2) /= levs .or. &
++          size(tref, 1) /= im .or. size(tref, 2) /= levs .or. &
++          con_g <= 0.0_kind_phys .or. con_cp <= 0.0_kind_phys .or. con_hvap <= 0.0_kind_phys) then
++        errmsg = 'GFS_DCNV_generic_post_run ERROR: invalid inputs for water reconciliation'
++        errflg = 1
++        return
++      endif
+       
+       !ten_q(:,:,1) already has a value from the deep convection scheme
+       if (tracers_total > 0) then
+@@ -95,6 +119,14 @@
+       endif   ! end if_ntcw
+       
+       
++      allocate(save_q(im,levs,ntrac), stat=alloc_stat)
++      if (alloc_stat /= 0) then
++        errmsg = 'GFS_DCNV_generic_post_run ERROR: allocation failure for water reconciliation'
++        errflg = 1
++        return
++      endif
++      save_q = gq0
++
+       case_DCNV_ten: select case (tend_opt_dcnv)
+         case (1) !immediately apply tendencies
+                   !Current state = current state + dt*current tendency
+@@ -148,6 +180,134 @@
+           errmsg = 'A tendency application control was outside of the acceptable range (1-4)'
+           return
+       end select case_DCNV_ten      
++
++      ! The SAMF column water budget does not close exactly. Scale the water vapor
++      ! of each column so that its water change plus the convective rain is zero,
++      ! and change the temperature by the matching latent heat. Tracer changes are
++      ! measured per unit dry air of the layer at entry to the physics step.
++      if (.not. (tend_opt_dcnv == 1 .or. tend_opt_dcnv == 3) .or. ntqv < 1 .or. ntqv > ntrac) then
++        errmsg = 'GFS_DCNV_generic_post_run ERROR: water reconciliation requires tendencies applied to the state and a valid ntqv'
++        errflg = 1
++        return
++      endif
++      if (any(tref <= 0.0_kind_phys) .or. any(q < 0.0_kind_phys) .or. any(q >= 1.0_kind_phys) .or. &
++          any(gq0(:,:,ntqv) >= 1.0_kind_phys) .or. any(save_q(:,:,ntqv) >= 1.0_kind_phys)) then
++        errmsg = 'GFS_DCNV_generic_post_run ERROR: invalid humidity or temperature for water reconciliation'
++        errflg = 1
++        return
++      endif
++      raw_reconciliation_residual_kg = 0.0_kind_phys
++      applied_reconciliation_kg = 0.0_kind_phys
++      correction_thermal_energy_j = 0.0_kind_phys
++      correction_latent_energy_j = 0.0_kind_phys
++      min_reconciled_qv = huge(1.0_kind_phys)
++      roundoff_floor_water_kg = 0.0_kind_phys
++      do i = 1, im
++        column_water_delta_kg = area(i) * 1000.0_kind_phys * frain * rain1(i)
++        column_qv_mass_kg = 0.0_kind_phys
++        do k = 1, levs
++          layer_mass = pressure_layer_mass(area(i), prsi(i,k), prsi(i,k+1), con_g)
++          column_water_delta_kg = column_water_delta_kg + &
++               dry_air_basis_water_delta(layer_mass, q(i,k), save_q, gq0, i, k, &
++                    ntqv, ntcw, ntiw, ntrw, ntsw, ntgl)
++          column_qv_mass_kg = column_qv_mass_kg + layer_mass * (1.0_kind_phys - q(i,k)) * &
++               max(gq0(i,k,ntqv), 0.0_kind_phys) / (1.0_kind_phys - gq0(i,k,ntqv))
++        enddo
++        raw_reconciliation_residual_kg = raw_reconciliation_residual_kg + column_water_delta_kg
++        reconciliation_tol = max(1.0_kind_phys, 5.0e-13_kind_phys * &
++             (abs(column_water_delta_kg) + area(i) * 1000.0_kind_phys * frain * rain1(i)))
++        if (column_qv_mass_kg <= 0.0_kind_phys) then
++          if (abs(column_water_delta_kg) > reconciliation_tol) then
++            errmsg = 'GFS_DCNV_generic_post_run ERROR: nonzero water residual in a column without water vapor'
++            errflg = 1
++            return
++          endif
++          reconciliation_fraction = 0.0_kind_phys
++        else
++          reconciliation_fraction = -column_water_delta_kg / column_qv_mass_kg
++        endif
++        if (abs(reconciliation_fraction) > 1.0e-2_kind_phys*delt/300.0_kind_phys .or. reconciliation_fraction < -1.0_kind_phys) then
++          write(errmsg,'(a,i0,a,es24.16)') &
++               'GFS_DCNV_generic_post_run ERROR: unsafe water reconciliation column=', i, &
++               ' relative_qv_correction=', reconciliation_fraction
++          errflg = 1
++          return
++        endif
++        reconciled_column_delta_kg = area(i) * 1000.0_kind_phys * frain * rain1(i)
++        do k = 1, levs
++          ! dry-air mass of the layer at entry to the physics step
++          layer_mass = pressure_layer_mass(area(i), prsi(i,k), prsi(i,k+1), con_g) * (1.0_kind_phys - q(i,k))
++          source_qv = gq0(i,k,ntqv)
++          requested_dry_qv_correction = reconciliation_fraction * max(source_qv, 0.0_kind_phys) / &
++               (1.0_kind_phys - source_qv)
++          requested_qv_correction = reconciliation_fraction * max(source_qv, 0.0_kind_phys) * &
++               (1.0_kind_phys - source_qv) / &
++               (1.0_kind_phys + reconciliation_fraction * max(source_qv, 0.0_kind_phys))
++          reconciled_qv = gq0(i,k,ntqv) + requested_qv_correction
++          ! a negative value within roundoff is set to zero below
++          qv_roundoff_tol = 64.0_kind_phys * epsilon(1.0_kind_phys) * &
++               max(1.0_kind_phys, abs(gq0(i,k,ntqv)), abs(requested_qv_correction))
++          if (reconciled_qv < -qv_roundoff_tol) then
++            write(errmsg,'(a,i0,a,i0,2(a,es24.16))') &
++                 'GFS_DCNV_generic_post_run ERROR: materially negative reconciled vapor column=', i, &
++                 ' level=', k, ' qv=', reconciled_qv, ' roundoff_tolerance=', qv_roundoff_tol
++            errflg = 1
++            return
++          endif
++          if (reconciled_qv < 0.0_kind_phys) then
++            reconciled_qv = 0.0_kind_phys
++          endif
++          dry_qv_correction = (reconciled_qv - source_qv) / &
++               ((1.0_kind_phys - reconciled_qv) * (1.0_kind_phys - source_qv))
++          latent_heat = con_hvap - con_rv * 273.16_kind_phys + &
++               (con_cp - con_rd) * (con_rv / con_rd) * (tref(i,k) - 273.16_kind_phys)
++          temperature_correction = -(1.0_kind_phys - q(i,k)) * &
++               (latent_heat * dry_qv_correction) / con_cp
++          if (reconciled_qv == 0.0_kind_phys .and. source_qv + requested_qv_correction < 0.0_kind_phys) then
++            roundoff_floor_water_kg = roundoff_floor_water_kg + &
++                 layer_mass * (dry_qv_correction - requested_dry_qv_correction)
++          endif
++          ! keep the mass of the other tracers per unit dry air unchanged
++          dry_basis_rescale = (1.0_kind_phys - reconciled_qv) / (1.0_kind_phys - source_qv)
++          do n = 1, ntrac
++            if (n /= ntqv .and. n /= ntke) gq0(i,k,n) = gq0(i,k,n) * dry_basis_rescale
++          enddo
++          gq0(i,k,ntqv) = reconciled_qv
++          gt0(i,k) = gt0(i,k) + temperature_correction
++          min_reconciled_qv = min(min_reconciled_qv, gq0(i,k,ntqv))
++          applied_reconciliation_kg = applied_reconciliation_kg + layer_mass * dry_qv_correction
++          reconciled_column_delta_kg = reconciled_column_delta_kg + &
++               dry_air_basis_water_delta(pressure_layer_mass(area(i), prsi(i,k), prsi(i,k+1), con_g), &
++                    q(i,k), save_q, gq0, i, k, ntqv, ntcw, ntiw, ntrw, ntsw, ntgl)
++          correction_thermal_energy_j = correction_thermal_energy_j + &
++               layer_mass * con_cp * temperature_correction / (1.0_kind_phys - q(i,k))
++          correction_latent_energy_j = correction_latent_energy_j + &
++               layer_mass * (latent_heat * dry_qv_correction)
++        enddo
++        if (abs(reconciled_column_delta_kg) > reconciliation_tol) then
++          write(errmsg,'(a,i0,a,es24.16)') &
++               'GFS_DCNV_generic_post_run ERROR: column water reconciliation failed column=', i, &
++               ' residual_kg=', reconciled_column_delta_kg
++          errflg = 1
++          return
++        endif
++      enddo
++      corrected_reconciliation_residual_kg = raw_reconciliation_residual_kg + applied_reconciliation_kg
++      correction_energy_residual_j = correction_thermal_energy_j + correction_latent_energy_j
++      reconciliation_tol = max(1.0_kind_phys, 5.0e-13_kind_phys * &
++           (abs(raw_reconciliation_residual_kg) + abs(applied_reconciliation_kg)))
++      energy_reconciliation_tol = max(1.0_kind_phys, 5.0e-13_kind_phys * &
++           (abs(correction_thermal_energy_j) + abs(correction_latent_energy_j)))
++      if (abs(corrected_reconciliation_residual_kg) > reconciliation_tol .or. &
++          abs(roundoff_floor_water_kg) > reconciliation_tol .or. &
++          abs(correction_energy_residual_j) > energy_reconciliation_tol .or. min_reconciled_qv < 0.0_kind_phys) then
++        write(errmsg,'(a,4(a,es24.16))') 'GFS_DCNV_generic_post_run ERROR: reconciliation failed', &
++             ' water_residual_kg=', corrected_reconciliation_residual_kg, &
++             ' roundoff_floor_water_kg=', roundoff_floor_water_kg, &
++             ' energy_residual_j=', correction_energy_residual_j, ' min_qv=', min_reconciled_qv
++        errflg = 1
++        return
++      endif
+       
+       if (cscnv .or. satmedmf .or. trans_trac .or. ras) then
+         tracers = 2
+@@ -167,7 +327,7 @@
+       endif ! end if_ras or cfscnv or samf
+       if (imp_physics == imp_physics_gfdl) then
+         clw(1:im,:,1) = gq0(1:im,:,ntcw)
+-      elseif (imp_physics == imp_physics_thompson) then
++      elseif (imp_physics == imp_physics_thompson .or. imp_physics == imp_physics_tempo) then
+         do k=1,levs
+           do i=1,im
+             clw(i,k,1)    = gq0(i,k,ntiw)                    ! ice
+@@ -281,4 +441,59 @@
+       endif ! if (lssav)
+ 
+     end subroutine GFS_DCNV_generic_post_run
++
++    pure real(kind=kind_phys) function container_water_value(values, i, k, ntqv, ntcw, ntiw, ntrw, ntsw, ntgl) result(total)
++      use machine, only : kind_phys
++      implicit none
++      real(kind=kind_phys), intent(in) :: values(:,:,:)
++      integer, intent(in) :: i, k, ntqv, ntcw, ntiw, ntrw, ntsw, ntgl
++      integer :: indices(6), n
++
++      indices = [ntqv, ntcw, ntiw, ntrw, ntsw, ntgl]
++      total = 0.0_kind_phys
++      do n = 1, size(indices)
++        if (indices(n) >= 1 .and. indices(n) <= size(values, 3)) then
++          total = total + values(i,k,indices(n))
++        endif
++      enddo
++    end function container_water_value
++
++    pure real(kind=kind_phys) function dry_air_basis_water_delta(layer_mass_before, entry_specific_qv, before_values, after_values, &
++        i, k, ntqv, ntcw, ntiw, ntrw, ntsw, ntgl) result(delta)
++      use machine, only : kind_phys
++      implicit none
++      real(kind=kind_phys), intent(in) :: layer_mass_before, entry_specific_qv
++      real(kind=kind_phys), intent(in) :: before_values(:,:,:), after_values(:,:,:)
++      integer, intent(in) :: i, k, ntqv, ntcw, ntiw, ntrw, ntsw, ntgl
++      real(kind=kind_phys) :: qv_before, qv_after, dry_mass, water_increment, water_change
++      integer :: indices(6), n
++
++      qv_before = before_values(i,k,ntqv)
++      qv_after = after_values(i,k,ntqv)
++      dry_mass = layer_mass_before * (1.0_kind_phys - entry_specific_qv)
++      indices = [ntqv, ntcw, ntiw, ntrw, ntsw, ntgl]
++      water_increment = 0.0_kind_phys
++      do n = 1, size(indices)
++        if (indices(n) >= 1 .and. indices(n) <= size(before_values, 3)) then
++          water_increment = water_increment + (after_values(i,k,indices(n)) - before_values(i,k,indices(n)))
++        endif
++      enddo
++      ! Subtract tracer increments before summation; absolute water totals lose small changes.
++      water_change = (water_increment * (1.0_kind_phys - qv_before) + &
++           container_water_value(before_values, i, k, ntqv, ntcw, ntiw, ntrw, ntsw, ntgl) * &
++           (qv_after - qv_before)) / ((1.0_kind_phys - qv_after) * (1.0_kind_phys - qv_before))
++      delta = dry_mass * water_change
++    end function dry_air_basis_water_delta
++
++    pure real(kind=kind_phys) function pressure_layer_mass(cell_area, pressure_a, pressure_b, con_g) result(layer_mass)
++      use machine, only : kind_phys
++      implicit none
++      real(kind=kind_phys), intent(in) :: cell_area, pressure_a, pressure_b, con_g
++
++      if (cell_area > 0.0_kind_phys .and. con_g > 0.0_kind_phys) then
++        layer_mass = cell_area * abs(pressure_a - pressure_b) / con_g
++      else
++        layer_mass = 0.0_kind_phys
++      endif
++    end function pressure_layer_mass
+     end module GFS_DCNV_generic_post
+diff --git a/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_DCNV_generic_post.meta b/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_DCNV_generic_post.meta
+index 636158b..313a781 100644
+--- a/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_DCNV_generic_post.meta
++++ b/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_DCNV_generic_post.meta
+@@ -57,6 +57,13 @@
+   dimensions = ()
+   type = integer
+   intent = in
++[imp_physics_tempo]
++  standard_name = identifier_for_tempo_microphysics_scheme
++  long_name = choice of TEMPO microphysics scheme
++  units = flag
++  dimensions = ()
++  type = integer
++  intent = in
+ [imp_physics_nssl]
+   standard_name = identifier_for_nssl_microphysics_scheme
+   long_name = choice of NSSL 2-moment microphysics scheme
+@@ -340,6 +347,46 @@
+   type = real
+   kind = kind_phys
+   intent = in
++[con_cp]
++  standard_name = specific_heat_of_dry_air_at_constant_pressure
++  long_name = specific heat of dry air at constant pressure
++  units = J kg-1 K-1
++  dimensions = ()
++  type = real
++  kind = kind_phys
++  intent = in
++[area]
++  standard_name = cell_area
++  long_name = area of the grid cell
++  units = m2
++  dimensions = (horizontal_loop_extent)
++  type = real
++  kind = kind_phys
++  intent = in
++[prsi]
++  standard_name = air_pressure_at_interface
++  long_name = pressure at layer interface
++  units = Pa
++  dimensions = (horizontal_loop_extent, vertical_interface_dimension)
++  type = real
++  kind = kind_phys
++  intent = in
++[q]
++  standard_name = physics_timestep_initial_specific_humidity
++  long_name = specific humidity at entry to the physics step
++  units = kg kg-1
++  dimensions = (horizontal_loop_extent,vertical_layer_dimension)
++  type = real
++  kind = kind_phys
++  intent = in
++[tref]
++  standard_name = physics_timestep_initial_air_temperature
++  long_name = air temperature at entry to the physics step
++  units = K
++  dimensions = (horizontal_loop_extent,vertical_layer_dimension)
++  type = real
++  kind = kind_phys
++  intent = in
+ [npdf3d]
+   standard_name = number_of_pdf_based_variables_in_xyz_dimensioned_restart_array
+   long_name = number of 3d arrays associated with pdf based clouds/mp
+@@ -550,6 +597,13 @@
+   dimensions = ()
+   type = integer
+   intent = in
++[ntke]
++  standard_name = index_of_turbulent_kinetic_energy_in_tracer_concentration_array
++  long_name = tracer index for turbulent kinetic energy
++  units = index
++  dimensions = ()
++  type = integer
++  intent = in
+ [nthl]
+   standard_name = index_of_hail_mixing_ratio_in_tracer_concentration_array
+   long_name = tracer index for hail
+diff --git a/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_GWD_generic_post.F90 b/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_GWD_generic_post.F90
+index 2d8b953..71c4c0b 100644
+--- a/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_GWD_generic_post.F90
++++ b/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_GWD_generic_post.F90
+@@ -56,7 +56,7 @@ contains
+               gu0(i,k) = gu0(i,k) + dtp*ten_u(i,k)
+               gv0(i,k) = gv0(i,k) + dtp*ten_v(i,k)
+               do n = 1, ntrac
+-                gq0(i,k,n) = gq0(i,k,n) + dtp*ten_q(i,k,n)
++                gq0(i,k,n) = max(0.0_kind_phys, gq0(i,k,n) + dtp*ten_q(i,k,n))
+               end do
+             end do
+           end do
+@@ -85,7 +85,7 @@ contains
+               gv0(i,k) = gv0(i,k) + dtp*(dvdt(i,k) + ten_v(i,k))
+               dvdt(i,k) = 0.0
+               do n = 1, ntrac
+-                gq0(i,k,n) = gq0(i,k,n) + dtp*(dqdt(i,k,n) + ten_q(i,k,n))
++                gq0(i,k,n) = max(0.0_kind_phys, gq0(i,k,n) + dtp*(dqdt(i,k,n) + ten_q(i,k,n)))
+                 dqdt(i,k,n) = 0.0
+               end do
+             end do
+diff --git a/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_SCNV_generic_post.F90 b/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_SCNV_generic_post.F90
+index d0f0889..a7654d8 100644
+--- a/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_SCNV_generic_post.F90
++++ b/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_SCNV_generic_post.F90
+@@ -9,25 +9,29 @@
+ !! \htmlinclude GFS_SCNV_generic_post_run.html
+ !!
+       subroutine GFS_SCNV_generic_post_run (im, levs, tracers_total, otsptflag, imp_physics, imp_physics_gfdl, tend_opt_scnv, lssav, ldiag3d, qdiag3d, &
+-        frain, gu0, gv0, gt0, gq0, dudt, dvdt, dtdt, dqdt, ten_t, ten_u, ten_v, ten_q, delt,              &
++        frain, gu0, gv0, gt0, gq0, dudt, dvdt, dtdt, dqdt, ten_t, ten_u, ten_v, ten_q, delt, con_g, con_cp, area, prsi, q, tref, &
+         clw, dclw, shcnvcw, rain1, npdf3d, num_p3d, ncnvcld3d, cnvc, cnvw, nsamftrac,    &
+         rainc, cnvprcp, cnvw_phy_f3d, cnvc_phy_f3d,                      &
+         dtend, dtidx, index_of_temperature, index_of_x_wind, index_of_y_wind,      &
+         index_of_process_scnv, ntqv, flag_for_scnv_generic_tend,                   &
+-        ntcw,ntiw,ntclamt,ntrw,ntsw,ntrnc,ntsnc,ntgl,ntgnc,ntsigma,                &
++        ntcw,ntiw,ntclamt,ntrw,ntsw,ntrnc,ntsnc,ntgl,ntgnc,ntke,ntsigma,           &
+         imfshalcnv, imfshalcnv_sas, imfshalcnv_samf, ntrac,                        &
+         cscnv, satmedmf, trans_trac, ras, errmsg, errflg)
+ 
+       use machine,               only: kind_phys
++      use physcons,              only: con_hvap, con_rd, con_rv
+ 
+       implicit none
+ 
+       integer, intent(in) :: im, levs, ntqv, nsamftrac, tracers_total, tend_opt_scnv
+       integer, intent(in) :: imp_physics, imp_physics_gfdl
+-      integer, intent(in) :: ntcw,ntiw,ntclamt,ntrw,ntsw,ntrnc,ntsnc,ntgl,ntgnc,ntsigma,ntrac
++      integer, intent(in) :: ntcw,ntiw,ntclamt,ntrw,ntsw,ntrnc,ntsnc,ntgl,ntgnc,ntke,ntsigma,ntrac
+       logical, intent(in) :: lssav, ldiag3d, qdiag3d, flag_for_scnv_generic_tend
+       logical, dimension(:), intent(in) :: otsptflag
+       real(kind=kind_phys),                     intent(in) :: frain
++      real(kind=kind_phys),                     intent(in) :: con_g, con_cp
++      real(kind=kind_phys), dimension(:),       intent(in) :: area
++      real(kind=kind_phys), dimension(:,:),     intent(in) :: prsi, q, tref
+       real(kind=kind_phys), dimension(:,:), intent(inout) :: gu0, gv0, gt0
+       real(kind=kind_phys), dimension(:,:,:), intent(inout) :: gq0
+ 
+@@ -55,6 +59,17 @@
+       integer,                       intent(out) :: errflg
+ 
+       integer :: i, k, n, idtend, tracers
++      real(kind=kind_phys), allocatable :: save_q(:,:,:)
++      real(kind=kind_phys) :: layer_mass, column_water_delta_kg, column_qv_mass_kg
++      real(kind=kind_phys) :: raw_reconciliation_residual_kg, applied_reconciliation_kg
++      real(kind=kind_phys) :: corrected_reconciliation_residual_kg, reconciled_column_delta_kg
++      real(kind=kind_phys) :: correction_thermal_energy_j, correction_latent_energy_j
++      real(kind=kind_phys) :: correction_energy_residual_j, roundoff_floor_water_kg
++      real(kind=kind_phys) :: reconciliation_fraction, reconciliation_tol, energy_reconciliation_tol
++      real(kind=kind_phys) :: source_qv, reconciled_qv, min_reconciled_qv, qv_roundoff_tol
++      real(kind=kind_phys) :: requested_qv_correction, requested_dry_qv_correction, dry_qv_correction
++      real(kind=kind_phys) :: latent_heat, temperature_correction, dry_basis_rescale
++      integer :: alloc_stat
+       real(kind=kind_phys) :: tem
+ 
+       real(kind=kind_phys), dimension(:,:), intent(in) :: ten_t, ten_u, ten_v
+@@ -66,6 +81,14 @@
+       ! Initialize CCPP error handling variables
+       errmsg = ''
+       errflg = 0
++      if (size(area, 1) /= im .or. size(prsi, 1) /= im .or. size(prsi, 2) /= levs + 1 .or. &
++          size(q, 1) /= im .or. size(q, 2) /= levs .or. &
++          size(tref, 1) /= im .or. size(tref, 2) /= levs .or. &
++          con_g <= 0.0_kind_phys .or. con_cp <= 0.0_kind_phys .or. con_hvap <= 0.0_kind_phys) then
++        errmsg = 'GFS_SCNV_generic_post_run ERROR: invalid inputs for water reconciliation'
++        errflg = 1
++        return
++      endif
+       
+       !ten_q(:,:,1) already has a value from the shallow convection scheme
+       if (tracers_total > 0) then
+@@ -88,6 +111,14 @@
+         endif   ! end if_ntiw
+       endif   ! end if_ntcw
+       
++      allocate(save_q(im,levs,ntrac), stat=alloc_stat)
++      if (alloc_stat /= 0) then
++        errmsg = 'GFS_SCNV_generic_post_run ERROR: allocation failure for water reconciliation'
++        errflg = 1
++        return
++      endif
++      save_q = gq0
++
+       case_SCNV_ten: select case (tend_opt_scnv)
+         case (1) !immediately apply tendencies
+                   !Current state = current state + dt*current tendency
+@@ -142,6 +173,134 @@
+           return
+       end select case_SCNV_ten
+ 
++      ! The SAMF column water budget does not close exactly. Scale the water vapor
++      ! of each column so that its water change plus the convective rain is zero,
++      ! and change the temperature by the matching latent heat. Tracer changes are
++      ! measured per unit dry air of the layer at entry to the physics step.
++      if (.not. (tend_opt_scnv == 1 .or. tend_opt_scnv == 3) .or. ntqv < 1 .or. ntqv > ntrac) then
++        errmsg = 'GFS_SCNV_generic_post_run ERROR: water reconciliation requires tendencies applied to the state and a valid ntqv'
++        errflg = 1
++        return
++      endif
++      if (any(tref <= 0.0_kind_phys) .or. any(q < 0.0_kind_phys) .or. any(q >= 1.0_kind_phys) .or. &
++          any(gq0(:,:,ntqv) >= 1.0_kind_phys) .or. any(save_q(:,:,ntqv) >= 1.0_kind_phys)) then
++        errmsg = 'GFS_SCNV_generic_post_run ERROR: invalid humidity or temperature for water reconciliation'
++        errflg = 1
++        return
++      endif
++      raw_reconciliation_residual_kg = 0.0_kind_phys
++      applied_reconciliation_kg = 0.0_kind_phys
++      correction_thermal_energy_j = 0.0_kind_phys
++      correction_latent_energy_j = 0.0_kind_phys
++      min_reconciled_qv = huge(1.0_kind_phys)
++      roundoff_floor_water_kg = 0.0_kind_phys
++      do i = 1, im
++        column_water_delta_kg = area(i) * 1000.0_kind_phys * frain * rain1(i)
++        column_qv_mass_kg = 0.0_kind_phys
++        do k = 1, levs
++          layer_mass = pressure_layer_mass(area(i), prsi(i,k), prsi(i,k+1), con_g)
++          column_water_delta_kg = column_water_delta_kg + &
++               dry_air_basis_water_delta(layer_mass, q(i,k), save_q, gq0, i, k, &
++                    ntqv, ntcw, ntiw, ntrw, ntsw, ntgl)
++          column_qv_mass_kg = column_qv_mass_kg + layer_mass * (1.0_kind_phys - q(i,k)) * &
++               max(gq0(i,k,ntqv), 0.0_kind_phys) / (1.0_kind_phys - gq0(i,k,ntqv))
++        enddo
++        raw_reconciliation_residual_kg = raw_reconciliation_residual_kg + column_water_delta_kg
++        reconciliation_tol = max(1.0_kind_phys, 5.0e-13_kind_phys * &
++             (abs(column_water_delta_kg) + area(i) * 1000.0_kind_phys * frain * rain1(i)))
++        if (column_qv_mass_kg <= 0.0_kind_phys) then
++          if (abs(column_water_delta_kg) > reconciliation_tol) then
++            errmsg = 'GFS_SCNV_generic_post_run ERROR: nonzero water residual in a column without water vapor'
++            errflg = 1
++            return
++          endif
++          reconciliation_fraction = 0.0_kind_phys
++        else
++          reconciliation_fraction = -column_water_delta_kg / column_qv_mass_kg
++        endif
++        if (abs(reconciliation_fraction) > 1.0e-2_kind_phys*delt/300.0_kind_phys .or. reconciliation_fraction < -1.0_kind_phys) then
++          write(errmsg,'(a,i0,a,es24.16)') &
++               'GFS_SCNV_generic_post_run ERROR: unsafe water reconciliation column=', i, &
++               ' relative_qv_correction=', reconciliation_fraction
++          errflg = 1
++          return
++        endif
++        reconciled_column_delta_kg = area(i) * 1000.0_kind_phys * frain * rain1(i)
++        do k = 1, levs
++          ! dry-air mass of the layer at entry to the physics step
++          layer_mass = pressure_layer_mass(area(i), prsi(i,k), prsi(i,k+1), con_g) * (1.0_kind_phys - q(i,k))
++          source_qv = gq0(i,k,ntqv)
++          requested_dry_qv_correction = reconciliation_fraction * max(source_qv, 0.0_kind_phys) / &
++               (1.0_kind_phys - source_qv)
++          requested_qv_correction = reconciliation_fraction * max(source_qv, 0.0_kind_phys) * &
++               (1.0_kind_phys - source_qv) / &
++               (1.0_kind_phys + reconciliation_fraction * max(source_qv, 0.0_kind_phys))
++          reconciled_qv = gq0(i,k,ntqv) + requested_qv_correction
++          ! a negative value within roundoff is set to zero below
++          qv_roundoff_tol = 64.0_kind_phys * epsilon(1.0_kind_phys) * &
++               max(1.0_kind_phys, abs(gq0(i,k,ntqv)), abs(requested_qv_correction))
++          if (reconciled_qv < -qv_roundoff_tol) then
++            write(errmsg,'(a,i0,a,i0,2(a,es24.16))') &
++                 'GFS_SCNV_generic_post_run ERROR: materially negative reconciled vapor column=', i, &
++                 ' level=', k, ' qv=', reconciled_qv, ' roundoff_tolerance=', qv_roundoff_tol
++            errflg = 1
++            return
++          endif
++          if (reconciled_qv < 0.0_kind_phys) then
++            reconciled_qv = 0.0_kind_phys
++          endif
++          dry_qv_correction = (reconciled_qv - source_qv) / &
++               ((1.0_kind_phys - reconciled_qv) * (1.0_kind_phys - source_qv))
++          latent_heat = con_hvap - con_rv * 273.16_kind_phys + &
++               (con_cp - con_rd) * (con_rv / con_rd) * (tref(i,k) - 273.16_kind_phys)
++          temperature_correction = -(1.0_kind_phys - q(i,k)) * &
++               (latent_heat * dry_qv_correction) / con_cp
++          if (reconciled_qv == 0.0_kind_phys .and. source_qv + requested_qv_correction < 0.0_kind_phys) then
++            roundoff_floor_water_kg = roundoff_floor_water_kg + &
++                 layer_mass * (dry_qv_correction - requested_dry_qv_correction)
++          endif
++          ! keep the mass of the other tracers per unit dry air unchanged
++          dry_basis_rescale = (1.0_kind_phys - reconciled_qv) / (1.0_kind_phys - source_qv)
++          do n = 1, ntrac
++            if (n /= ntqv .and. n /= ntke) gq0(i,k,n) = gq0(i,k,n) * dry_basis_rescale
++          enddo
++          gq0(i,k,ntqv) = reconciled_qv
++          gt0(i,k) = gt0(i,k) + temperature_correction
++          min_reconciled_qv = min(min_reconciled_qv, gq0(i,k,ntqv))
++          applied_reconciliation_kg = applied_reconciliation_kg + layer_mass * dry_qv_correction
++          reconciled_column_delta_kg = reconciled_column_delta_kg + &
++               dry_air_basis_water_delta(pressure_layer_mass(area(i), prsi(i,k), prsi(i,k+1), con_g), &
++                    q(i,k), save_q, gq0, i, k, ntqv, ntcw, ntiw, ntrw, ntsw, ntgl)
++          correction_thermal_energy_j = correction_thermal_energy_j + &
++               layer_mass * con_cp * temperature_correction / (1.0_kind_phys - q(i,k))
++          correction_latent_energy_j = correction_latent_energy_j + &
++               layer_mass * (latent_heat * dry_qv_correction)
++        enddo
++        if (abs(reconciled_column_delta_kg) > reconciliation_tol) then
++          write(errmsg,'(a,i0,a,es24.16)') &
++               'GFS_SCNV_generic_post_run ERROR: column water reconciliation failed column=', i, &
++               ' residual_kg=', reconciled_column_delta_kg
++          errflg = 1
++          return
++        endif
++      enddo
++      corrected_reconciliation_residual_kg = raw_reconciliation_residual_kg + applied_reconciliation_kg
++      correction_energy_residual_j = correction_thermal_energy_j + correction_latent_energy_j
++      reconciliation_tol = max(1.0_kind_phys, 5.0e-13_kind_phys * &
++           (abs(raw_reconciliation_residual_kg) + abs(applied_reconciliation_kg)))
++      energy_reconciliation_tol = max(1.0_kind_phys, 5.0e-13_kind_phys * &
++           (abs(correction_thermal_energy_j) + abs(correction_latent_energy_j)))
++      if (abs(corrected_reconciliation_residual_kg) > reconciliation_tol .or. &
++          abs(roundoff_floor_water_kg) > reconciliation_tol .or. &
++          abs(correction_energy_residual_j) > energy_reconciliation_tol .or. min_reconciled_qv < 0.0_kind_phys) then
++        write(errmsg,'(a,4(a,es24.16))') 'GFS_SCNV_generic_post_run ERROR: reconciliation failed', &
++             ' water_residual_kg=', corrected_reconciliation_residual_kg, &
++             ' roundoff_floor_water_kg=', roundoff_floor_water_kg, &
++             ' energy_residual_j=', correction_energy_residual_j, ' min_qv=', min_reconciled_qv
++        errflg = 1
++        return
++      endif
++
+       if (imfshalcnv==imfshalcnv_sas .or. imfshalcnv==imfshalcnv_samf) then
+         do i=1,im
+           rainc(i) = rainc(i) + frain * rain1(i)
+@@ -210,4 +369,59 @@
+ 
+       end subroutine GFS_SCNV_generic_post_run
+ 
++      pure real(kind=kind_phys) function container_water_value(values, i, k, ntqv, ntcw, ntiw, ntrw, ntsw, ntgl) result(total)
++        use machine, only : kind_phys
++        implicit none
++        real(kind=kind_phys), intent(in) :: values(:,:,:)
++        integer, intent(in) :: i, k, ntqv, ntcw, ntiw, ntrw, ntsw, ntgl
++        integer :: indices(6), n
++
++        indices = [ntqv, ntcw, ntiw, ntrw, ntsw, ntgl]
++        total = 0.0_kind_phys
++        do n = 1, size(indices)
++          if (indices(n) >= 1 .and. indices(n) <= size(values, 3)) then
++            total = total + values(i,k,indices(n))
++          endif
++        enddo
++      end function container_water_value
++
++      pure real(kind=kind_phys) function dry_air_basis_water_delta(layer_mass_before, entry_specific_qv, before_values, after_values, &
++                                                                        i, k, ntqv, ntcw, ntiw, ntrw, ntsw, ntgl) result(delta)
++        use machine, only : kind_phys
++        implicit none
++        real(kind=kind_phys), intent(in) :: layer_mass_before, entry_specific_qv
++        real(kind=kind_phys), intent(in) :: before_values(:,:,:), after_values(:,:,:)
++        integer, intent(in) :: i, k, ntqv, ntcw, ntiw, ntrw, ntsw, ntgl
++        real(kind=kind_phys) :: qv_before, qv_after, dry_mass, water_increment, water_change
++        integer :: indices(6), n
++
++        qv_before = before_values(i,k,ntqv)
++        qv_after = after_values(i,k,ntqv)
++        dry_mass = layer_mass_before * (1.0_kind_phys - entry_specific_qv)
++        indices = [ntqv, ntcw, ntiw, ntrw, ntsw, ntgl]
++        water_increment = 0.0_kind_phys
++        do n = 1, size(indices)
++          if (indices(n) >= 1 .and. indices(n) <= size(before_values, 3)) then
++            water_increment = water_increment + (after_values(i,k,indices(n)) - before_values(i,k,indices(n)))
++          endif
++        enddo
++        ! Subtract tracer increments before summation; absolute water totals lose small changes.
++        water_change = (water_increment * (1.0_kind_phys - qv_before) + &
++             container_water_value(before_values, i, k, ntqv, ntcw, ntiw, ntrw, ntsw, ntgl) * &
++             (qv_after - qv_before)) / ((1.0_kind_phys - qv_after) * (1.0_kind_phys - qv_before))
++        delta = dry_mass * water_change
++      end function dry_air_basis_water_delta
++
++      pure real(kind=kind_phys) function pressure_layer_mass(cell_area, pressure_a, pressure_b, con_g) result(layer_mass)
++        use machine, only : kind_phys
++        implicit none
++        real(kind=kind_phys), intent(in) :: cell_area, pressure_a, pressure_b, con_g
++
++        if (cell_area > 0.0_kind_phys .and. con_g > 0.0_kind_phys) then
++          layer_mass = cell_area * abs(pressure_a - pressure_b) / con_g
++        else
++          layer_mass = 0.0_kind_phys
++        endif
++      end function pressure_layer_mass
++
+       end module GFS_SCNV_generic_post
+diff --git a/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_SCNV_generic_post.meta b/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_SCNV_generic_post.meta
+index 9ef5cde..905888b 100644
+--- a/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_SCNV_generic_post.meta
++++ b/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_SCNV_generic_post.meta
+@@ -94,6 +94,54 @@
+   type = real
+   kind = kind_phys
+   intent = in
++[con_g]
++  standard_name = gravitational_acceleration
++  long_name = gravitational acceleration
++  units = m s-2
++  dimensions = ()
++  type = real
++  kind = kind_phys
++  intent = in
++[con_cp]
++  standard_name = specific_heat_of_dry_air_at_constant_pressure
++  long_name = specific heat of dry air at constant pressure
++  units = J kg-1 K-1
++  dimensions = ()
++  type = real
++  kind = kind_phys
++  intent = in
++[area]
++  standard_name = cell_area
++  long_name = area of the grid cell
++  units = m2
++  dimensions = (horizontal_loop_extent)
++  type = real
++  kind = kind_phys
++  intent = in
++[prsi]
++  standard_name = air_pressure_at_interface
++  long_name = pressure at layer interface
++  units = Pa
++  dimensions = (horizontal_loop_extent, vertical_interface_dimension)
++  type = real
++  kind = kind_phys
++  intent = in
++[q]
++  standard_name = physics_timestep_initial_specific_humidity
++  long_name = specific humidity at entry to the physics step
++  units = kg kg-1
++  dimensions = (horizontal_loop_extent,vertical_layer_dimension)
++  type = real
++  kind = kind_phys
++  intent = in
++[tref]
++  standard_name = physics_timestep_initial_air_temperature
++  long_name = air temperature at entry to the physics step
++  units = K
++  dimensions = (horizontal_loop_extent,vertical_layer_dimension)
++  type = real
++  kind = kind_phys
++  intent = in
+ [ten_t]
+   standard_name = tendency_of_air_temperature
+   long_name = tendency of air temperature calculated by one physics scheme
+@@ -476,6 +524,13 @@
+   dimensions = ()
+   type = integer
+   intent = in
++[ntke]
++  standard_name = index_of_turbulent_kinetic_energy_in_tracer_concentration_array
++  long_name = tracer index for turbulent kinetic energy
++  units = index
++  dimensions = ()
++  type = integer
++  intent = in
+ [ntrac]
+   standard_name = number_of_tracers
+   long_name = number of tracers
+diff --git a/physics/MP/TEMPO/mp_tempo.F90 b/physics/MP/TEMPO/mp_tempo.F90
+index f57e3ce..207e8aa 100644
+--- a/physics/MP/TEMPO/mp_tempo.F90
++++ b/physics/MP/TEMPO/mp_tempo.F90
+@@ -247,10 +247,10 @@ module mp_tempo
+ !>\section gen_tempo TEMPO MP General Algorithm
+       subroutine mp_tempo_run(ncol, nlev, &
+         convert_dry_rho, dtp, dt_inner, &
+-        spechum, qc, qr, qi, qs, qg, ni, nr, &
++        spechum, spechum_entry, qc, qr, qi, qs, qg, ni, nr, &
+         nc, nwfa, nifa, nwfa2d, nifa2d, ng, volg, &
+         con_g, first_time_step, &
+-        tgrs, prsl, phii, omega, &
++        tgrs, tgrs_entry, prsl, phii, omega, &
+         is_aerosol_aware, is_hail_aware, &
+         prcp, rain, graupel, ice, snow, sr, refl_10cm, &
+         do_radar_ref, &
+@@ -269,6 +269,7 @@ module mp_tempo
+          real(kind_phys),           intent(in   ) :: con_g
+          ! Hydrometeors
+          real(kind_phys),           intent(in) :: spechum(:,:)
++         real(kind_phys),           intent(in) :: spechum_entry(:,:)
+          real(kind_phys),           intent(in) :: qc(:,:)
+          real(kind_phys),           intent(in) :: qr(:,:)
+          real(kind_phys),           intent(in) :: qi(:,:)
+@@ -296,6 +297,7 @@ module mp_tempo
+          real(kind_phys),           intent(inout) :: refl_10cm(:,:)         
+          ! State variables and timestep information
+          real(kind_phys),           intent(in   ) :: tgrs(:,:)
++         real(kind_phys),           intent(in   ) :: tgrs_entry(:,:)
+          real(kind_phys),           intent(in   ) :: prsl(:,:)
+          real(kind_phys),           intent(in   ) :: phii(:,:)
+          real(kind_phys),           intent(in   ) :: omega(:,:)
+@@ -497,6 +499,8 @@ module mp_tempo
+             
+             call tempo_run(tempo_cfgs=tempo_cfgs, &
+                  dt=dt, itimestep=itimestep , &
++                 terminal_heat_mass_scale=1.0_kind_phys/(1.0_kind_phys-spechum_entry), &
++                 phase_heat_reference_temperature=tgrs_entry, &
+                  qv=qv, qc=new_qc, qr=new_qr, qi=new_qi, qs=new_qs, qg=new_qg, ni=new_ni, nr=new_nr, &
+                  nc=new_nc, nwfa=new_nwfa, nifa=new_nifa, &
+                  ng=new_ng, qb=new_volg, &
+diff --git a/physics/MP/TEMPO/mp_tempo.meta b/physics/MP/TEMPO/mp_tempo.meta
+index fd2b27f..e3494d7 100644
+--- a/physics/MP/TEMPO/mp_tempo.meta
++++ b/physics/MP/TEMPO/mp_tempo.meta
+@@ -326,6 +326,14 @@
+   type = real
+   kind = kind_phys
+   intent = in
++[spechum_entry]
++  standard_name = physics_timestep_initial_specific_humidity
++  long_name = water vapor specific humidity
++  units = kg kg-1
++  dimensions = (horizontal_loop_extent,vertical_layer_dimension)
++  type = real
++  kind = kind_phys
++  intent = in
+ [qc]
+   standard_name = cloud_liquid_water_mixing_ratio
+   long_name = cloud water mixing ratio wrt dry+vapor (no condensates)
+@@ -468,6 +476,14 @@
+   type = real
+   kind = kind_phys
+   intent = in
++[tgrs_entry]
++  standard_name = physics_timestep_initial_air_temperature
++  long_name = model layer mean temperature
++  units = K
++  dimensions = (horizontal_loop_extent,vertical_layer_dimension)
++  type = real
++  kind = kind_phys
++  intent = in
+ [prsl]
+   standard_name = air_pressure
+   long_name = mean layer pressure
+diff --git a/physics/PBL/SATMEDMF/satmedmfvdifq.F b/physics/PBL/SATMEDMF/satmedmfvdifq.F
+index 0eff654..cc6902b 100644
+--- a/physics/PBL/SATMEDMF/satmedmfvdifq.F
++++ b/physics/PBL/SATMEDMF/satmedmfvdifq.F
+@@ -415,6 +415,7 @@
+ ! Initialize CCPP error handling variables
+       errmsg = ''
+       errflg = 0
++      rtg(:,:,:) = 0.
+ 
+ !> ## Compute preliminary variables from input arguments
+       dt2  = delt
+diff --git a/physics/SFC_Models/Land/Noahmp/module_sf_noahmp_glacier.F90 b/physics/SFC_Models/Land/Noahmp/module_sf_noahmp_glacier.F90
+index 3b79900..ee84ef0 100644
+--- a/physics/SFC_Models/Land/Noahmp/module_sf_noahmp_glacier.F90
++++ b/physics/SFC_Models/Land/Noahmp/module_sf_noahmp_glacier.F90
+@@ -3409,6 +3409,15 @@ end if   ! opt_gla == 1
+ 
+    qsnbot = qout / dt           ! mm/s
+ 
++   ! The layer updates above change the layer masses directly; keep the
++   ! total snow water equivalent consistent with them.
++   if (isnow < 0) then
++      sneqv = 0.0_kind_phys
++      do j = isnow + 1, 0
++         sneqv = sneqv + snice(j) + snliq(j)
++      end do
++   end if
++
+   end subroutine snowh2o_glacier
+ ! ********************* end of water subroutines ******************************************
+ ! ==================================================================================================
+diff --git a/physics/SFC_Models/Land/Noahmp/module_sf_noahmplsm.F90 b/physics/SFC_Models/Land/Noahmp/module_sf_noahmplsm.F90
+index b82a541..5d357ac 100644
+--- a/physics/SFC_Models/Land/Noahmp/module_sf_noahmplsm.F90
++++ b/physics/SFC_Models/Land/Noahmp/module_sf_noahmplsm.F90
+@@ -8317,6 +8317,7 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+   real (kind=kind_phys), parameter :: a = 4.0
+ ! ----------------------------------------------------------------------
+     runsrf = 0.0
++    runsub = 0.0
+     pddum  = 0.0
+     rsat   = 0.0
+ 
+diff --git a/physics/SFC_Models/Land/Noahmp/noahmpdrv.F90 b/physics/SFC_Models/Land/Noahmp/noahmpdrv.F90
+index 5506fc3..212bfec 100644
+--- a/physics/SFC_Models/Land/Noahmp/noahmpdrv.F90
++++ b/physics/SFC_Models/Land/Noahmp/noahmpdrv.F90
+@@ -1485,7 +1485,7 @@ end subroutine noahmpdrv_timestep_init
+ 
+       else    ! MYNN - note the GFS option is the same as sfcdif3; so removed.
+ 
+-             qfx = evap(i) / con_hvap         ! use flux from output
++             qfx = ecan(i) + etran(i) + edir(i)
+ 
+            call sfcdif4(i_location  ,j_location  ,uwind_forcing ,vwind_forcing ,           &
+                         temperature_forcing, air_pressure_forcing ,air_pressure_surface  , &
+@@ -1523,7 +1523,9 @@ end subroutine noahmpdrv_timestep_init
+ !  --- change units for output
+ !
+       hflx(i) = hflx(i) / density / con_cp
+-      evap(i) = evap(i) / density / con_hvap
++!     Use the water flux itself; dividing the latent heat flux by con_hvap
++!     is wrong where part of it is sublimation.
++      evap(i) = (ecan(i) + etran(i) + edir(i)) / density
+ 
+ !
+ !  --- calculate potential evaporation using noah code

@@ -1,0 +1,2805 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Xiaoxu Tian <ianicweather@gmail.com>
+Date: Mon, 30 Nov 2026 21:24:33 -0500
+Subject: [PATCH 2/2] Couple CCPP physics to MPAS once per dynamics step
+
+- One physics call for each MPAS step. The physics change of potential
+  temperature and wind enters the next dynamics step as a forcing in the
+  Runge-Kutta integration; microphysics heating enters as a diabatic
+  tendency.
+- MPAS to CCPP: geopotential, omega, moist layer pressures from the MPAS
+  layer mass, and tracers on the dry-plus-vapour basis (negatives set to zero).
+- CCPP to MPAS: tracers back per phase, and heat applied as internal energy
+  (cp to cv with the moist gas constant), then exner, theta_m and the
+  perturbation pressure rebuilt; wind increments projected to the edges.
+- Cold start of the CCPP surface from the analysed fields (fractions, albedo,
+  roughness, snow, Noah-MP state with frozen-soil liquid, glacier points) and
+  of the orographic drag fields.
+- Time: keep jdat, fhour, kdt and the first-step flag in step with the clock;
+  McICA seeds from global cell IDs.
+- Refresh the MPAS diagnostics before each step; stop if dt_atmos differs
+  from config_dt.
+---
+ mpas/atmos_coupling.F90        | 1469 ++++++++++++++++++++++++++++++--
+ mpas/atmos_model.F90           |  383 ++++++++-
+ mpas/module_fcst_grid_comp.F90 |    9 +-
+ mpas/ufs_mpas_subdriver.F90    |  270 +++++-
+ 4 files changed, 2001 insertions(+), 130 deletions(-)
+
+diff --git a/mpas/atmos_coupling.F90 b/mpas/atmos_coupling.F90
+index 05665e7..f07aa33 100644
+--- a/mpas/atmos_coupling.F90
++++ b/mpas/atmos_coupling.F90
+@@ -5,16 +5,23 @@
+ ! ###########################################################################################
+ module atmos_coupling_mod
+   use mpas_kind_types, only : mpas_kind => RKIND
+-  use ufs_mpas_io,     only : domain_ptr
++  use ufs_mpas_io,     only : domain_ptr, dyn_mpas_exchange_halo
+   
+   implicit none
+   public :: MPAS_statein_type
+   public :: MPAS_stateout_type
+   public :: ufs_mpas_to_physics
++  public :: ufs_sfcprop_to_mpas
++  public :: ufs_physics_forcing_save
++  public :: ufs_physics_forcing_apply
++  public :: ufs_microphysics_diabatic_save
++  public :: ufs_microphysics_diabatic_apply
+   public :: ufs_microphysics_to_mpas
+   public :: ufs_mpas_to_microphysics
++  public :: ufs_statein_to_stateout
+   public :: ufs_mpas_grid_to_physics
+ 
++
+   !> #######################################################################################
+   !> MPAS_statein_type
+   !> Fields needed by the MPAS dynamical core for forward integration.
+@@ -35,6 +42,7 @@ module atmos_coupling_mod
+      real(mpas_kind), pointer :: zgrid(:,:)       ! Geometric height [m]  at layer interfaces (nlev+1,ncol)
+      real(mpas_kind), pointer :: zz(:,:)          ! Vertical coordinate metric [1] at layer
+                                                   ! midpoints (nlev,ncol)
++     real(mpas_kind), pointer :: rdzw(:)          ! Reciprocal native coordinate-layer thickness (nlev)
+      real(mpas_kind), pointer :: fzm(:)           ! Interp weight from k layer midpoint to k
+                                                   ! layer interface [1] (nlev)
+      real(mpas_kind), pointer :: fzp(:)           ! Interp weight from k-1 layer midpoint to k
+@@ -109,6 +117,7 @@ module atmos_coupling_mod
+      real(mpas_kind), pointer :: zgrid(:,:)       ! Geometric height [m]  at layer interfaces (nlev+1,ncol)
+      real(mpas_kind), pointer :: zz(:,:)          ! Vertical coordinate metric [1] at layer
+                                                   ! midpoints (nlev,ncol)
++     real(mpas_kind), pointer :: rdzw(:)          ! Reciprocal native coordinate-layer thickness (nlev)
+      real(mpas_kind), pointer :: fzm(:)           ! Interp weight from k layer midpoint to k
+                                                   ! layer interface [1] (nlev)
+      real(mpas_kind), pointer :: fzp(:)           ! Interp weight from k-1 layer midpoint to k
+@@ -136,6 +145,7 @@ module atmos_coupling_mod
+      real(mpas_kind), pointer :: pintdry(:,:)     ! Dry hydrostatic pressure [Pa]
+                                                   ! at layer interfaces            (nlev+1,ncol)
+      real(mpas_kind), pointer :: pmid(:,:)        ! Pressure at layer midpoints      (nlev,ncol)
++     real(mpas_kind), pointer :: pint(:,:)        ! Moist-air hydrostatic pressure   (nlev+1,ncol)
+      real(mpas_kind), pointer :: vorticity(:,:)   ! Relative vertical vorticity [s^-1]
+                                                   !                                  (nlev,nvtx)
+      real(mpas_kind), pointer :: divergence(:,:)  ! Horizontal velocity divergence [s^-1]
+@@ -147,7 +157,757 @@ module atmos_coupling_mod
+ 
+   end type MPAS_stateout_type
+   
++  ! The state at the start of the physics commit, between ufs_physics_forcing_save and _apply.
++  real(mpas_kind), allocatable, save :: entry_theta_m(:,:), entry_u(:,:), entry_ru(:,:), entry_theta(:,:)
++  real(mpas_kind), allocatable, save :: entry_exner(:,:), entry_pressure_p(:,:), entry_rtheta_p(:,:)
++  real(mpas_kind), allocatable, save :: entry_ux(:,:), entry_uy(:,:), entry_surface_pressure(:)
++  ! theta_m at the start of the microphysics commit, between ufs_microphysics_diabatic_save and _apply.
++  real(mpas_kind), allocatable, save :: microphysics_entry_theta_m(:,:)
++
+ contains
++
++  function clamp_surface_fraction(value) result(fraction)
++    real(mpas_kind), intent(in) :: value
++    real(mpas_kind) :: fraction
++
++    if (value > 1.0_mpas_kind) then
++       fraction = max(0.0_mpas_kind, min(1.0_mpas_kind, 0.01_mpas_kind * value))
++    else
++       fraction = max(0.0_mpas_kind, min(1.0_mpas_kind, value))
++    endif
++  end function clamp_surface_fraction
++
++  function mpas_qv_dry_to_ccpp_specific(qv_dry) result(qv_specific)
++    real(mpas_kind), intent(in) :: qv_dry
++    real(mpas_kind) :: qv_specific
++
++    qv_specific = qv_dry / (1.0_mpas_kind + qv_dry)
++  end function mpas_qv_dry_to_ccpp_specific
++
++  function ccpp_qv_specific_to_mpas_dry(qv_specific) result(qv_dry)
++    real(mpas_kind), intent(in) :: qv_specific
++    real(mpas_kind) :: qv_dry
++
++    qv_dry = qv_specific / (1.0_mpas_kind - qv_specific)
++  end function ccpp_qv_specific_to_mpas_dry
++
++  function mpas_dry_ratio_to_ccpp_dry_plus_vapor(tracer_dry, qv_dry) result(tracer_dry_plus_vapor)
++    real(mpas_kind), intent(in) :: tracer_dry
++    real(mpas_kind), intent(in) :: qv_dry
++    real(mpas_kind) :: tracer_dry_plus_vapor
++
++    tracer_dry_plus_vapor = tracer_dry / (1.0_mpas_kind + max(qv_dry, 0.0_mpas_kind))
++  end function mpas_dry_ratio_to_ccpp_dry_plus_vapor
++
++  function ccpp_dry_plus_vapor_to_mpas_dry(tracer_dry_plus_vapor, qv_specific) result(tracer_dry)
++    real(mpas_kind), intent(in) :: tracer_dry_plus_vapor
++    real(mpas_kind), intent(in) :: qv_specific
++    real(mpas_kind) :: tracer_dry
++
++    tracer_dry = tracer_dry_plus_vapor / max(1.0e-12_mpas_kind, 1.0_mpas_kind - qv_specific)
++  end function ccpp_dry_plus_vapor_to_mpas_dry
++
++  function bounded_surface_temperature(value, fallback) result(temperature)
++    use, intrinsic :: ieee_arithmetic, only : ieee_is_finite
++    real(mpas_kind), intent(in) :: value
++    real(mpas_kind), intent(in) :: fallback
++    real(mpas_kind) :: temperature
++
++    temperature = value
++    if (.not. ieee_is_finite(temperature) .or. abs(temperature) > 1.0e30_mpas_kind .or. &
++         temperature < 150.0_mpas_kind .or. &
++         temperature > 380.0_mpas_kind) temperature = fallback
++    if (.not. ieee_is_finite(temperature) .or. abs(temperature) > 1.0e30_mpas_kind .or. &
++         temperature < 150.0_mpas_kind .or. &
++         temperature > 380.0_mpas_kind) temperature = 273.15_mpas_kind
++  end function bounded_surface_temperature
++
++  subroutine ufs_mpas_surface_to_sfcprop(surface_state, physics_state, sfc_pool, nCellsSolve, initialize_noahmp_liquid)
++    use, intrinsic :: ieee_arithmetic, only : ieee_is_finite
++    use CCPP_data,          only : UFSATM_control => GFS_control, GFS_Radtend
++    use GFS_typedefs,       only : GFS_statein_type, GFS_sfcprop_type
++    use mpas_derived_types, only : mpas_pool_type, MPAS_LOG_CRIT
++    use mpas_log,           only : mpas_log_write
++    use mpas_pool_routines, only : mpas_pool_get_array
++    use mpas_kind_types,    only : RKIND
++    use noahmp_tables,      only : bexp_table, smcmax_table, psisat_table
++    use physcons,           only : con_g, con_hfus, con_pi, con_t0c
++
++    type(GFS_sfcprop_type), intent(inout) :: surface_state
++    type(GFS_statein_type), intent(in) :: physics_state
++    type(mpas_pool_type), pointer, intent(in) :: sfc_pool
++    integer, intent(in) :: nCellsSolve
++    logical, intent(in) :: initialize_noahmp_liquid
++
++    integer, dimension(:), pointer :: isltyp, ivgtyp, landmask
++    real(kind=RKIND), dimension(:), pointer :: sfc_albbck, skintemp, snow, snowc, snowh
++    real(kind=RKIND), dimension(:), pointer :: sst, ter, tmn, vegfra, seaice, xice
++    real(kind=RKIND), dimension(:), pointer :: shdmin_mpas, shdmax_mpas, snoalb_mpas
++    real(kind=RKIND), dimension(:), pointer :: znt_mpas, z0_mpas
++    real(kind=RKIND), dimension(:), pointer :: alvsf_mpas, alnsf_mpas, alvwf_mpas, alnwf_mpas
++    real(kind=RKIND), dimension(:), pointer :: canwat_mpas, f10m_mpas, ffhh_mpas, ffmm_mpas
++    real(kind=RKIND), dimension(:), pointer :: ust_mpas, hice_mpas, q2_mpas, t2m_mpas, tg3_mpas, tisfc_mpas
++    real(kind=RKIND), dimension(:), pointer :: var2d, con, oa1, oa2, oa3, oa4, ol1, ol2, ol3, ol4
++    real(kind=RKIND), dimension(:), pointer :: gwd_theta, gwd_gamma, gwd_sigma, gwd_elvmax
++    real(kind=RKIND), dimension(:), pointer :: var2dss, conss, oa1ss, oa2ss, oa3ss, oa4ss
++    real(kind=RKIND), dimension(:), pointer :: ol1ss, ol2ss, ol3ss, ol4ss
++    real(kind=RKIND), dimension(:,:), pointer :: sh2o_mpas, smois_mpas, tslb_mpas
++    real(kind=RKIND), dimension(:,:), pointer :: greenfrac_mpas, albedo12m_mpas
++    integer :: iCol, iCat, iSoil, month_index, soil_layers, soil_type
++    integer :: iSnow, snow_layer
++    real(kind=RKIND) :: air_t_lowest, skin_t, land_fraction, ocean_fraction, ice_fraction
++    real(kind=RKIND) :: snow_fraction, albedo_fraction, greenness_fraction
++    real(kind=RKIND) :: snow_water, snow_depth_mm, roughness_cm, qv_lowest
++    real(kind=RKIND) :: lai_estimate, sai_estimate, canopy_carbon, sst_local
++    real(kind=RKIND) :: snow_depth_m, cumulative_depth
++    real(kind=RKIND) :: snow_layer_ice, snow_temperature
++    real(kind=RKIND) :: noahmp_smc, noahmp_sh2o, noahmp_fk, noahmp_bexp, noahmp_smcmax, noahmp_psisat
++    real(kind=RKIND), dimension(-2:0) :: dz_snow
++    logical :: initialize_noahmp_glacier
++    character(len=512) :: message
++
++    call mpas_pool_get_array(sfc_pool, 'isltyp',     isltyp, 1)
++    call mpas_pool_get_array(sfc_pool, 'ivgtyp',     ivgtyp, 1)
++    call mpas_pool_get_array(sfc_pool, 'landmask',   landmask, 1)
++    call mpas_pool_get_array(sfc_pool, 'sfc_albbck', sfc_albbck, 1)
++    call mpas_pool_get_array(sfc_pool, 'skintemp',   skintemp, 1)
++    call mpas_pool_get_array(sfc_pool, 'snow',       snow, 1)
++    call mpas_pool_get_array(sfc_pool, 'snowc',      snowc, 1)
++    call mpas_pool_get_array(sfc_pool, 'snowh',      snowh, 1)
++    call mpas_pool_get_array(sfc_pool, 'sst',        sst, 1)
++    call mpas_pool_get_array(sfc_pool, 'ter',        ter, 1)
++    call mpas_pool_get_array(sfc_pool, 'tmn',        tmn, 1)
++    call mpas_pool_get_array(sfc_pool, 'vegfra',     vegfra, 1)
++    call mpas_pool_get_array(sfc_pool, 'seaice',     seaice, 1)
++    call mpas_pool_get_array(sfc_pool, 'xice',       xice, 1)
++    call mpas_pool_get_array(sfc_pool, 'shdmin',     shdmin_mpas, 1)
++    call mpas_pool_get_array(sfc_pool, 'shdmax',     shdmax_mpas, 1)
++    call mpas_pool_get_array(sfc_pool, 'snoalb',     snoalb_mpas, 1)
++    call mpas_pool_get_array(sfc_pool, 'ufs_sfc_znt',   znt_mpas, 1)
++    call mpas_pool_get_array(sfc_pool, 'ufs_sfc_z0',    z0_mpas, 1)
++    call mpas_pool_get_array(sfc_pool, 'ufs_sfc_alvsf', alvsf_mpas, 1)
++    call mpas_pool_get_array(sfc_pool, 'ufs_sfc_alnsf', alnsf_mpas, 1)
++    call mpas_pool_get_array(sfc_pool, 'ufs_sfc_alvwf', alvwf_mpas, 1)
++    call mpas_pool_get_array(sfc_pool, 'ufs_sfc_alnwf', alnwf_mpas, 1)
++    call mpas_pool_get_array(sfc_pool, 'ufs_sfc_canwat', canwat_mpas, 1)
++    call mpas_pool_get_array(sfc_pool, 'ufs_sfc_f10m',  f10m_mpas, 1)
++    call mpas_pool_get_array(sfc_pool, 'ufs_sfc_ffhh',  ffhh_mpas, 1)
++    call mpas_pool_get_array(sfc_pool, 'ufs_sfc_ffmm',  ffmm_mpas, 1)
++    call mpas_pool_get_array(sfc_pool, 'ufs_sfc_ust',   ust_mpas, 1)
++    call mpas_pool_get_array(sfc_pool, 'ufs_sfc_hice',  hice_mpas, 1)
++    call mpas_pool_get_array(sfc_pool, 'ufs_sfc_q2',    q2_mpas, 1)
++    call mpas_pool_get_array(sfc_pool, 'ufs_sfc_t2m',   t2m_mpas, 1)
++    call mpas_pool_get_array(sfc_pool, 'ufs_sfc_tg3',   tg3_mpas, 1)
++    call mpas_pool_get_array(sfc_pool, 'ufs_sfc_tisfc', tisfc_mpas, 1)
++    call mpas_pool_get_array(sfc_pool, 'greenfrac',  greenfrac_mpas, 1)
++    call mpas_pool_get_array(sfc_pool, 'albedo12m',  albedo12m_mpas, 1)
++    call mpas_pool_get_array(sfc_pool, 'sh2o',       sh2o_mpas, 1)
++    call mpas_pool_get_array(sfc_pool, 'smois',      smois_mpas, 1)
++    call mpas_pool_get_array(sfc_pool, 'tslb',       tslb_mpas, 1)
++    call mpas_pool_get_array(sfc_pool, 'var2d',      var2d, 1)
++    call mpas_pool_get_array(sfc_pool, 'con',        con, 1)
++    call mpas_pool_get_array(sfc_pool, 'oa1',        oa1, 1)
++    call mpas_pool_get_array(sfc_pool, 'oa2',        oa2, 1)
++    call mpas_pool_get_array(sfc_pool, 'oa3',        oa3, 1)
++    call mpas_pool_get_array(sfc_pool, 'oa4',        oa4, 1)
++    call mpas_pool_get_array(sfc_pool, 'ol1',        ol1, 1)
++    call mpas_pool_get_array(sfc_pool, 'ol2',        ol2, 1)
++    call mpas_pool_get_array(sfc_pool, 'ol3',        ol3, 1)
++    call mpas_pool_get_array(sfc_pool, 'ol4',        ol4, 1)
++    call mpas_pool_get_array(sfc_pool, 'gwd_theta',  gwd_theta, 1)
++    call mpas_pool_get_array(sfc_pool, 'gwd_gamma',  gwd_gamma, 1)
++    call mpas_pool_get_array(sfc_pool, 'gwd_sigma',  gwd_sigma, 1)
++    call mpas_pool_get_array(sfc_pool, 'gwd_elvmax', gwd_elvmax, 1)
++    call mpas_pool_get_array(sfc_pool, 'var2dss',    var2dss, 1)
++    call mpas_pool_get_array(sfc_pool, 'conss',      conss, 1)
++    call mpas_pool_get_array(sfc_pool, 'oa1ss',      oa1ss, 1)
++    call mpas_pool_get_array(sfc_pool, 'oa2ss',      oa2ss, 1)
++    call mpas_pool_get_array(sfc_pool, 'oa3ss',      oa3ss, 1)
++    call mpas_pool_get_array(sfc_pool, 'oa4ss',      oa4ss, 1)
++    call mpas_pool_get_array(sfc_pool, 'ol1ss',      ol1ss, 1)
++    call mpas_pool_get_array(sfc_pool, 'ol2ss',      ol2ss, 1)
++    call mpas_pool_get_array(sfc_pool, 'ol3ss',      ol3ss, 1)
++    call mpas_pool_get_array(sfc_pool, 'ol4ss',      ol4ss, 1)
++
++    month_index = UFSATM_control % jdat(2)
++    if (month_index < 1 .or. month_index > 12) month_index = UFSATM_control % imn
++    if (month_index < 1 .or. month_index > 12) month_index = 1
++
++    do iCol = 1, nCellsSolve
++       air_t_lowest = physics_state % tgrs(iCol,1)
++       skin_t = bounded_surface_temperature(skintemp(iCol), air_t_lowest)
++       sst_local = bounded_surface_temperature(sst(iCol), skin_t)
++
++       if (UFSATM_control % ntqv > 0 .and. UFSATM_control % ntqv <= size(physics_state % qgrs, 3)) then
++          qv_lowest = max(0.0_RKIND, min(0.08_RKIND, physics_state % qgrs(iCol,1,UFSATM_control % ntqv)))
++       else
++          qv_lowest = 0.0_RKIND
++       endif
++
++       ice_fraction = clamp_surface_fraction(max(seaice(iCol), xice(iCol)))
++       if (landmask(iCol) == 1 .and. ice_fraction < 0.5_RKIND) then
++          land_fraction = 1.0_RKIND
++       else
++          land_fraction = 0.0_RKIND
++       endif
++       ocean_fraction = max(0.0_RKIND, 1.0_RKIND - land_fraction)
++       snow_fraction = clamp_surface_fraction(snowc(iCol))
++
++       if (size(albedo12m_mpas, 1) >= nCellsSolve .and. size(albedo12m_mpas, 2) >= month_index) then
++          albedo_fraction = clamp_surface_fraction(albedo12m_mpas(iCol,month_index))
++       else if (size(albedo12m_mpas, 2) >= nCellsSolve .and. size(albedo12m_mpas, 1) >= month_index) then
++          albedo_fraction = clamp_surface_fraction(albedo12m_mpas(month_index,iCol))
++       else
++          albedo_fraction = clamp_surface_fraction(sfc_albbck(iCol))
++       endif
++
++       if (size(greenfrac_mpas, 1) >= nCellsSolve .and. size(greenfrac_mpas, 2) >= month_index) then
++          greenness_fraction = clamp_surface_fraction(greenfrac_mpas(iCol,month_index))
++       else if (size(greenfrac_mpas, 2) >= nCellsSolve .and. size(greenfrac_mpas, 1) >= month_index) then
++          greenness_fraction = clamp_surface_fraction(greenfrac_mpas(month_index,iCol))
++       else
++          greenness_fraction = clamp_surface_fraction(vegfra(iCol))
++       endif
++       lai_estimate = max(0.05_RKIND, 6.0_RKIND * greenness_fraction)
++       sai_estimate = max(0.05_RKIND, 0.10_RKIND * lai_estimate)
++       canopy_carbon = 100.0_RKIND * lai_estimate
++       snow_water = max(0.0_RKIND, snow(iCol))
++       ! MPAS static/init snowh is in meters. NoahMP's snwdph/snodl inputs are millimeters.
++       snow_depth_mm = 1000.0_RKIND * max(0.0_RKIND, snowh(iCol))
++       if (snow_water > 0.0_RKIND .and. snow_depth_mm == 0.0_RKIND) snow_depth_mm = 10.0_RKIND * snow_water
++       snow_depth_m = 0.001_RKIND * snow_depth_mm
++
++       ! Initialize glacier points as the FV3/NoahMP cold start does. Otherwise
++       ! NoahMP replaces the soil and snow state with its glacier state in the
++       ! first physics step, which is a large spurious change in water storage.
++       initialize_noahmp_glacier = initialize_noahmp_liquid .and. &
++            land_fraction >= 0.5_RKIND .and. ivgtyp(iCol) == 15
++       if (initialize_noahmp_glacier) then
++          snow_water = 600.0_RKIND
++          snow_depth_mm = 2000.0_RKIND
++          snow_depth_m = 2.0_RKIND
++       endif
++
++       dz_snow(:) = 0.0_RKIND
++       if (snow_depth_m < 0.025_RKIND) then
++          iSnow = 1
++       else if (snow_depth_m <= 0.05_RKIND) then
++          iSnow = 0
++          dz_snow(0) = snow_depth_m
++       else if (snow_depth_m <= 0.10_RKIND) then
++          iSnow = -1
++          dz_snow(-1) = 0.5_RKIND * snow_depth_m
++          dz_snow(0) = 0.5_RKIND * snow_depth_m
++       else if (snow_depth_m <= 0.25_RKIND) then
++          iSnow = -1
++          dz_snow(-1) = 0.05_RKIND
++          dz_snow(0) = snow_depth_m - 0.05_RKIND
++       else if (snow_depth_m <= 0.45_RKIND) then
++          iSnow = -2
++          dz_snow(-2) = 0.05_RKIND
++          dz_snow(-1) = 0.5_RKIND * (snow_depth_m - 0.05_RKIND)
++          dz_snow(0) = 0.5_RKIND * (snow_depth_m - 0.05_RKIND)
++       else
++          iSnow = -2
++          dz_snow(-2) = 0.05_RKIND
++          dz_snow(-1) = 0.20_RKIND
++          dz_snow(0) = snow_depth_m - 0.25_RKIND
++       endif
++
++       if (.not. ieee_is_finite(znt_mpas(iCol)) .or. znt_mpas(iCol) <= 0.0_RKIND) then
++          call mpas_log_write('ufs_mpas_surface_to_sfcprop ERROR: analyzed znt must be finite and positive', &
++               messageType=MPAS_LOG_CRIT)
++       endif
++       ! MPAS znt/z0 and GFS sfcanl sfcr are meters; GFS_sfcprop zorl is centimeters.
++       roughness_cm = 100.0_RKIND * znt_mpas(iCol)
++
++       if (associated(surface_state % slmsk)) then
++          if (ice_fraction >= 0.5_RKIND .and. land_fraction < 0.5_RKIND) then
++             surface_state % slmsk(iCol) = 2.0_RKIND
++          else
++             surface_state % slmsk(iCol) = land_fraction
++          endif
++       endif
++       if (associated(surface_state % landfrac))  surface_state % landfrac(iCol)  = land_fraction
++       if (associated(surface_state % oceanfrac)) surface_state % oceanfrac(iCol) = ocean_fraction
++       if (associated(surface_state % lakefrac))  surface_state % lakefrac(iCol)  = 0.0_RKIND
++       if (associated(surface_state % lakedepth)) surface_state % lakedepth(iCol) = 0.0_RKIND
++       if (associated(surface_state % use_lake_model)) surface_state % use_lake_model(iCol) = 0
++       if (associated(surface_state % lake_t2m))  surface_state % lake_t2m(iCol)  = air_t_lowest
++       if (associated(surface_state % lake_q2m))  surface_state % lake_q2m(iCol)  = qv_lowest
++
++       if (associated(surface_state % tsfc))  surface_state % tsfc(iCol)  = skin_t
++       if (associated(surface_state % tsfcl)) surface_state % tsfcl(iCol) = skin_t
++       if (associated(surface_state % tsfco)) surface_state % tsfco(iCol) = sst_local
++       if (associated(surface_state % usfco)) surface_state % usfco(iCol) = 0.0_RKIND
++       if (associated(surface_state % vsfco)) surface_state % vsfco(iCol) = 0.0_RKIND
++       if (associated(surface_state % tisfc)) surface_state % tisfc(iCol) = &
++            bounded_surface_temperature(tisfc_mpas(iCol), skin_t)
++       if (associated(surface_state % tiice)) surface_state % tiice(iCol,:) = &
++            bounded_surface_temperature(tisfc_mpas(iCol), skin_t)
++       if (associated(surface_state % fice))  surface_state % fice(iCol)  = ice_fraction
++       if (associated(surface_state % hice))  surface_state % hice(iCol)  = max(0.0_RKIND, hice_mpas(iCol))
++
++       if (associated(surface_state % snowd))     surface_state % snowd(iCol)     = snow_water
++       if (associated(surface_state % weasd))     surface_state % weasd(iCol)     = snow_water
++       if (associated(surface_state % sncovr))    surface_state % sncovr(iCol)    = snow_fraction
++       if (associated(surface_state % sncovr_ice)) surface_state % sncovr_ice(iCol) = snow_fraction
++       if (associated(surface_state % snodl))     surface_state % snodl(iCol)     = snow_depth_mm
++       if (associated(surface_state % weasdl))    surface_state % weasdl(iCol)    = snow_water
++       if (associated(surface_state % snodi))     surface_state % snodi(iCol)     = snow_depth_mm
++       if (associated(surface_state % weasdi))    surface_state % weasdi(iCol)    = snow_water
++
++       if (associated(surface_state % snoalb))      surface_state % snoalb(iCol)      = clamp_surface_fraction(snoalb_mpas(iCol))
++       if (associated(surface_state % alvsf))       surface_state % alvsf(iCol)       = clamp_surface_fraction(alvsf_mpas(iCol))
++       if (associated(surface_state % alnsf))       surface_state % alnsf(iCol)       = clamp_surface_fraction(alnsf_mpas(iCol))
++       if (associated(surface_state % alvwf))       surface_state % alvwf(iCol)       = clamp_surface_fraction(alvwf_mpas(iCol))
++       if (associated(surface_state % alnwf))       surface_state % alnwf(iCol)       = clamp_surface_fraction(alnwf_mpas(iCol))
++       if (associated(surface_state % facsf))       surface_state % facsf(iCol)       = 1.0_RKIND
++       if (associated(surface_state % facwf))       surface_state % facwf(iCol)       = 0.0_RKIND
++       if (associated(surface_state % albdirvis_lnd)) surface_state % albdirvis_lnd(iCol) = albedo_fraction
++       if (associated(surface_state % albdirnir_lnd)) surface_state % albdirnir_lnd(iCol) = albedo_fraction
++       if (associated(surface_state % albdifvis_lnd)) surface_state % albdifvis_lnd(iCol) = albedo_fraction
++       if (associated(surface_state % albdifnir_lnd)) surface_state % albdifnir_lnd(iCol) = albedo_fraction
++       if (associated(surface_state % albdirvis_ice)) surface_state % albdirvis_ice(iCol) = max(albedo_fraction, 0.50_RKIND)
++       if (associated(surface_state % albdirnir_ice)) surface_state % albdirnir_ice(iCol) = max(albedo_fraction, 0.50_RKIND)
++       if (associated(surface_state % albdifvis_ice)) surface_state % albdifvis_ice(iCol) = max(albedo_fraction, 0.50_RKIND)
++       if (associated(surface_state % albdifnir_ice)) surface_state % albdifnir_ice(iCol) = max(albedo_fraction, 0.50_RKIND)
++       if (associated(surface_state % sfalb_lnd))   surface_state % sfalb_lnd(iCol)   = albedo_fraction
++       if (associated(surface_state % sfalb_ice))   surface_state % sfalb_ice(iCol)   = max(albedo_fraction, 0.50_RKIND)
++       if (associated(surface_state % sfalb_lnd_bck)) surface_state % sfalb_lnd_bck(iCol) = albedo_fraction
++       if (associated(surface_state % emis_lnd))    surface_state % emis_lnd(iCol)    = 0.97_RKIND
++       if (associated(surface_state % emis_ice))    surface_state % emis_ice(iCol)    = 0.98_RKIND
++       if (associated(surface_state % emis_wat))    surface_state % emis_wat(iCol)    = 0.99_RKIND
++       if (associated(surface_state % semisbase))   surface_state % semisbase(iCol)   = 0.98_RKIND
++       if (associated(GFS_Radtend % sfalb))         GFS_Radtend % sfalb(iCol)         = albedo_fraction
++
++       if (associated(surface_state % zorlw)) surface_state % zorlw(iCol) = 0.01_RKIND
++       if (associated(surface_state % zorlwav)) surface_state % zorlwav(iCol) = 0.01_RKIND
++       if (associated(surface_state % zorll)) surface_state % zorll(iCol) = 10.0_RKIND
++       if (associated(surface_state % zorli)) surface_state % zorli(iCol) = 0.10_RKIND
++       if (associated(surface_state % zorl))   surface_state % zorl(iCol)   = roughness_cm
++       if (associated(surface_state % z0base)) surface_state % z0base(iCol) = max(0.0_RKIND, z0_mpas(iCol))
++
++       if (associated(surface_state % slope))       surface_state % slope(iCol)       = 1
++       if (associated(surface_state % slope_save))  surface_state % slope_save(iCol)  = 1
++       if (associated(surface_state % scolor))      surface_state % scolor(iCol)      = 4
++       if (associated(surface_state % scolor_save)) surface_state % scolor_save(iCol) = 4
++       if (associated(surface_state % vtype))      surface_state % vtype(iCol)      = ivgtyp(iCol)
++       if (associated(surface_state % vtype_save)) surface_state % vtype_save(iCol) = ivgtyp(iCol)
++       if (associated(surface_state % stype))      surface_state % stype(iCol)      = isltyp(iCol)
++       if (associated(surface_state % stype_save)) surface_state % stype_save(iCol) = isltyp(iCol)
++       if (associated(surface_state % vfrac))      surface_state % vfrac(iCol)      = greenness_fraction
++       if (associated(surface_state % shdmin))     surface_state % shdmin(iCol)     = clamp_surface_fraction(shdmin_mpas(iCol))
++       if (associated(surface_state % shdmax))     surface_state % shdmax(iCol)     = clamp_surface_fraction(shdmax_mpas(iCol))
++       if (associated(surface_state % tg3)) then
++          surface_state % tg3(iCol) = bounded_surface_temperature(tg3_mpas(iCol), tmn(iCol))
++          if (initialize_noahmp_glacier) surface_state % tg3(iCol) = min(surface_state % tg3(iCol), 263.15_RKIND)
++       endif
++       ! Keep surface orography on the same datum as MPAS zgrid/phil.  Clipping
++       ! below-sea-level terrain to zero makes CCPP lowest-layer height negative
++       ! in surface schemes that consume phil as height above ground.
++       if (associated(surface_state % oro))        surface_state % oro(iCol)        = ter(iCol)
++       if (associated(surface_state % oro_uf))     surface_state % oro_uf(iCol)     = ter(iCol)
++       if (associated(surface_state % uustar))     surface_state % uustar(iCol)     = max(0.0_RKIND, ust_mpas(iCol))
++       if (associated(surface_state % evap))       surface_state % evap(iCol)       = 0.0_RKIND
++       if (associated(surface_state % hflx))       surface_state % hflx(iCol)       = 0.0_RKIND
++       if (associated(surface_state % qss))        surface_state % qss(iCol)        = qv_lowest
++       if (associated(surface_state % hflx_fire))  surface_state % hflx_fire(iCol)  = 0.0_RKIND
++       if (associated(surface_state % evap_fire))  surface_state % evap_fire(iCol)  = 0.0_RKIND
++       if (associated(surface_state % frp_output)) surface_state % frp_output(iCol) = 0.0_RKIND
++       if (associated(surface_state % canopy))     surface_state % canopy(iCol)     = &
++            merge(max(0.0_RKIND, canwat_mpas(iCol)), 0.0_RKIND, land_fraction >= 0.5_RKIND)
++       if (associated(surface_state % ffmm))       surface_state % ffmm(iCol)       = max(0.0_RKIND, ffmm_mpas(iCol))
++       if (associated(surface_state % ffhh))       surface_state % ffhh(iCol)       = max(0.0_RKIND, ffhh_mpas(iCol))
++       if (associated(surface_state % f10m))       surface_state % f10m(iCol)       = max(0.0_RKIND, f10m_mpas(iCol))
++       if (associated(surface_state % tprcp))      surface_state % tprcp(iCol)      = 0.0_RKIND
++       if (associated(surface_state % srflag))     surface_state % srflag(iCol)     = 0.0_RKIND
++       if (associated(surface_state % t2m))        surface_state % t2m(iCol)        = &
++            bounded_surface_temperature(t2m_mpas(iCol), air_t_lowest)
++       if (associated(surface_state % th2m))       surface_state % th2m(iCol)       = &
++            bounded_surface_temperature(t2m_mpas(iCol), air_t_lowest)
++       if (associated(surface_state % q2m))        surface_state % q2m(iCol)        = max(0.0_RKIND, min(0.08_RKIND, q2_mpas(iCol)))
++       if (associated(surface_state % rca))        surface_state % rca(iCol)        = 100.0_RKIND
++       if (associated(surface_state % rmol))       surface_state % rmol(iCol)       = 0.0_RKIND
++       if (associated(surface_state % flhc))       surface_state % flhc(iCol)       = 1.0e-3_RKIND
++       if (associated(surface_state % flqc))       surface_state % flqc(iCol)       = 1.0e-3_RKIND
++       if (associated(surface_state % ustm))       surface_state % ustm(iCol)       = max(0.0_RKIND, ust_mpas(iCol))
++       if (associated(surface_state % zol))        surface_state % zol(iCol)        = 0.0_RKIND
++       if (associated(surface_state % mol))        surface_state % mol(iCol)        = 1.0e6_RKIND
++       if (associated(surface_state % chs2))       surface_state % chs2(iCol)       = 1.0e-3_RKIND
++       if (associated(surface_state % cqs2))       surface_state % cqs2(iCol)       = 1.0e-3_RKIND
++       if (associated(surface_state % lh))         surface_state % lh(iCol)         = 0.0_RKIND
++
++       if (associated(surface_state % raincprv))   surface_state % raincprv(iCol)   = 0.0_RKIND
++       if (associated(surface_state % rainncprv))  surface_state % rainncprv(iCol)  = 0.0_RKIND
++       if (associated(surface_state % iceprv))     surface_state % iceprv(iCol)     = 0.0_RKIND
++       if (associated(surface_state % snowprv))    surface_state % snowprv(iCol)    = 0.0_RKIND
++       if (associated(surface_state % graupelprv)) surface_state % graupelprv(iCol) = 0.0_RKIND
++       if (associated(surface_state % draincprv))  surface_state % draincprv(iCol)  = 0.0_RKIND
++       if (associated(surface_state % drainncprv)) surface_state % drainncprv(iCol) = 0.0_RKIND
++       if (associated(surface_state % diceprv))    surface_state % diceprv(iCol)    = 0.0_RKIND
++       if (associated(surface_state % dsnowprv))   surface_state % dsnowprv(iCol)   = 0.0_RKIND
++       if (associated(surface_state % dgraupelprv)) surface_state % dgraupelprv(iCol) = 0.0_RKIND
++
++       if (associated(surface_state % snowxy))     surface_state % snowxy(iCol)     = real(iSnow - 1, kind=RKIND)
++       if (associated(surface_state % tvxy))       surface_state % tvxy(iCol)       = skin_t
++       if (associated(surface_state % tgxy))       surface_state % tgxy(iCol)       = skin_t
++       if (associated(surface_state % canicexy))   surface_state % canicexy(iCol)   = 0.0_RKIND
++       if (associated(surface_state % canliqxy))   surface_state % canliqxy(iCol)   = &
++            merge(max(0.0_RKIND, canwat_mpas(iCol)), 0.0_RKIND, land_fraction >= 0.5_RKIND)
++       if (associated(surface_state % eahxy))      surface_state % eahxy(iCol)      = 1000.0_RKIND
++       if (associated(surface_state % tahxy))      surface_state % tahxy(iCol)      = air_t_lowest
++       if (associated(surface_state % cmxy))       surface_state % cmxy(iCol)       = 1.0e-3_RKIND
++       if (associated(surface_state % chxy))       surface_state % chxy(iCol)       = 1.0e-3_RKIND
++       if (associated(surface_state % fwetxy))     surface_state % fwetxy(iCol)     = 0.0_RKIND
++       if (associated(surface_state % sneqvoxy))   surface_state % sneqvoxy(iCol)   = snow_water
++       if (associated(surface_state % alboldxy))   surface_state % alboldxy(iCol)   = albedo_fraction
++       if (associated(surface_state % qsnowxy))    surface_state % qsnowxy(iCol)    = 0.0_RKIND
++       if (associated(surface_state % wslakexy))   surface_state % wslakexy(iCol)   = 0.0_RKIND
++       if (associated(surface_state % zwtxy))      surface_state % zwtxy(iCol)      = 2.0_RKIND
++       if (associated(surface_state % waxy))       surface_state % waxy(iCol)       = 0.0_RKIND
++       if (associated(surface_state % wtxy))       surface_state % wtxy(iCol)       = 0.0_RKIND
++       if (associated(surface_state % lfmassxy))   surface_state % lfmassxy(iCol)   = canopy_carbon
++       if (associated(surface_state % rtmassxy))   surface_state % rtmassxy(iCol)   = canopy_carbon
++       if (associated(surface_state % stmassxy))   surface_state % stmassxy(iCol)   = 0.5_RKIND * canopy_carbon
++       if (associated(surface_state % woodxy))     surface_state % woodxy(iCol)     = 0.5_RKIND * canopy_carbon
++       if (associated(surface_state % stblcpxy))   surface_state % stblcpxy(iCol)   = 0.0_RKIND
++       if (associated(surface_state % fastcpxy))   surface_state % fastcpxy(iCol)   = 0.0_RKIND
++       if (associated(surface_state % xlaixy))     surface_state % xlaixy(iCol)     = lai_estimate
++       if (associated(surface_state % xsaixy))     surface_state % xsaixy(iCol)     = sai_estimate
++       if (associated(surface_state % taussxy))    surface_state % taussxy(iCol)    = 0.0_RKIND
++       if (associated(surface_state % smcwtdxy))   surface_state % smcwtdxy(iCol)   = 0.20_RKIND
++       if (associated(surface_state % deeprechxy)) surface_state % deeprechxy(iCol) = 0.0_RKIND
++       if (associated(surface_state % rechxy))     surface_state % rechxy(iCol)     = 0.0_RKIND
++
++       if (associated(surface_state % tref))       surface_state % tref(iCol)       = sst_local
++       if (associated(surface_state % z_c))        surface_state % z_c(iCol)        = 0.0_RKIND
++       if (associated(surface_state % c_0))        surface_state % c_0(iCol)        = 0.0_RKIND
++       if (associated(surface_state % c_d))        surface_state % c_d(iCol)        = 0.0_RKIND
++       if (associated(surface_state % w_0))        surface_state % w_0(iCol)        = 0.0_RKIND
++       if (associated(surface_state % w_d))        surface_state % w_d(iCol)        = 0.0_RKIND
++       if (associated(surface_state % xt))         surface_state % xt(iCol)         = 0.0_RKIND
++       if (associated(surface_state % xs))         surface_state % xs(iCol)         = 0.0_RKIND
++       if (associated(surface_state % xu))         surface_state % xu(iCol)         = 0.0_RKIND
++       if (associated(surface_state % xv))         surface_state % xv(iCol)         = 0.0_RKIND
++       if (associated(surface_state % xz))         surface_state % xz(iCol)         = 0.0_RKIND
++       if (associated(surface_state % zm))         surface_state % zm(iCol)         = 0.0_RKIND
++       if (associated(surface_state % xtts))       surface_state % xtts(iCol)       = 0.0_RKIND
++       if (associated(surface_state % xzts))       surface_state % xzts(iCol)       = 0.0_RKIND
++       if (associated(surface_state % d_conv))     surface_state % d_conv(iCol)     = 0.0_RKIND
++       if (associated(surface_state % ifd))        surface_state % ifd(iCol)        = 0.0_RKIND
++       if (associated(surface_state % dt_cool))    surface_state % dt_cool(iCol)    = 0.0_RKIND
++       if (associated(surface_state % qrain))      surface_state % qrain(iCol)      = 0.0_RKIND
++
++       if (associated(surface_state % vegtype_frac)) then
++          surface_state % vegtype_frac(iCol,:) = 0.0_RKIND
++          iCat = max(1, min(ivgtyp(iCol), size(surface_state % vegtype_frac, 2)))
++          surface_state % vegtype_frac(iCol,iCat) = 1.0_RKIND
++       endif
++       if (associated(surface_state % soiltype_frac)) then
++          surface_state % soiltype_frac(iCol,:) = 0.0_RKIND
++          iCat = max(1, min(isltyp(iCol), size(surface_state % soiltype_frac, 2)))
++          surface_state % soiltype_frac(iCol,iCat) = 1.0_RKIND
++       endif
++
++       if (associated(surface_state % slc)) then
++          soil_layers = min(size(surface_state % slc, 2), size(sh2o_mpas, 1))
++          do iSoil = 1, soil_layers
++             if (.not. ieee_is_finite(sh2o_mpas(iSoil,iCol)) .or. abs(sh2o_mpas(iSoil,iCol)) > 1.0e30_RKIND) then
++                write(message,'(a,i0,a,i0,a,es24.16)') &
++                     'ufs_mpas_surface_to_sfcprop ERROR: invalid MPAS sfc_input sh2o cell=', iCol, &
++                     ' soil=', iSoil, ' value=', sh2o_mpas(iSoil,iCol)
++                call mpas_log_write(trim(message), messageType=MPAS_LOG_CRIT)
++             endif
++             noahmp_sh2o = max(0.0_RKIND, min(1.0_RKIND, sh2o_mpas(iSoil,iCol)))
++             if (initialize_noahmp_liquid .and. land_fraction >= 0.5_RKIND) then
++                soil_type = max(1, min(isltyp(iCol), size(smcmax_table)))
++                noahmp_bexp = bexp_table(soil_type)
++                noahmp_smcmax = smcmax_table(soil_type)
++                noahmp_psisat = psisat_table(soil_type)
++                if (noahmp_bexp <= 0.0_RKIND .or. noahmp_smcmax <= 0.0_RKIND .or. noahmp_psisat <= 0.0_RKIND) then
++                   write(message,'(a,i0,a,i0,3(a,es24.16))') &
++                        'ufs_mpas_surface_to_sfcprop ERROR: invalid initialized NoahMP soil parameters cell=', iCol, &
++                        ' soil_type=', soil_type, ' bexp=', noahmp_bexp, ' smcmax=', noahmp_smcmax, &
++                        ' psisat=', noahmp_psisat
++                   call mpas_log_write(trim(message), messageType=MPAS_LOG_CRIT)
++                endif
++                noahmp_smc = max(0.0_RKIND, min(noahmp_smcmax, smois_mpas(iSoil,iCol)))
++                if (tslb_mpas(iSoil,iCol) < con_t0c - 1.0e-3_RKIND) then
++                   noahmp_fk = (((con_hfus / (con_g * (-noahmp_psisat))) * &
++                        ((tslb_mpas(iSoil,iCol) - con_t0c) / tslb_mpas(iSoil,iCol))) ** &
++                        (-1.0_RKIND / noahmp_bexp)) * noahmp_smcmax
++                   noahmp_fk = max(noahmp_fk, 0.02_RKIND)
++                   noahmp_sh2o = min(noahmp_fk, noahmp_smc)
++                else
++                   noahmp_sh2o = noahmp_smc
++                endif
++             endif
++             if (initialize_noahmp_glacier) noahmp_sh2o = 0.0_RKIND
++             surface_state % slc(iCol,iSoil) = noahmp_sh2o
++          enddo
++       endif
++       if (associated(surface_state % smc)) then
++          soil_layers = min(size(surface_state % smc, 2), size(smois_mpas, 1))
++          do iSoil = 1, soil_layers
++             if (.not. ieee_is_finite(smois_mpas(iSoil,iCol)) .or. abs(smois_mpas(iSoil,iCol)) > 1.0e30_RKIND) then
++                write(message,'(a,i0,a,i0,a,es24.16)') &
++                     'ufs_mpas_surface_to_sfcprop ERROR: invalid MPAS sfc_input smois cell=', iCol, &
++                     ' soil=', iSoil, ' value=', smois_mpas(iSoil,iCol)
++                call mpas_log_write(trim(message), messageType=MPAS_LOG_CRIT)
++             endif
++             noahmp_smc = max(0.0_RKIND, min(1.0_RKIND, smois_mpas(iSoil,iCol)))
++             if (initialize_noahmp_liquid .and. land_fraction >= 0.5_RKIND) then
++                soil_type = max(1, min(isltyp(iCol), size(smcmax_table)))
++                noahmp_smc = min(noahmp_smc, smcmax_table(soil_type))
++             endif
++             if (initialize_noahmp_glacier) noahmp_smc = 1.0_RKIND
++             surface_state % smc(iCol,iSoil) = noahmp_smc
++          enddo
++       endif
++       if (associated(surface_state % stc)) then
++          soil_layers = min(size(surface_state % stc, 2), size(tslb_mpas, 1))
++          do iSoil = 1, soil_layers
++             if (.not. ieee_is_finite(tslb_mpas(iSoil,iCol)) .or. abs(tslb_mpas(iSoil,iCol)) > 1.0e30_RKIND) then
++                write(message,'(a,i0,a,i0,a,es24.16)') &
++                     'ufs_mpas_surface_to_sfcprop ERROR: invalid MPAS sfc_input tslb cell=', iCol, &
++                     ' soil=', iSoil, ' value=', tslb_mpas(iSoil,iCol)
++                call mpas_log_write(trim(message), messageType=MPAS_LOG_CRIT)
++             endif
++             surface_state % stc(iCol,iSoil) = bounded_surface_temperature(tslb_mpas(iSoil,iCol), skin_t)
++             if (initialize_noahmp_glacier) surface_state % stc(iCol,iSoil) = &
++                  min(surface_state % stc(iCol,iSoil), min(bounded_surface_temperature(tmn(iCol), skin_t), 263.15_RKIND))
++          enddo
++       endif
++       if (associated(surface_state % sh2o)) then
++          soil_layers = min(size(surface_state % sh2o, 2), size(sh2o_mpas, 1))
++          do iSoil = 1, soil_layers
++             if (associated(surface_state % slc)) then
++                surface_state % sh2o(iCol,iSoil) = surface_state % slc(iCol,iSoil)
++             else
++                surface_state % sh2o(iCol,iSoil) = max(0.0_RKIND, min(1.0_RKIND, sh2o_mpas(iSoil,iCol)))
++             endif
++          enddo
++       endif
++       if (associated(surface_state % smois)) then
++          soil_layers = min(size(surface_state % smois, 2), size(smois_mpas, 1))
++          do iSoil = 1, soil_layers
++             if (associated(surface_state % smc)) then
++                surface_state % smois(iCol,iSoil) = surface_state % smc(iCol,iSoil)
++             else
++                surface_state % smois(iCol,iSoil) = max(0.0_RKIND, min(1.0_RKIND, smois_mpas(iSoil,iCol)))
++             endif
++          enddo
++       endif
++       if (associated(surface_state % tslb)) then
++          soil_layers = min(size(surface_state % tslb, 2), size(tslb_mpas, 1))
++          do iSoil = 1, soil_layers
++             surface_state % tslb(iCol,iSoil) = bounded_surface_temperature(tslb_mpas(iSoil,iCol), skin_t)
++             if (initialize_noahmp_glacier) surface_state % tslb(iCol,iSoil) = &
++                  min(surface_state % tslb(iCol,iSoil), min(bounded_surface_temperature(tmn(iCol), skin_t), 263.15_RKIND))
++          enddo
++       endif
++       if (associated(surface_state % qwv_surf_land)) surface_state % qwv_surf_land(iCol) = qv_lowest
++       if (associated(surface_state % qwv_surf_ice))  surface_state % qwv_surf_ice(iCol)  = qv_lowest
++       if (associated(surface_state % smoiseq)) then
++          soil_layers = min(size(surface_state % smoiseq, 2), size(smois_mpas, 1))
++          do iSoil = 1, soil_layers
++             surface_state % smoiseq(iCol,iSoil) = max(0.0_RKIND, min(1.0_RKIND, smois_mpas(iSoil,iCol)))
++             if (initialize_noahmp_glacier) surface_state % smoiseq(iCol,iSoil) = 1.0_RKIND
++          enddo
++       endif
++
++       if (associated(surface_state % snicexy)) surface_state % snicexy(iCol,:) = 0.0_RKIND
++       if (associated(surface_state % snliqxy)) surface_state % snliqxy(iCol,:) = 0.0_RKIND
++       if (associated(surface_state % tsnoxy))  surface_state % tsnoxy(iCol,:)  = skin_t
++       snow_temperature = min(skin_t, 273.16_RKIND)
++       if (associated(surface_state % zsnsoxy)) then
++          surface_state % zsnsoxy(iCol,:) = 0.0_RKIND
++          cumulative_depth = 0.0_RKIND
++          do snow_layer = iSnow, 0
++             if (snow_depth_m > 0.0_RKIND .and. snow_water > 0.0_RKIND .and. dz_snow(snow_layer) > 0.0_RKIND) then
++                snow_layer_ice = snow_water * dz_snow(snow_layer) / snow_depth_m
++             else
++                snow_layer_ice = 0.0_RKIND
++             endif
++             if (associated(surface_state % snicexy)) then
++                if (snow_layer >= lbound(surface_state % snicexy, 2) .and. &
++                    snow_layer <= ubound(surface_state % snicexy, 2)) then
++                   surface_state % snicexy(iCol,snow_layer) = snow_layer_ice
++                endif
++             endif
++             if (associated(surface_state % snliqxy)) then
++                if (snow_layer >= lbound(surface_state % snliqxy, 2) .and. &
++                    snow_layer <= ubound(surface_state % snliqxy, 2)) then
++                   surface_state % snliqxy(iCol,snow_layer) = 0.0_RKIND
++                endif
++             endif
++             if (associated(surface_state % tsnoxy)) then
++                if (snow_layer >= lbound(surface_state % tsnoxy, 2) .and. &
++                    snow_layer <= ubound(surface_state % tsnoxy, 2)) then
++                   surface_state % tsnoxy(iCol,snow_layer) = snow_temperature
++                endif
++             endif
++             if (snow_layer >= lbound(surface_state % zsnsoxy, 2) .and. &
++                 snow_layer <= ubound(surface_state % zsnsoxy, 2)) then
++                cumulative_depth = cumulative_depth - dz_snow(snow_layer)
++                surface_state % zsnsoxy(iCol,snow_layer) = cumulative_depth
++             endif
++          enddo
++          if (0 >= lbound(surface_state % zsnsoxy, 2) .and. 0 <= ubound(surface_state % zsnsoxy, 2)) then
++             cumulative_depth = min(cumulative_depth, surface_state % zsnsoxy(iCol,0))
++          endif
++          if (associated(UFSATM_control % dzs)) then
++             soil_layers = min(ubound(surface_state % zsnsoxy, 2), size(UFSATM_control % dzs))
++             do iSoil = 1, soil_layers
++                cumulative_depth = cumulative_depth - UFSATM_control % dzs(iSoil)
++                surface_state % zsnsoxy(iCol,iSoil) = cumulative_depth
++             enddo
++          endif
++       endif
++
++       if (associated(surface_state % hprime)) then
++          if (size(surface_state % hprime, 2) > 10 .and. size(surface_state % hprime, 2) < 14) then
++             call mpas_log_write('ufs_mpas_surface_to_sfcprop ERROR: hprime must contain 10, 14, or 24 members', &
++                  messageType=MPAS_LOG_CRIT)
++          endif
++          if (size(surface_state % hprime, 2) >= 1) surface_state % hprime(iCol,1)  = var2d(iCol)
++          if (size(surface_state % hprime, 2) >= 2) surface_state % hprime(iCol,2)  = con(iCol)
++          if (size(surface_state % hprime, 2) >= 3) surface_state % hprime(iCol,3)  = oa1(iCol)
++          if (size(surface_state % hprime, 2) >= 4) surface_state % hprime(iCol,4)  = oa2(iCol)
++          if (size(surface_state % hprime, 2) >= 5) surface_state % hprime(iCol,5)  = oa3(iCol)
++          if (size(surface_state % hprime, 2) >= 6) surface_state % hprime(iCol,6)  = oa4(iCol)
++          if (size(surface_state % hprime, 2) >= 7) surface_state % hprime(iCol,7)  = ol1(iCol)
++          if (size(surface_state % hprime, 2) >= 8) surface_state % hprime(iCol,8)  = ol2(iCol)
++          if (size(surface_state % hprime, 2) >= 9) surface_state % hprime(iCol,9)  = ol3(iCol)
++          if (size(surface_state % hprime, 2) >= 10) surface_state % hprime(iCol,10) = ol4(iCol)
++          if (size(surface_state % hprime, 2) >= 14) then
++             if (.not. ieee_is_finite(gwd_theta(iCol)) .or. abs(gwd_theta(iCol)) > 0.5_RKIND * con_pi) then
++                call mpas_log_write('ufs_mpas_surface_to_sfcprop ERROR: invalid GWD principal-axis angle', &
++                     messageType=MPAS_LOG_CRIT)
++             endif
++             if (.not. ieee_is_finite(gwd_gamma(iCol)) .or. gwd_gamma(iCol) < 0.0_RKIND .or. &
++                 gwd_gamma(iCol) > 1.0_RKIND) then
++                call mpas_log_write('ufs_mpas_surface_to_sfcprop ERROR: invalid GWD anisotropy', &
++                     messageType=MPAS_LOG_CRIT)
++             endif
++             if (.not. ieee_is_finite(gwd_sigma(iCol)) .or. gwd_sigma(iCol) < 0.0_RKIND) then
++                call mpas_log_write('ufs_mpas_surface_to_sfcprop ERROR: invalid GWD slope', &
++                     messageType=MPAS_LOG_CRIT)
++             endif
++             if (.not. ieee_is_finite(gwd_elvmax(iCol)) .or. gwd_elvmax(iCol) < ter(iCol)) then
++                call mpas_log_write('ufs_mpas_surface_to_sfcprop ERROR: invalid GWD maximum elevation', &
++                     messageType=MPAS_LOG_CRIT)
++             endif
++             ! MPAS stores the principal-axis angle in radians; CCPP GWD declares degrees.
++             surface_state % hprime(iCol,11) = gwd_theta(iCol) * 180.0_RKIND / con_pi
++             surface_state % hprime(iCol,12) = gwd_gamma(iCol)
++             surface_state % hprime(iCol,13) = gwd_sigma(iCol)
++             surface_state % hprime(iCol,14) = gwd_elvmax(iCol)
++          endif
++          if (size(surface_state % hprime, 2) >= 24) then
++             surface_state % hprime(iCol,15) = var2dss(iCol)
++             surface_state % hprime(iCol,16) = conss(iCol)
++             surface_state % hprime(iCol,17) = oa1ss(iCol)
++             surface_state % hprime(iCol,18) = oa2ss(iCol)
++             surface_state % hprime(iCol,19) = oa3ss(iCol)
++             surface_state % hprime(iCol,20) = oa4ss(iCol)
++             surface_state % hprime(iCol,21) = ol1ss(iCol)
++             surface_state % hprime(iCol,22) = ol2ss(iCol)
++             surface_state % hprime(iCol,23) = ol3ss(iCol)
++             surface_state % hprime(iCol,24) = ol4ss(iCol)
++          endif
++       endif
++    enddo
++  end subroutine ufs_mpas_surface_to_sfcprop
++
++  !> Copy the surface prognostics evolved by the CCPP land, sea-surface and sea-ice schemes
++  !> (skin temperature, SST, snow and soil state) back to the MPAS sfc_input pool.
++  !> Masks and categories are prescribed and are not changed.
++  subroutine ufs_sfcprop_to_mpas(surface_state)
++    use GFS_typedefs,       only : GFS_sfcprop_type
++    use mpas_derived_types, only : mpas_pool_type
++    use mpas_pool_routines, only : mpas_pool_get_subpool, mpas_pool_get_array, mpas_pool_get_dimension
++    use mpas_kind_types,    only : RKIND
++
++    type(GFS_sfcprop_type), intent(in) :: surface_state
++
++    type(mpas_pool_type), pointer :: mesh_pool, sfc_pool
++    integer, pointer :: nCellsSolve
++    integer, dimension(:), pointer :: landmask
++    real(kind=RKIND), dimension(:), pointer :: skintemp, snow, snowc, snowh, sst, xice
++    real(kind=RKIND), dimension(:,:), pointer :: sh2o_mpas, smois_mpas, tslb_mpas
++    integer :: iCol, iSoil, soil_layers
++    real(kind=RKIND) :: skin_new, snow_water_new, snow_depth_m_new, snow_cover_new
++
++    call mpas_pool_get_subpool(domain_ptr % blocklist % structs, 'mesh', mesh_pool)
++    call mpas_pool_get_subpool(domain_ptr % blocklist % structs, 'sfc_input', sfc_pool)
++    call mpas_pool_get_dimension(mesh_pool, 'nCellsSolve', nCellsSolve)
++    call mpas_pool_get_array(sfc_pool, 'landmask', landmask, 1)
++    call mpas_pool_get_array(sfc_pool, 'skintemp', skintemp, 1)
++    call mpas_pool_get_array(sfc_pool, 'snow', snow, 1)
++    call mpas_pool_get_array(sfc_pool, 'snowc', snowc, 1)
++    call mpas_pool_get_array(sfc_pool, 'snowh', snowh, 1)
++    call mpas_pool_get_array(sfc_pool, 'sst', sst, 1)
++    call mpas_pool_get_array(sfc_pool, 'xice', xice, 1)
++    call mpas_pool_get_array(sfc_pool, 'sh2o', sh2o_mpas, 1)
++    call mpas_pool_get_array(sfc_pool, 'smois', smois_mpas, 1)
++    call mpas_pool_get_array(sfc_pool, 'tslb', tslb_mpas, 1)
++
++    do iCol = 1, nCellsSolve
++       skin_new = skintemp(iCol)
++       if (landmask(iCol) == 1 .and. associated(surface_state % tsfcl)) then
++          skin_new = surface_state % tsfcl(iCol)
++       else if (xice(iCol) >= 0.5_RKIND .and. associated(surface_state % tisfc)) then
++          skin_new = surface_state % tisfc(iCol)
++       else if (associated(surface_state % tsfco)) then
++          skin_new = surface_state % tsfco(iCol)
++       else if (associated(surface_state % tsfc)) then
++          skin_new = surface_state % tsfc(iCol)
++       endif
++       skintemp(iCol) = skin_new
++
++       if (landmask(iCol) == 0 .and. xice(iCol) < 0.5_RKIND .and. associated(surface_state % tsfco)) then
++          sst(iCol) = surface_state % tsfco(iCol)
++       endif
++
++       snow_water_new = snow(iCol)
++       snow_depth_m_new = snowh(iCol)
++       snow_cover_new = snowc(iCol)
++       if (landmask(iCol) == 1) then
++          if (associated(surface_state % weasdl)) snow_water_new = surface_state % weasdl(iCol)
++          if (associated(surface_state % snodl)) snow_depth_m_new = 0.001_RKIND * surface_state % snodl(iCol)
++          if (associated(surface_state % sncovr)) snow_cover_new = surface_state % sncovr(iCol)
++       else if (xice(iCol) >= 0.5_RKIND) then
++          if (associated(surface_state % weasdi)) snow_water_new = surface_state % weasdi(iCol)
++          if (associated(surface_state % snodi)) snow_depth_m_new = 0.001_RKIND * surface_state % snodi(iCol)
++          if (associated(surface_state % sncovr_ice)) snow_cover_new = surface_state % sncovr_ice(iCol)
++       else
++          snow_water_new = 0.0_RKIND
++          snow_depth_m_new = 0.0_RKIND
++          snow_cover_new = 0.0_RKIND
++       endif
++       snow(iCol) = snow_water_new
++       snowh(iCol) = snow_depth_m_new
++       snowc(iCol) = snow_cover_new
++
++       if (landmask(iCol) == 1 .and. associated(surface_state % smc) .and. &
++           associated(surface_state % slc) .and. associated(surface_state % stc)) then
++          soil_layers = min(size(smois_mpas, 1), size(sh2o_mpas, 1), size(tslb_mpas, 1), &
++                            size(surface_state % smc, 2), size(surface_state % slc, 2), &
++                            size(surface_state % stc, 2))
++          do iSoil = 1, soil_layers
++             smois_mpas(iSoil,iCol) = surface_state % smc(iCol,iSoil)
++             sh2o_mpas(iSoil,iCol) = surface_state % slc(iCol,iSoil)
++             tslb_mpas(iSoil,iCol) = surface_state % stc(iCol,iSoil)
++          enddo
++       endif
++    enddo
++
++    nullify(mesh_pool)
++    nullify(sfc_pool)
++  end subroutine ufs_sfcprop_to_mpas
++
+   !> #########################################################################################
+   !> Procedure to convert input "MPAS" variables to "CCPP" variables.
+   !> Called prior to MPAS dynamical core (initial-step only).
+@@ -159,27 +919,41 @@ contains
+   !> CCPP "state" needed by the physics.
+   !>
+   !> #########################################################################################
+-  subroutine ufs_mpas_to_physics(physics_state, surface_state)
++  subroutine ufs_mpas_to_physics(physics_state, surface_state, initialize_surface, initialize_noahmp_liquid)
++    use, intrinsic :: ieee_arithmetic, only : ieee_is_finite
++    use CCPP_data,            only : UFSATM_control => GFS_control
+     use GFS_typedefs,         only : GFS_statein_type, GFS_sfcprop_type
+     use mpas_derived_types,   only : mpas_pool_type
+     use mpas_pool_routines,   only : mpas_pool_get_subpool, mpas_pool_get_array, mpas_pool_get_dimension
+     use atm_core,             only : atm_compute_output_diagnostics
+     use mpas_kind_types,      only : RKIND
+-    use mpas_constants,       only : gravity
++    use mpas_constants,       only : gravity, rgas, cp, p0
++    use mpas_derived_types,   only : MPAS_LOG_CRIT
++    use mpas_log,             only : mpas_log_write
++    use ufs_mpas_constituents, only : index_constituent_to_mpas_scalar, uses_dry_plus_vapor_mass_basis
+ 
+     ! Arguments
+     type(GFS_statein_type),   intent(inout) :: physics_state
+     type(GFS_sfcprop_type),   intent(inout) :: surface_state
++    logical, optional,        intent(in)    :: initialize_surface
++    logical, optional,        intent(in)    :: initialize_noahmp_liquid
+     ! Locals
+     type(mpas_stateout_type) :: mpas_state
+     type(mpas_pool_type), pointer :: state_pool
+     type(mpas_pool_type), pointer :: diag_pool
+     type(mpas_pool_type), pointer :: mesh_pool
+     type(mpas_pool_type), pointer :: sfc_pool
+-    integer :: iCol, iLay, iTracer
++    integer :: iCol, iLay, iTracer, iMpasTracer, iMpasQv, nTracerApply
+     integer, pointer :: nCellsSolve, num_scalars, nwat, nVertLevels, index_qv
+-    integer, dimension(:), pointer :: isltyp
++    logical :: initialize_surface_now
++    logical :: initialize_noahmp_liquid_now
+     real(kind=RKIND) :: rho1, rho2, tem1, tem2
++    real(kind=RKIND) :: surface_z
++    real(kind=RKIND) :: rho_moist, w_layer
++    real(kind=RKIND) :: tracer_value
++    real(kind=RKIND) :: qv_dry_basis
++    logical, allocatable :: tracer_apply(:)
++    character(len=256) :: message
+     real(kind=RKIND),dimension(:,:),pointer  :: qv, qc, qr, qi, qs, qg
+ 
+     ! Access MPAS data pools.
+@@ -187,9 +961,7 @@ contains
+     call mpas_pool_get_subpool(domain_ptr % blocklist % structs, 'diag',      diag_pool)
+     call mpas_pool_get_subpool(domain_ptr % blocklist % structs, 'mesh',      mesh_pool)
+ 
+-    ! DJS to GFS: Sanity check to ensure data is in "sfc_pool" to pass to physics types.
+     call mpas_pool_get_subpool(domain_ptr % blocklist % structs, 'sfc_input', sfc_pool)
+-    call mpas_pool_get_array(sfc_pool, 'isltyp', isltyp, 1)
+ 
+     ! Get MPAS dimensions
+     call mpas_pool_get_dimension(mesh_pool,  'nCellsSolve', nCellsSolve)
+@@ -207,11 +979,57 @@ contains
+     call mpas_pool_get_array(diag_pool,  'exner',                  MPAS_state % exner)
+     call mpas_pool_get_array(mesh_pool,  'zgrid',                  MPAS_state % zgrid)
+     call mpas_pool_get_array(mesh_pool,  'zz',                     MPAS_state % zz)
++    call mpas_pool_get_array(mesh_pool,  'rdzw',                   MPAS_state % rdzw)
+     call mpas_pool_get_array(state_pool, 'theta_m',                MPAS_state % theta_m, timeLevel=1)
+     call mpas_pool_get_array(state_pool, 'rho_zz',                 MPAS_state % rho_zz,  timeLevel=1)
+     call mpas_pool_get_array(diag_pool,  'pressure_base',          MPAS_state % pressure_b)
+     call mpas_pool_get_array(diag_pool,  'pressure_p',             MPAS_state % pressure_p)
+ 
++    nTracerApply = min(num_scalars, size(physics_state % qgrs, 3))
++    if (.not. allocated(index_constituent_to_mpas_scalar)) then
++       call mpas_log_write('ufs_mpas_to_physics ERROR: constituent-to-MPAS scalar map is not allocated', &
++            messageType=MPAS_LOG_CRIT)
++    else
++       if (size(index_constituent_to_mpas_scalar) < nTracerApply) then
++          call mpas_log_write('ufs_mpas_to_physics ERROR: constituent-to-MPAS scalar map is too small', &
++               messageType=MPAS_LOG_CRIT)
++       endif
++       nTracerApply = min(nTracerApply, size(index_constituent_to_mpas_scalar))
++    endif
++    allocate(tracer_apply(nTracerApply))
++    tracer_apply(:) = .false.
++
++    if (UFSATM_control % ntqv    > 0 .and. UFSATM_control % ntqv    <= nTracerApply) tracer_apply(UFSATM_control % ntqv) = .true.
++    if (UFSATM_control % ntoz    > 0 .and. UFSATM_control % ntoz    <= nTracerApply) tracer_apply(UFSATM_control % ntoz) = .true.
++    if (UFSATM_control % ntcw    > 0 .and. UFSATM_control % ntcw    <= nTracerApply) tracer_apply(UFSATM_control % ntcw) = .true.
++    if (UFSATM_control % ntiw    > 0 .and. UFSATM_control % ntiw    <= nTracerApply) tracer_apply(UFSATM_control % ntiw) = .true.
++    if (UFSATM_control % ntrw    > 0 .and. UFSATM_control % ntrw    <= nTracerApply) tracer_apply(UFSATM_control % ntrw) = .true.
++    if (UFSATM_control % ntsw    > 0 .and. UFSATM_control % ntsw    <= nTracerApply) tracer_apply(UFSATM_control % ntsw) = .true.
++    if (UFSATM_control % ntgl    > 0 .and. UFSATM_control % ntgl    <= nTracerApply) tracer_apply(UFSATM_control % ntgl) = .true.
++    if (UFSATM_control % ntclamt > 0 .and. UFSATM_control % ntclamt <= nTracerApply) tracer_apply(UFSATM_control % ntclamt) = .true.
++    if (UFSATM_control % ntlnc   > 0 .and. UFSATM_control % ntlnc   <= nTracerApply) tracer_apply(UFSATM_control % ntlnc) = .true.
++    if (UFSATM_control % ntinc   > 0 .and. UFSATM_control % ntinc   <= nTracerApply) tracer_apply(UFSATM_control % ntinc) = .true.
++    if (UFSATM_control % ntrnc   > 0 .and. UFSATM_control % ntrnc   <= nTracerApply) tracer_apply(UFSATM_control % ntrnc) = .true.
++    if (UFSATM_control % ntsnc   > 0 .and. UFSATM_control % ntsnc   <= nTracerApply) tracer_apply(UFSATM_control % ntsnc) = .true.
++    if (UFSATM_control % ntgnc   > 0 .and. UFSATM_control % ntgnc   <= nTracerApply) tracer_apply(UFSATM_control % ntgnc) = .true.
++    if (UFSATM_control % ntke    > 0 .and. UFSATM_control % ntke    <= nTracerApply) tracer_apply(UFSATM_control % ntke) = .true.
++
++    iMpasQv = 0
++    if (UFSATM_control % ntqv > 0 .and. UFSATM_control % ntqv <= nTracerApply) then
++       iMpasQv = index_constituent_to_mpas_scalar(UFSATM_control % ntqv)
++       if (iMpasQv < 1 .or. iMpasQv > num_scalars) then
++          write(message,'(a,i0,a,i0)') &
++               'ufs_mpas_to_physics ERROR: invalid MPAS qv scalar map for UFS qv index=', &
++               UFSATM_control % ntqv, ' mpas_scalar=', iMpasQv
++          call mpas_log_write(trim(message), messageType=MPAS_LOG_CRIT)
++       endif
++    endif
++
++    if (count(tracer_apply) <= 0) then
++       call mpas_log_write('ufs_mpas_to_physics ERROR: no MPAS tracers map to CCPP fields', &
++            messageType=MPAS_LOG_CRIT)
++    endif
++
+     ! Copy fields from MPAS data containers to physics data containers.
+     ! [k, i] -> [i, k]
+     ! Retain bottom-up convention
+@@ -219,23 +1037,60 @@ contains
+        physics_state % tgrs(iCol,:)   = MPAS_state % theta(:,iCol)*MPAS_state % exner(:,iCol)
+        physics_state % ugrs(iCol,:)   = MPAS_state % ux(:,iCol)
+        physics_state % vgrs(iCol,:)   = MPAS_state % uy(:,iCol)
+-       physics_state % phil(iCol,:)   = MPAS_state % zz(:,iCol)
+-       physics_state % phii(iCol,:)   = MPAS_state % zgrid(:,iCol)
+-       physics_state % prslk(iCol,:)  = MPAS_state % exner(:,iCol)
+-       ! MPAS provides vertical velocity at interfaces, compute layer mean.
++       ! CCPP physics uses phii/phil as heights above local terrain; MPAS zgrid is
++       ! geometric height in the native mesh coordinate.
++       surface_z = MPAS_state % zgrid(1,iCol)
+        do iLay=1,nVertLevels
+-          physics_state % vvl(iCol,iLay) = 0.5*(MPAS_state % w(iLay,iCol) + MPAS_state % w(iLay+1,iCol))
++          physics_state % phil(iCol,iLay) = 0.5_RKIND * gravity * &
++               ((MPAS_state % zgrid(iLay,iCol) - surface_z) + &
++                (MPAS_state % zgrid(iLay+1,iCol) - surface_z))
+        enddo
+-       do iTracer = 1,num_scalars
+-          physics_state % qgrs(iCol,:,iTracer) = MPAS_state % tracers(iTracer,:,iCol)
+-       enddo
+-    enddo    
++       physics_state % phii(iCol,:) = gravity * (MPAS_state % zgrid(:,iCol) - surface_z)
+ 
+-    ! Set surface temperature to lowest level temperature (revisit for coupling)
+-    do iCol = 1, nCellsSolve
+-       surface_state % tsfc(iCol) = MPAS_state % theta(1,iCol)*MPAS_state % exner(1,iCol)
++       ! CCPP omega is pressure velocity (Pa s-1), not MPAS vertical velocity (m s-1).
++       do iLay=1,nVertLevels
++          rho_moist = MPAS_state % rho_zz(iLay,iCol) * MPAS_state % zz(iLay,iCol) * &
++               (1._RKIND + MPAS_state % tracers(index_qv,iLay,iCol))
++          w_layer = 0.5_RKIND * (MPAS_state % w(iLay,iCol) + MPAS_state % w(iLay+1,iCol))
++          physics_state % vvl(iCol,iLay) = -rho_moist * gravity * w_layer
++          if (associated(physics_state % wgrs)) physics_state % wgrs(iCol,iLay) = w_layer
++       enddo
++       do iTracer = 1,nTracerApply
++          iMpasTracer = index_constituent_to_mpas_scalar(iTracer)
++          if (iMpasTracer < 1 .or. iMpasTracer > num_scalars) then
++             write(message,'(a,i0,a,i0)') &
++                  'ufs_mpas_to_physics ERROR: invalid constituent-to-MPAS scalar map for UFS tracer=', &
++                  iTracer, ' mpas_scalar=', iMpasTracer
++             call mpas_log_write(trim(message), messageType=MPAS_LOG_CRIT)
++          endif
++          do iLay = 1,nVertLevels
++             qv_dry_basis = 0._RKIND
++             if (iMpasQv > 0) qv_dry_basis = MPAS_state % tracers(iMpasQv,iLay,iCol)
++             if (.not. ieee_is_finite(qv_dry_basis) .or. qv_dry_basis < 0._RKIND) qv_dry_basis = 0._RKIND
++             tracer_value = MPAS_state % tracers(iMpasTracer,iLay,iCol)
++             ! Physics receives non-negative mixing ratios.
++             if (tracer_apply(iTracer) .and. tracer_value < 0._RKIND) tracer_value = 0._RKIND
++             if (iTracer == UFSATM_control % ntqv) then
++                tracer_value = mpas_qv_dry_to_ccpp_specific(tracer_value)
++             else if (uses_dry_plus_vapor_mass_basis(iTracer)) then
++                tracer_value = mpas_dry_ratio_to_ccpp_dry_plus_vapor(tracer_value, qv_dry_basis)
++             endif
++             physics_state % qgrs(iCol,iLay,iTracer) = tracer_value
++          enddo
++       enddo
+     enddo
+ 
++    initialize_surface_now = .false.
++    if (present(initialize_surface)) initialize_surface_now = initialize_surface
++    initialize_noahmp_liquid_now = .false.
++    if (present(initialize_noahmp_liquid)) initialize_noahmp_liquid_now = initialize_noahmp_liquid
++    if (initialize_surface_now) then
++       ! The MPAS input fields initialize the CCPP surface state once. After that the
++       ! surface state evolves in the CCPP land, sea-surface and sea-ice schemes;
++       ! setting it again from MPAS every step would discard that evolution.
++       call ufs_mpas_surface_to_sfcprop(surface_state, physics_state, sfc_pool, nCellsSolve, initialize_noahmp_liquid_now)
++    endif
++
+     ! Calculation of the surface pressure using hydrostatic assumption down to the surface.
+     ! (from mpas_atmphys_interface.F:MPAS_to_physics())
+     call mpas_pool_get_array(diag_pool,   'surface_pressure'      ,MPAS_state % surface_pressure)
+@@ -254,27 +1109,191 @@ contains
+ 
+     ! Compute hydrostatic pressures
+     allocate(MPAS_state % pmid(   nVertLevels,   nCellsSolve))
++    allocate(MPAS_state % pint(   nVertLevels+1, nCellsSolve))
+     allocate(MPAS_state % pmiddry(nVertLevels,   nCellsSolve))
+     allocate(MPAS_state % pintdry(nVertLevels+1, nCellsSolve))
+-    call hydrostatic_pressure(nCellsSolve, nVertLevels, nwat, index_qv, MPAS_state % zz,    &
+-         MPAS_state % zgrid, MPAS_state % rho_zz, MPAS_state % theta_m, MPAS_state % exner,  &
+-         MPAS_state % tracers, MPAS_state % pmiddry, MPAS_state % pintdry, MPAS_state % pmid)
++    call hydrostatic_pressure(nCellsSolve, nVertLevels, num_scalars, nwat, index_qv, MPAS_state % zz,    &
++         MPAS_state % rdzw, MPAS_state % zgrid, MPAS_state % rho_zz, MPAS_state % theta_m, MPAS_state % exner,  &
++         MPAS_state % tracers, MPAS_state % pmiddry, MPAS_state % pintdry, MPAS_state % pmid, MPAS_state % pint)
+ 
+     ! Copy MPAS pressures into physics data containers.
+     ! [k, i] -> [i, k]
+     ! Retain bottom-up convention
+     do iCol = 1, nCellsSolve
+-       physics_state % pgr(iCol)    = MPAS_state % pintdry(nVertLevels+1,iCol)
+-       physics_state % prsl(iCol,:) = MPAS_state % pmiddry(:,iCol)
+-       physics_state % prsi(iCol,:) = MPAS_state % pintdry(:,iCol)
++       physics_state % pgr(iCol)    = MPAS_state % surface_pressure(iCol)
++       ! GFS Statein qv is specific humidity and its condensates use a
++       ! dry-air-plus-vapor denominator.  Therefore CCPP pressure thickness
++       ! must represent the same moist-air mass, not MPAS dry mass alone.
++       physics_state % prsl(iCol,:) = MPAS_state % pmid(:,iCol)
++       physics_state % prsi(iCol,:) = MPAS_state % pint(:,iCol)
++       ! CCPP's layer Exner function is defined by the pressure supplied in prsl.
++       ! MPAS native Exner is diagnosed from the nonhydrostatic native state and
++       ! is not interchangeable with the hydrostatic pressure coordinate exposed
++       ! to physics here.  Keeping the two together is required by SATMEDMF,
++       ! convection, GWD, radiation interstitials, and Thompson post-processing.
++       physics_state % prslk(iCol,:) = (physics_state % prsl(iCol,:) / p0)**(rgas / cp)
++       physics_state % prsik(iCol,:) = (physics_state % prsi(iCol,:) / p0)**(rgas / cp)
+     enddo
+     ! Housekeeping
++    if (associated(MPAS_state % pmid))    deallocate(MPAS_state % pmid)
++    if (associated(MPAS_state % pint))    deallocate(MPAS_state % pint)
++    if (associated(MPAS_state % pmiddry)) deallocate(MPAS_state % pmiddry)
++    if (associated(MPAS_state % pintdry)) deallocate(MPAS_state % pintdry)
++    if (allocated(tracer_apply)) deallocate(tracer_apply)
+     nullify (mesh_pool)
+     nullify (state_pool)
+     nullify (diag_pool)
+ 
+   end subroutine ufs_mpas_to_physics
+ 
++  !> Save what the radiation/physics commit overwrites; ufs_physics_forcing_apply restores it.
++  subroutine ufs_physics_forcing_save()
++    use mpas_derived_types, only : mpas_pool_type
++    use mpas_pool_routines, only : mpas_pool_get_subpool, mpas_pool_get_array
++    type(mpas_pool_type), pointer :: state_pool, diag_pool
++    real(mpas_kind), dimension(:,:), pointer :: values
++    real(mpas_kind), dimension(:), pointer :: surface
++
++    call mpas_pool_get_subpool(domain_ptr % blocklist % structs, 'state', state_pool)
++    call mpas_pool_get_subpool(domain_ptr % blocklist % structs, 'diag', diag_pool)
++    call mpas_pool_get_array(state_pool, 'theta_m', values, timeLevel=1)
++    entry_theta_m = values
++    call mpas_pool_get_array(state_pool, 'u', values, timeLevel=1)
++    entry_u = values
++    call mpas_pool_get_array(diag_pool, 'ru', values)
++    entry_ru = values
++    call mpas_pool_get_array(diag_pool, 'theta', values)
++    entry_theta = values
++    call mpas_pool_get_array(diag_pool, 'exner', values)
++    entry_exner = values
++    call mpas_pool_get_array(diag_pool, 'pressure_p', values)
++    entry_pressure_p = values
++    call mpas_pool_get_array(diag_pool, 'rtheta_p', values)
++    entry_rtheta_p = values
++    call mpas_pool_get_array(diag_pool, 'uReconstructZonal', values)
++    entry_ux = values
++    call mpas_pool_get_array(diag_pool, 'uReconstructMeridional', values)
++    entry_uy = values
++    call mpas_pool_get_array(diag_pool, 'surface_pressure', surface)
++    entry_surface_pressure = surface
++  end subroutine ufs_physics_forcing_save
++
++  !> Pass the theta_m and u changes of the radiation/physics commit to the dynamical core as the
++  !> tendencies tend_rtheta_physics and tend_ru_physics, as physics_get_tend does in standalone
++  !> MPAS, and restore the state saved by ufs_physics_forcing_save.
++  !>
++  !> A heating change applied at constant density is a pressure jump, largest in the thinnest
++  !> layers, and the horizontal pressure gradient responds with a wind impulse that grows with the
++  !> time step. As a tendency it enters through the acoustic steps. Tracers keep their committed
++  !> values because they are applied before transport. The tend_physics arrays are present when
++  !> MPAS is built with MPAS_CAM_DYCORE.
++  subroutine ufs_physics_forcing_apply()
++    use mpas_derived_types, only : mpas_pool_type
++    use mpas_pool_routines, only : mpas_pool_get_subpool, mpas_pool_get_array, mpas_pool_get_dimension, &
++         mpas_pool_get_config
++    type(mpas_pool_type), pointer :: state_pool, diag_pool, mesh_pool, tend_physics_pool
++    real(mpas_kind), dimension(:,:), pointer :: theta_m, u, rho_zz, ru, theta, exner, pressure_p, rtheta_p, ux, uy
++    real(mpas_kind), dimension(:,:), pointer :: tend_rtheta, tend_ru, tend_rho
++    real(mpas_kind), dimension(:), pointer :: surface
++    real(mpas_kind), pointer :: dt
++    integer, dimension(:,:), pointer :: cellsOnEdge
++    integer, pointer :: nCells, nCellsSolve, nEdgesSolve, nVertLevels
++    integer :: iCell, iEdge, k, c1, c2, donors
++    real(mpas_kind) :: density_sum
++
++    call mpas_pool_get_subpool(domain_ptr % blocklist % structs, 'state', state_pool)
++    call mpas_pool_get_subpool(domain_ptr % blocklist % structs, 'diag', diag_pool)
++    call mpas_pool_get_subpool(domain_ptr % blocklist % structs, 'mesh', mesh_pool)
++    call mpas_pool_get_subpool(domain_ptr % blocklist % structs, 'tend_physics', tend_physics_pool)
++    call mpas_pool_get_config(domain_ptr % blocklist % configs, 'config_dt', dt)
++    call mpas_pool_get_dimension(mesh_pool, 'nCells', nCells)
++    call mpas_pool_get_dimension(mesh_pool, 'nCellsSolve', nCellsSolve)
++    call mpas_pool_get_dimension(mesh_pool, 'nEdgesSolve', nEdgesSolve)
++    call mpas_pool_get_dimension(mesh_pool, 'nVertLevels', nVertLevels)
++    call mpas_pool_get_array(mesh_pool, 'cellsOnEdge', cellsOnEdge)
++    call mpas_pool_get_array(state_pool, 'theta_m', theta_m, timeLevel=1)
++    call mpas_pool_get_array(state_pool, 'u', u, timeLevel=1)
++    call mpas_pool_get_array(state_pool, 'rho_zz', rho_zz, timeLevel=1)
++    call mpas_pool_get_array(diag_pool, 'ru', ru)
++    call mpas_pool_get_array(diag_pool, 'theta', theta)
++    call mpas_pool_get_array(diag_pool, 'exner', exner)
++    call mpas_pool_get_array(diag_pool, 'pressure_p', pressure_p)
++    call mpas_pool_get_array(diag_pool, 'rtheta_p', rtheta_p)
++    call mpas_pool_get_array(diag_pool, 'uReconstructZonal', ux)
++    call mpas_pool_get_array(diag_pool, 'uReconstructMeridional', uy)
++    call mpas_pool_get_array(diag_pool, 'surface_pressure', surface)
++    call mpas_pool_get_array(tend_physics_pool, 'tend_rtheta_physics', tend_rtheta)
++    call mpas_pool_get_array(tend_physics_pool, 'tend_ru_physics', tend_ru)
++    call mpas_pool_get_array(tend_physics_pool, 'tend_rho_physics', tend_rho)
++
++    tend_rtheta(:,:) = 0.0_mpas_kind
++    tend_ru(:,:) = 0.0_mpas_kind
++    tend_rho(:,:) = 0.0_mpas_kind
++    do iCell = 1, nCellsSolve
++       do k = 1, nVertLevels
++          tend_rtheta(k,iCell) = rho_zz(k,iCell) * (theta_m(k,iCell) - entry_theta_m(k,iCell)) / dt
++       end do
++    end do
++    do iEdge = 1, nEdgesSolve
++       c1 = cellsOnEdge(1,iEdge)
++       c2 = cellsOnEdge(2,iEdge)
++       do k = 1, nVertLevels
++          density_sum = 0.0_mpas_kind
++          donors = 0
++          if (c1 >= 1 .and. c1 <= nCells) then
++             density_sum = density_sum + rho_zz(k,c1)
++             donors = donors + 1
++          end if
++          if (c2 >= 1 .and. c2 <= nCells) then
++             density_sum = density_sum + rho_zz(k,c2)
++             donors = donors + 1
++          end if
++          tend_ru(k,iEdge) = density_sum / real(donors, mpas_kind) * (u(k,iEdge) - entry_u(k,iEdge)) / dt
++       end do
++    end do
++
++    theta_m = entry_theta_m
++    u = entry_u
++    ru = entry_ru
++    theta = entry_theta
++    exner = entry_exner
++    pressure_p = entry_pressure_p
++    rtheta_p = entry_rtheta_p
++    ux = entry_ux
++    uy = entry_uy
++    surface = entry_surface_pressure
++  end subroutine ufs_physics_forcing_apply
++
++  !> Save theta_m before the microphysics commit.
++  subroutine ufs_microphysics_diabatic_save()
++    use mpas_derived_types, only : mpas_pool_type
++    use mpas_pool_routines, only : mpas_pool_get_subpool, mpas_pool_get_array
++    type(mpas_pool_type), pointer :: state_pool
++    real(mpas_kind), dimension(:,:), pointer :: theta_m
++
++    call mpas_pool_get_subpool(domain_ptr % blocklist % structs, 'state', state_pool)
++    call mpas_pool_get_array(state_pool, 'theta_m', theta_m, timeLevel=1)
++    microphysics_entry_theta_m = theta_m
++  end subroutine ufs_microphysics_diabatic_save
++
++  !> Leave the heating rate of the microphysics commit for the next dycore step, as
++  !> microphysics_to_MPAS does: atm_compute_dyn_tend adds it to the acoustic forcing and
++  !> atm_recover_large_step_variables removes it from rtheta_p.
++  subroutine ufs_microphysics_diabatic_apply()
++    use mpas_derived_types, only : mpas_pool_type
++    use mpas_pool_routines, only : mpas_pool_get_subpool, mpas_pool_get_array, mpas_pool_get_config
++    type(mpas_pool_type), pointer :: state_pool, tend_pool
++    real(mpas_kind), dimension(:,:), pointer :: theta_m, rt_diabatic_tend
++    real(mpas_kind), pointer :: dt
++
++    call mpas_pool_get_subpool(domain_ptr % blocklist % structs, 'state', state_pool)
++    call mpas_pool_get_subpool(domain_ptr % blocklist % structs, 'tend', tend_pool)
++    call mpas_pool_get_config(domain_ptr % blocklist % configs, 'config_dt', dt)
++    call mpas_pool_get_array(state_pool, 'theta_m', theta_m, timeLevel=1)
++    call mpas_pool_get_array(tend_pool, 'rt_diabatic_tend', rt_diabatic_tend)
++    rt_diabatic_tend = (theta_m - microphysics_entry_theta_m) / dt
++  end subroutine ufs_microphysics_diabatic_apply
++
+   !> #########################################################################################
+   !> Procedure to update state with physics tendencies prior to calling MPAS dynamical core.
+   !>
+@@ -283,7 +1302,12 @@ contains
+   !> will use tendencies from the CCPP Physics.
+   !>
+   !> #########################################################################################
+-  subroutine ufs_physics_to_mpas()
++  subroutine ufs_physics_to_mpas(physics_state)
++    use GFS_typedefs,       only : GFS_stateout_type
++    ! Arguments
++    type(GFS_stateout_type), intent(in) :: physics_state
++
++    call ufs_stateout_to_mpas(physics_state, 'phase1_radiation_physics')
+ 
+   end subroutine ufs_physics_to_mpas
+ 
+@@ -297,22 +1321,79 @@ contains
+   !>
+   !> #########################################################################################
+   subroutine ufs_microphysics_to_mpas(physics_state)
++    use GFS_typedefs,       only : GFS_stateout_type
++    ! Arguments
++    type(GFS_stateout_type), intent(in) :: physics_state
++
++    call ufs_stateout_to_mpas(physics_state, 'phase2_microphysics')
++
++  end subroutine ufs_microphysics_to_mpas
++
++  !> #########################################################################################
++  !> Procedure to apply CCPP output state to the MPAS prognostic state.
++  !>
++  !> Cell-center CCPP wind output is applied to MPAS native edge-normal velocity as an
++  !> increment relative to the current MPAS reconstructed cell winds.  The MPAS edge-normal
++  !> velocity remains the prognostic variable; no inverse reconstruction from cell-center
++  !> winds is attempted.
++  !>
++  !> #########################################################################################
++  subroutine ufs_stateout_to_mpas(physics_state, phase_label)
++    use CCPP_data,         only : UFSATM_control => GFS_control, UFSATM_statein => GFS_statein
+     use GFS_typedefs,       only : GFS_stateout_type
+     use mpas_derived_types, only : mpas_pool_type
+     use mpas_pool_routines, only : mpas_pool_get_subpool, mpas_pool_get_array, mpas_pool_get_dimension
+-    use mpas_constants,     only : gravity
++    use mpas_constants,     only : gravity, rvord, rgas, cp
+     use mpas_kind_types,    only : RKIND
++    use mpas_derived_types, only : MPAS_LOG_CRIT
++    use mpas_log,           only : mpas_log_write
++    use ufs_mpas_constituents, only : index_constituent_to_mpas_scalar, uses_dry_plus_vapor_mass_basis
+ 
+     ! Arguments
+-    type(GFS_stateout_type), intent(in   ) :: physics_state
++    type(GFS_stateout_type), intent(in) :: physics_state
++    character(len=*), intent(in) :: phase_label
+     ! Locals
+     type(mpas_statein_type) :: mpas_state
+     type(mpas_pool_type), pointer :: diag_pool
+     type(mpas_pool_type), pointer :: mesh_pool
+     type(mpas_pool_type), pointer :: state_pool
+-    integer, pointer :: nCellsSolve, index_qv
+-    integer :: iCol
+-    real(kind=RKIND) :: rho1, rho2, tem1, tem2
++    integer, pointer :: nCells, nCellsSolve, nEdgesSolve, nVertLevels, num_scalars, index_qv
++    integer, dimension(:,:), pointer :: cellsOnEdge
++    integer :: c1, c2, iCol, iEdge, iLay, iTracer, iMpasTracer, nTracerApply
++    integer :: valid_edge_cells
++    real(kind=RKIND), parameter :: p0_ref = 100000._RKIND
++    real(kind=RKIND) :: rho1, rho2, tem1, tem2, kappa_local
++    real(kind=RKIND) :: rho_edge_sum
++    real(kind=RKIND) :: tracer_value
++    real(kind=RKIND) :: dry_layer_mass
++    real(kind=RKIND) :: ccpp_entry_layer_mass
++    real(kind=RKIND) :: ccpp_to_mpas_mass_scale
++    real(kind=RKIND) :: moist_virtual_factor
++    real(kind=RKIND) :: pressure_total
++    real(kind=RKIND) :: temperature_target
++    real(kind=RKIND) :: u_edge_increment
++    real(kind=RKIND) :: u_inc_c1, u_inc_c2, v_inc_c1, v_inc_c2
++    real(kind=RKIND) :: normal_zonal_c1, normal_zonal_c2, normal_meridional_c1, normal_meridional_c2
++    logical :: valid_c1, valid_c2
++    logical :: completed_state_uses_post_vapor_basis
++    logical, allocatable :: tracer_apply(:)
++    real(kind=RKIND), allocatable :: saved_ux(:,:), saved_uy(:,:)
++    character(len=256) :: message
++    real(kind=RKIND), dimension(:,:), pointer :: ru
++    real(kind=RKIND), dimension(:,:), pointer :: rtheta_b
++    real(kind=RKIND), dimension(:,:), pointer :: rtheta_p
++
++    select case (trim(phase_label))
++    case ('phase1_radiation_physics')
++       ! Process-split tendencies are increments on the entry GFS pressure mass.
++       completed_state_uses_post_vapor_basis = .false.
++    case ('phase2_microphysics')
++       ! Thompson returns a completed state normalized by its post-process vapor.
++       completed_state_uses_post_vapor_basis = .true.
++    case default
++       call mpas_log_write('ufs_stateout_to_mpas ERROR: unknown Stateout moisture-basis phase ' // &
++            trim(phase_label), messageType=MPAS_LOG_CRIT)
++    end select
+ 
+     ! Access MPAS data pools
+     call mpas_pool_get_subpool(domain_ptr % blocklist % structs, 'state',     state_pool)
+@@ -320,20 +1401,254 @@ contains
+     call mpas_pool_get_subpool(domain_ptr % blocklist % structs, 'mesh',      mesh_pool)
+ 
+     ! Get MPAS dimensions
+-    call mpas_pool_get_dimension(mesh_pool,  'nCellsSolve', nCellsSolve)
+-    call mpas_pool_get_dimension(state_pool, 'index_qv',    index_qv)
++    call mpas_pool_get_dimension(mesh_pool,  'nCells',       nCells)
++    call mpas_pool_get_dimension(mesh_pool,  'nCellsSolve',  nCellsSolve)
++    call mpas_pool_get_dimension(mesh_pool,  'nEdgesSolve',  nEdgesSolve)
++    call mpas_pool_get_dimension(mesh_pool,  'nVertLevels',  nVertLevels)
++    call mpas_pool_get_dimension(state_pool, 'num_scalars',  num_scalars)
++    call mpas_pool_get_dimension(state_pool, 'index_qv',     index_qv)
+ 
+     ! Grab fields from MPAS pools
+     call mpas_pool_get_array(state_pool, 'scalars',                MPAS_state % tracers, timeLevel=1)
++    call mpas_pool_get_array(state_pool, 'u',                      MPAS_state % uperp,   timeLevel=1)
++    call mpas_pool_get_array(diag_pool,  'ru',                     ru)
++    call mpas_pool_get_array(mesh_pool,  'cellsOnEdge',            cellsOnEdge)
++    call mpas_pool_get_array(mesh_pool,  'east',                   MPAS_state % east)
++    call mpas_pool_get_array(mesh_pool,  'north',                  MPAS_state % north)
++    call mpas_pool_get_array(mesh_pool,  'edgeNormalVectors',      MPAS_state % normal)
++    call mpas_pool_get_array(mesh_pool,  'areaCell',               MPAS_state % areaCell)
+     call mpas_pool_get_array(mesh_pool,  'zgrid',                  MPAS_state % zgrid)
+     call mpas_pool_get_array(mesh_pool,  'zz',                     MPAS_state % zz)
++    call mpas_pool_get_array(mesh_pool,  'rdzw',                   MPAS_state % rdzw)
++    call mpas_pool_get_array(state_pool, 'theta_m',                MPAS_state % theta_m, timeLevel=1)
+     call mpas_pool_get_array(state_pool, 'rho_zz',                 MPAS_state % rho_zz,  timeLevel=1)
++    call mpas_pool_get_array(diag_pool,  'theta',                  MPAS_state % theta)
++    call mpas_pool_get_array(diag_pool,  'uReconstructZonal',      MPAS_state % ux)
++    call mpas_pool_get_array(diag_pool,  'uReconstructMeridional', MPAS_state % uy)
++    call mpas_pool_get_array(diag_pool,  'exner',                  MPAS_state % exner)
++    call mpas_pool_get_array(diag_pool,  'rtheta_base',            rtheta_b)
++    call mpas_pool_get_array(diag_pool,  'rtheta_p',               rtheta_p)
+     call mpas_pool_get_array(diag_pool,  'pressure_base',          MPAS_state % pressure_b)
+     call mpas_pool_get_array(diag_pool,  'pressure_p',             MPAS_state % pressure_p)
+ 
+     ! [i, k] -> [k, i]
+-    ! top-down -> bottom-up ordering convention
+     ! Thermodynamic conversions from moist (CCPP) to dry (MPAS)
++    if (.not. associated(physics_state % gt0)) then
++       call mpas_log_write('ufs_stateout_to_mpas ERROR: CCPP gt0 is not associated', messageType=MPAS_LOG_CRIT)
++    endif
++    if (.not. associated(physics_state % gq0)) then
++       call mpas_log_write('ufs_stateout_to_mpas ERROR: CCPP gq0 is not associated', messageType=MPAS_LOG_CRIT)
++    else if (size(physics_state % gq0, 1) < nCellsSolve .or. size(physics_state % gq0, 2) < nVertLevels) then
++       call mpas_log_write('ufs_stateout_to_mpas ERROR: CCPP gq0 dimensions do not cover MPAS solve cells', &
++            messageType=MPAS_LOG_CRIT)
++    endif
++    if (.not. associated(physics_state % gu0)) then
++       call mpas_log_write('ufs_stateout_to_mpas ERROR: CCPP gu0 is not associated', messageType=MPAS_LOG_CRIT)
++    else if (size(physics_state % gu0, 1) < nCellsSolve .or. size(physics_state % gu0, 2) < nVertLevels) then
++       call mpas_log_write('ufs_stateout_to_mpas ERROR: CCPP gu0 dimensions do not cover MPAS solve cells', &
++            messageType=MPAS_LOG_CRIT)
++    endif
++    if (.not. associated(physics_state % gv0)) then
++       call mpas_log_write('ufs_stateout_to_mpas ERROR: CCPP gv0 is not associated', messageType=MPAS_LOG_CRIT)
++    else if (size(physics_state % gv0, 1) < nCellsSolve .or. size(physics_state % gv0, 2) < nVertLevels) then
++       call mpas_log_write('ufs_stateout_to_mpas ERROR: CCPP gv0 dimensions do not cover MPAS solve cells', &
++            messageType=MPAS_LOG_CRIT)
++    endif
++
++    kappa_local = rgas / cp
++    nTracerApply = min(num_scalars, size(physics_state % gq0, 3))
++    if (.not. allocated(index_constituent_to_mpas_scalar)) then
++       call mpas_log_write('ufs_stateout_to_mpas ERROR: constituent-to-MPAS scalar map is not allocated', &
++            messageType=MPAS_LOG_CRIT)
++    else
++       if (size(index_constituent_to_mpas_scalar) < nTracerApply) then
++          call mpas_log_write('ufs_stateout_to_mpas ERROR: constituent-to-MPAS scalar map is too small', &
++               messageType=MPAS_LOG_CRIT)
++       endif
++       nTracerApply = min(nTracerApply, size(index_constituent_to_mpas_scalar))
++    endif
++    allocate(tracer_apply(nTracerApply))
++    tracer_apply(:) = .false.
++
++    if (.not. associated(UFSATM_statein % prsi)) then
++       call mpas_log_write('ufs_stateout_to_mpas ERROR: CCPP entry interface pressure is not associated', &
++            messageType=MPAS_LOG_CRIT)
++    endif
++    if (.not. associated(UFSATM_statein % qgrs)) then
++       call mpas_log_write('ufs_stateout_to_mpas ERROR: CCPP entry tracer state is not associated', &
++            messageType=MPAS_LOG_CRIT)
++    else if (size(UFSATM_statein % qgrs, 1) < nCellsSolve .or. &
++             size(UFSATM_statein % qgrs, 2) < nVertLevels .or. &
++             size(UFSATM_statein % qgrs, 3) < nTracerApply) then
++       call mpas_log_write('ufs_stateout_to_mpas ERROR: CCPP entry tracer state does not cover MPAS solve cells', &
++            messageType=MPAS_LOG_CRIT)
++    endif
++
++    if (UFSATM_control % ntqv    > 0 .and. UFSATM_control % ntqv    <= nTracerApply) tracer_apply(UFSATM_control % ntqv) = .true.
++    if (UFSATM_control % ntoz    > 0 .and. UFSATM_control % ntoz    <= nTracerApply) tracer_apply(UFSATM_control % ntoz) = .true.
++    if (UFSATM_control % ntcw    > 0 .and. UFSATM_control % ntcw    <= nTracerApply) tracer_apply(UFSATM_control % ntcw) = .true.
++    if (UFSATM_control % ntiw    > 0 .and. UFSATM_control % ntiw    <= nTracerApply) tracer_apply(UFSATM_control % ntiw) = .true.
++    if (UFSATM_control % ntrw    > 0 .and. UFSATM_control % ntrw    <= nTracerApply) tracer_apply(UFSATM_control % ntrw) = .true.
++    if (UFSATM_control % ntsw    > 0 .and. UFSATM_control % ntsw    <= nTracerApply) tracer_apply(UFSATM_control % ntsw) = .true.
++    if (UFSATM_control % ntgl    > 0 .and. UFSATM_control % ntgl    <= nTracerApply) tracer_apply(UFSATM_control % ntgl) = .true.
++    if (UFSATM_control % ntclamt > 0 .and. UFSATM_control % ntclamt <= nTracerApply) tracer_apply(UFSATM_control % ntclamt) = .true.
++    if (UFSATM_control % ntlnc   > 0 .and. UFSATM_control % ntlnc   <= nTracerApply) tracer_apply(UFSATM_control % ntlnc) = .true.
++    if (UFSATM_control % ntinc   > 0 .and. UFSATM_control % ntinc   <= nTracerApply) tracer_apply(UFSATM_control % ntinc) = .true.
++    if (UFSATM_control % ntrnc   > 0 .and. UFSATM_control % ntrnc   <= nTracerApply) tracer_apply(UFSATM_control % ntrnc) = .true.
++    if (UFSATM_control % ntsnc   > 0 .and. UFSATM_control % ntsnc   <= nTracerApply) tracer_apply(UFSATM_control % ntsnc) = .true.
++    if (UFSATM_control % ntgnc   > 0 .and. UFSATM_control % ntgnc   <= nTracerApply) tracer_apply(UFSATM_control % ntgnc) = .true.
++    if (UFSATM_control % ntke    > 0 .and. UFSATM_control % ntke    <= nTracerApply) tracer_apply(UFSATM_control % ntke) = .true.
++
++    if (count(tracer_apply) <= 0) then
++       call mpas_log_write('ufs_stateout_to_mpas ERROR: no CCPP tracers map to MPAS scalars', &
++            messageType=MPAS_LOG_CRIT)
++    endif
++
++    do iCol = 1, nCellsSolve
++       do iLay = 1, nVertLevels
++          ! Match the finite-volume invariant advanced by atm_advance_scalars:
++          ! scalar*rho_zz with vertical divergence scaled by rdzw.
++          dry_layer_mass = MPAS_state % rho_zz(iLay,iCol) / MPAS_state % rdzw(iLay) * &
++               MPAS_state % areaCell(iCol)
++          ccpp_entry_layer_mass = abs(UFSATM_statein % prsi(iCol,iLay) - &
++               UFSATM_statein % prsi(iCol,iLay+1)) / gravity * MPAS_state % areaCell(iCol)
++          ccpp_to_mpas_mass_scale = ccpp_entry_layer_mass / dry_layer_mass
++          do iTracer = 1, nTracerApply
++             if (.not. tracer_apply(iTracer)) cycle
++             iMpasTracer = index_constituent_to_mpas_scalar(iTracer)
++             if (iMpasTracer < 1 .or. iMpasTracer > num_scalars) then
++                write(message,'(a,i0,a,i0)') &
++                     'ufs_stateout_to_mpas ERROR: invalid constituent-to-MPAS scalar map for UFS tracer=', &
++                     iTracer, ' mpas_scalar=', iMpasTracer
++                call mpas_log_write(trim(message), messageType=MPAS_LOG_CRIT)
++             endif
++             tracer_value = physics_state % gq0(iCol,iLay,iTracer)
++             ! CCPP groups expose two distinct Stateout semantics.  Process-split
++             ! radiation/PBL tendencies are increments on the entry GFS pressure
++             ! mass, so their completed value must retain that entry denominator.
++             ! Thompson instead converts a completed dry-basis microphysics state
++             ! back with post-process vapor.  MPAS prognoses per unit dry air;
++             ! selecting the denominator by phase is required for both surface
++             ! water exchange and microphysics precipitation to conserve mass.
++             if (iTracer == UFSATM_control % ntqv) then
++                if (completed_state_uses_post_vapor_basis) then
++                   tracer_value = ccpp_qv_specific_to_mpas_dry(tracer_value)
++                else
++                   tracer_value = tracer_value * ccpp_to_mpas_mass_scale
++                endif
++             else if (uses_dry_plus_vapor_mass_basis(iTracer)) then
++                if (completed_state_uses_post_vapor_basis) then
++                   tracer_value = ccpp_dry_plus_vapor_to_mpas_dry(tracer_value, &
++                        physics_state % gq0(iCol,iLay,UFSATM_control % ntqv))
++                else
++                   tracer_value = tracer_value * ccpp_to_mpas_mass_scale
++                endif
++             endif
++             if (tracer_value < 0._RKIND) tracer_value = 0._RKIND
++             MPAS_state % tracers(iMpasTracer,iLay,iCol) = tracer_value
++          enddo
++
++          ! CCPP returns absolute temperature while MPAS prognoses dry-density-
++          ! weighted modified potential temperature. Reconstruct pressure and
++          ! Exner from the same post-physics temperature and water-vapor state;
++          ! using the pre-physics Exner here would leave theta*exner different
++          ! from the target temperature after the moisture-dependent pressure update.
++          temperature_target = physics_state % gt0(iCol,iLay)
++          moist_virtual_factor = 1._RKIND + rvord * MPAS_state % tracers(index_qv,iLay,iCol)
++          ! GFS Cp heating uses entry pressure mass; MPAS uses constant-kappa
++          ! internal energy Cv*(1+Rv/Rd*rv) per dry mass, after composition changes.
++          temperature_target = UFSATM_statein % tgrs(iCol,iLay) + &
++               (cp * ccpp_to_mpas_mass_scale / &
++                ((cp-rgas) * moist_virtual_factor)) * &
++               (temperature_target - UFSATM_statein % tgrs(iCol,iLay))
++          pressure_total = MPAS_state % rho_zz(iLay,iCol) * MPAS_state % zz(iLay,iCol) * &
++               rgas * temperature_target * moist_virtual_factor
++          MPAS_state % exner(iLay,iCol) = (pressure_total / p0_ref)**kappa_local
++          MPAS_state % theta(iLay,iCol) = temperature_target / MPAS_state % exner(iLay,iCol)
++          MPAS_state % theta_m(iLay,iCol) = MPAS_state % theta(iLay,iCol) * moist_virtual_factor
++          rtheta_p(iLay,iCol) = MPAS_state % rho_zz(iLay,iCol) * MPAS_state % theta_m(iLay,iCol) - rtheta_b(iLay,iCol)
++          MPAS_state % pressure_p(iLay,iCol) = pressure_total - MPAS_state % pressure_b(iLay,iCol)
++       enddo
++    enddo
++
++    ! CCPP updates cell columns only.  Exchange its cell-wind increments before
++    ! projecting them to MPAS edges so an owned edge receives the same two-cell
++    ! stencil whether its second cell is owned or a halo cell on this rank.
++    ! The reconstructed-wind diagnostics serve as temporary communication
++    ! buffers: they are saved here and restored before the diagnostic refresh
++    ! that follows this update.  The arrays can be larger than nCells because of
++    ! halo padding, so the copies use their actual extents.
++    allocate(saved_ux(size(MPAS_state % ux,1),size(MPAS_state % ux,2)))
++    allocate(saved_uy(size(MPAS_state % uy,1),size(MPAS_state % uy,2)))
++    saved_ux(:,:) = MPAS_state % ux(:,:)
++    saved_uy(:,:) = MPAS_state % uy(:,:)
++    do iCol = 1, nCellsSolve
++       do iLay = 1, nVertLevels
++          MPAS_state % ux(iLay,iCol) = physics_state % gu0(iCol,iLay) - saved_ux(iLay,iCol)
++          MPAS_state % uy(iLay,iCol) = physics_state % gv0(iCol,iLay) - saved_uy(iLay,iCol)
++       enddo
++    enddo
++    call dyn_mpas_exchange_halo('uReconstructZonal', .false.)
++    call dyn_mpas_exchange_halo('uReconstructMeridional', .false.)
++
++    ! Apply the cell-center wind increment to MPAS prognostic edge-normal wind
++    ! with the same edgeNormalVectors dot east/north basis used by native MPAS physics.
++    do iEdge = 1, nEdgesSolve
++       c1 = cellsOnEdge(1,iEdge)
++       c2 = cellsOnEdge(2,iEdge)
++       valid_c1 = (c1 >= 1 .and. c1 <= nCells)
++       valid_c2 = (c2 >= 1 .and. c2 <= nCells)
++       if (.not. valid_c1 .and. .not. valid_c2) cycle
++
++       do iLay = 1, nVertLevels
++          valid_edge_cells = 0
++          rho_edge_sum = 0._RKIND
++          u_edge_increment = 0._RKIND
++          if (valid_c1) then
++             u_inc_c1 = MPAS_state % ux(iLay,c1)
++             v_inc_c1 = MPAS_state % uy(iLay,c1)
++             normal_zonal_c1 = MPAS_state % normal(1,iEdge) * MPAS_state % east(1,c1) + &
++                  MPAS_state % normal(2,iEdge) * MPAS_state % east(2,c1) + &
++                  MPAS_state % normal(3,iEdge) * MPAS_state % east(3,c1)
++             normal_meridional_c1 = MPAS_state % normal(1,iEdge) * MPAS_state % north(1,c1) + &
++                  MPAS_state % normal(2,iEdge) * MPAS_state % north(2,c1) + &
++                  MPAS_state % normal(3,iEdge) * MPAS_state % north(3,c1)
++             u_edge_increment = u_edge_increment + &
++                  u_inc_c1 * normal_zonal_c1 + v_inc_c1 * normal_meridional_c1
++             valid_edge_cells = valid_edge_cells + 1
++          endif
++          if (valid_c2) then
++             u_inc_c2 = MPAS_state % ux(iLay,c2)
++             v_inc_c2 = MPAS_state % uy(iLay,c2)
++             normal_zonal_c2 = MPAS_state % normal(1,iEdge) * MPAS_state % east(1,c2) + &
++                  MPAS_state % normal(2,iEdge) * MPAS_state % east(2,c2) + &
++                  MPAS_state % normal(3,iEdge) * MPAS_state % east(3,c2)
++             normal_meridional_c2 = MPAS_state % normal(1,iEdge) * MPAS_state % north(1,c2) + &
++                  MPAS_state % normal(2,iEdge) * MPAS_state % north(2,c2) + &
++                  MPAS_state % normal(3,iEdge) * MPAS_state % north(3,c2)
++             u_edge_increment = u_edge_increment + &
++                  u_inc_c2 * normal_zonal_c2 + v_inc_c2 * normal_meridional_c2
++             valid_edge_cells = valid_edge_cells + 1
++          endif
++          if (valid_c1) rho_edge_sum = rho_edge_sum + MPAS_state % rho_zz(iLay,c1)
++          if (valid_c2) rho_edge_sum = rho_edge_sum + MPAS_state % rho_zz(iLay,c2)
++
++          u_edge_increment = u_edge_increment / real(valid_edge_cells, RKIND)
++          MPAS_state % uperp(iLay,iEdge) = MPAS_state % uperp(iLay,iEdge) + u_edge_increment
++          ru(iLay,iEdge) = MPAS_state % uperp(iLay,iEdge) * rho_edge_sum / real(valid_edge_cells, RKIND)
++       enddo
++    enddo
++
++    MPAS_state % ux(:,:) = saved_ux(:,:)
++    MPAS_state % uy(:,:) = saved_uy(:,:)
++    deallocate(saved_ux, saved_uy)
++
++    do iCol = 1, nCellsSolve
++       do iLay = 1, nVertLevels
++          MPAS_state % ux(iLay,iCol) = physics_state % gu0(iCol,iLay)
++          MPAS_state % uy(iLay,iCol) = physics_state % gv0(iCol,iLay)
++       enddo
++    enddo
+ 
+     ! Calculation of the surface pressure using hydrostatic assumption down to the surface.
+     ! (from mpas_atmphys_interface.F:MPAS_to_physics())
+@@ -351,11 +1666,12 @@ contains
+     enddo
+ 
+     ! Housekeeping
++    if (allocated(tracer_apply)) deallocate(tracer_apply)
+     nullify (state_pool)
+     nullify (mesh_pool)
+     nullify (diag_pool)
+ 
+-  end subroutine ufs_microphysics_to_mpas
++  end subroutine ufs_stateout_to_mpas
+ 
+   !> #########################################################################################
+   !> Procedure to convert of "MPAS" variables to "CCPP" variables.
+@@ -368,13 +1684,41 @@ contains
+   !> CCPP "state" needed by the microphysics.
+   !>
+   !> #########################################################################################
+-  subroutine ufs_mpas_to_microphysics(physics_state)
+-    use GFS_typedefs,         only : GFS_statein_type
++  subroutine ufs_mpas_to_microphysics(physics_state, surface_state, physics_stateout)
++    use GFS_typedefs,         only : GFS_statein_type, GFS_sfcprop_type, GFS_stateout_type
+     ! Arguments
+     type(GFS_statein_type),   intent(inout) :: physics_state
+- 
++    type(GFS_sfcprop_type),   intent(inout) :: surface_state
++    type(GFS_stateout_type),  intent(inout) :: physics_stateout
++
++    call ufs_mpas_to_physics(physics_state, surface_state)
++    call ufs_statein_to_stateout(physics_state, physics_stateout)
++
+   end subroutine ufs_mpas_to_microphysics
+ 
++  !> #########################################################################################
++  !> Initialize GFS_stateout from the current MPAS-projected GFS_statein.
++  !>
++  !> This keeps post-dycore microphysics inputs from reusing stale pre-dycore radiation state.
++  !>
++  !> #########################################################################################
++  subroutine ufs_statein_to_stateout(physics_state, physics_stateout)
++    use GFS_typedefs, only : GFS_statein_type, GFS_stateout_type
++    ! Arguments
++    type(GFS_statein_type),  intent(in)    :: physics_state
++    type(GFS_stateout_type), intent(inout) :: physics_stateout
++
++    if (associated(physics_state % ugrs) .and. associated(physics_stateout % gu0)) &
++         physics_stateout % gu0(:,:) = physics_state % ugrs(:,:)
++    if (associated(physics_state % vgrs) .and. associated(physics_stateout % gv0)) &
++         physics_stateout % gv0(:,:) = physics_state % vgrs(:,:)
++    if (associated(physics_state % tgrs) .and. associated(physics_stateout % gt0)) &
++         physics_stateout % gt0(:,:) = physics_state % tgrs(:,:)
++    if (associated(physics_state % qgrs) .and. associated(physics_stateout % gq0)) &
++         physics_stateout % gq0(:,:,:) = physics_state % qgrs(:,:,:)
++
++  end subroutine ufs_statein_to_stateout
++
+   !> #########################################################################################
+   !> Procedure to compute dry hydrostatic pressure at layer interfaces and midpoints.
+   !>
+@@ -389,32 +1733,35 @@ contains
+   !> routines from MPAS.
+   !>
+   !> ######################################################################################### 
+-  subroutine hydrostatic_pressure(nCells, nVertLevels, qsize, index_qv, zz, zgrid, rho_zz,   &
+-       theta_m, exner, q, pmiddry, pintdry,pmid) 
++  subroutine hydrostatic_pressure(nCells, nVertLevels, nScalars, nWater, index_qv, zz, rdzw, zgrid, rho_zz,   &
++       theta_m, exner, q, pmiddry, pintdry, pmid, pint)
+     use mpas_constants,  only: cp, rgas, cv, gravity, p0, Rv_over_Rd => rvord
+     use mpas_kind_types, only: RKIND
+     ! Arguments
+     integer, intent(in) :: nCells
+     integer, intent(in) :: nVertLevels
+-    integer, intent(in) :: qsize
++    integer, intent(in) :: nScalars
++    integer, intent(in) :: nWater
+     integer, intent(in) :: index_qv
+     real(RKIND), dimension(nVertLevels, nCells),       intent(in) :: zz      ! d(zeta)/dz [-]
++    real(RKIND), dimension(nVertLevels),               intent(in) :: rdzw    ! reciprocal coordinate-layer thickness
+     real(RKIND), dimension(nVertLevels+1, nCells),     intent(in) :: zgrid   ! geometric heights of layer interfaces [m]
+     real(RKIND), dimension(nVertLevels, nCells),       intent(in) :: rho_zz  ! dry density / zz [kg m^-3]
+     real(RKIND), dimension(nVertLevels, nCells),       intent(in) :: theta_m ! modified potential temperature
+     real(RKIND), dimension(nVertLevels, nCells),       intent(in) :: exner   ! Exner function
+-    real(RKIND), dimension(qsize,nVertLevels, nCells), intent(in) :: q       ! water vapor dry mixing ratio
++    real(RKIND), dimension(nScalars,nVertLevels, nCells), intent(in) :: q    ! MPAS scalar dry mixing ratios
+     real(RKIND), dimension(nVertLevels, nCells),       intent(out):: pmiddry ! layer midpoint dry hydrostatic pressure [Pa]
+     real(RKIND), dimension(nVertLevels+1, nCells),     intent(out):: pintdry ! layer interface dry hydrostatic pressure [Pa]
+     real(RKIND), dimension(nVertLevels, nCells),       intent(out):: pmid    ! layer midpoint hydrostatic pressure [Pa]
++    real(RKIND), dimension(nVertLevels+1, nCells),     intent(out):: pint    ! dry-air-plus-vapor interface pressure [Pa]
+ 
+     ! Local variables
+     integer :: iCell, k, idx
+     real(RKIND), dimension(nVertLevels)          :: dz       ! Geometric layer thickness in column
+     real(RKIND), dimension(nVertLevels)          :: dp,dpdry ! Pressure thickness
+-    real(RKIND), dimension(nVertLevels+1,nCells) :: pint  ! hydrostatic pressure at interface
+     real(RKIND) :: sum_water
+-    real(RKIND) :: pk,rhok,rhodryk,thetavk,kap1,kap2,tvk,tk
++    real(RKIND) :: pk, pkdry, rhok, rhodryk, thetavk, kap1, kap2, tvk, tk
++    real(RKIND) :: scale_height, dry_scale_height
+     real(RKIND), parameter :: epsilon = 0.05_RKIND
+     real(RKIND) :: dp_epsilon, dpdry_epsilon
+ 
+@@ -428,37 +1775,41 @@ contains
+        do k = nVertLevels, 1, -1
+           rhodryk  = zz(k,iCell)* rho_zz(k,iCell) !full CAM physics density
+           rhok = 1.0_RKIND
+-          do idx=2,qsize!dry_air_species_num+1,thermodynamic_active_species_num
+-             rhok = rhok+q(idx,k,iCell)
+-          end do
++          rhok = rhok + q(index_qv,k,iCell)
+           rhok     = rhok*rhodryk
+-          dp(k)    = gravity*dz(k)*rhok
+-          dpdry(k) = gravity*dz(k)*rhodryk
++          ! CCPP takes its layer mass from the pressure thickness. Use the MPAS
++          ! finite-volume layer mass advanced by the dynamical core (rho_zz/rdzw)
++          ! rather than rho*dz. The two agree analytically, but the discrete metric
++          ! terms differ by about 1e-7, enough to overdraw a nearly depleted
++          ! number concentration when a CCPP increment is applied back to MPAS.
++          dpdry(k) = gravity * rho_zz(k,iCell) / rdzw(k)
++          dp(k)    = dpdry(k) * (1.0_RKIND + q(index_qv,k,iCell))
+        end do
+ 
+        k = nVertLevels
+        sum_water = 1.0_RKIND
+-       do idx=2,qsize!dry_air_species_num+1,thermodynamic_active_species_num
+-          sum_water = sum_water+q(idx,k,iCell)
+-       end do
++       sum_water = sum_water + q(index_qv,k,iCell)
+        rhok     = sum_water*zz(k,iCell) * rho_zz(k,iCell)
+        thetavk  = theta_m(k,iCell)/sum_water
+        tvk      = thetavk*exner(k,iCell)
+        pk       = dp(k)*rgas*tvk/(gravity*dz(k))
++       tk       = tvk*sum_water/(1.0_RKIND+Rv_over_Rd*q(index_qv,k,iCell))
++       pkdry    = dpdry(k)*rgas*tk/(gravity*dz(k))
+        !
+-       ! model top pressure consistently diagnosed using the assumption that the mid level
+-       ! is at height z(nVertLevels-1)+0.5*dz
++       ! Use a positive hypsometric top-interface estimate.  The native MPAS physics
++       ! interface uses log-pressure extrapolation at model top for the same reason:
++       ! linear p - 0.5*rho*g*dz can go negative in very thin upper-air pressure.
+        !
+-       pintdry(nVertLevels+1,iCell) = pk-0.5_RKIND*dz(nVertLevels)*rhok*gravity  !hydrostatic
+-       pint   (nVertLevels+1,iCell) = pintdry(nVertLevels+1,iCell)
++       scale_height     = max(rgas*tvk/gravity, 1.0_RKIND)
++       dry_scale_height = max(rgas*tk /gravity, 1.0_RKIND)
++       pint   (nVertLevels+1,iCell) = max(1.0e-3_RKIND, pk    * exp(-0.5_RKIND*dz(nVertLevels)/scale_height))
++       pintdry(nVertLevels+1,iCell) = max(1.0e-3_RKIND, pkdry * exp(-0.5_RKIND*dz(nVertLevels)/dry_scale_height))
+        do k = nVertLevels, 1, -1
+           !
+           ! compute hydrostatic dry interface pressure so that (pintdry(k+1)-pintdry(k))/g is pseudo density
+           !
+           sum_water = 1.0_RKIND
+-          do idx=2,qsize!dry_air_species_num+1,thermodynamic_active_species_num
+-             sum_water = sum_water+q(idx,k,iCell)
+-          end do
++          sum_water = sum_water + q(index_qv,k,iCell)
+           thetavk = theta_m(k,iCell)/sum_water!convert modified theta to virtual theta
+           tvk     = thetavk*exner(k,iCell)
+           tk      = tvk*sum_water/(1.0_RKIND+Rv_over_Rd*q(index_qv,k,iCell))
+diff --git a/mpas/atmos_model.F90 b/mpas/atmos_model.F90
+index 460ffe2..234595b 100644
+--- a/mpas/atmos_model.F90
++++ b/mpas/atmos_model.F90
+@@ -5,12 +5,13 @@
+ !>
+ ! ###########################################################################################
+ module atmos_model_mod
++  use iso_fortran_env,      only : error_unit, output_unit
+   use esmf
+   use mpi_f08
+   ! MPAS
+   use MPAS_typedefs,         only : MPAS_kind_phys => kind_phys
+   use atmos_coupling_mod,    only : MPAS_statein_type, MPAS_stateout_type
+-  use ufs_mpas_constituents, only : constituent_name, is_water_species
++  use ufs_mpas_constituents, only : constituent_name, constituent_units, is_water_species
+   ! CCPP
+   use CCPP_data,             only : UFSATM_control      => GFS_control
+   use CCPP_data,             only : UFSATM_intdiag      => GFS_intdiag
+@@ -23,6 +24,7 @@ module atmos_model_mod
+   use CCPP_data,             only : UFSATM_cldprop      => GFS_cldprop
+   use CCPP_data,             only : UFSATM_radtend      => GFS_radtend
+   use CCPP_data,             only : UFSATM_coupling     => GFS_coupling
++  use CCPP_data,             only : GFDL_interstitial
+   use CCPP_driver,           only : ccpp_suite
+   use CCPP_driver,           only : CCPP_step
+   ! MPAS
+@@ -51,6 +53,7 @@ module atmos_model_mod
+   public :: atmos_model_radiation_physics
+   public :: atmos_model_microphysics
+   public :: atmos_model_dynamics
++  public :: atmos_model_run_coupled_interval
+   public :: update_atmos_model_state
+ 
+   !> #########################################################################################
+@@ -79,7 +82,8 @@ module atmos_model_mod
+        regional, stream_list_history, stream_list_restart, stream_list_diag
+ 
+   ! Component Timers
+-  real(MPAS_kind_phys) :: setupClock, atmiClock, radClock, physClock,mpasClock, mpClock, outClock
++  real(MPAS_kind_phys) :: setupClock = 0., atmiClock = 0., radClock = 0., physClock = 0., &
++                          mpasClock = 0., mpClock = 0., outClock = 0.
+ 
+   type(MPAS_statein_type)  :: MPAS_statein
+   type(MPAS_stateout_type) :: MPAS_stateout
+@@ -123,9 +127,17 @@ contains
+     start_time = MPI_Wtime()
+ 
+     ! Set MPI bookeeping parameters.
+-    Cfg%master    = 0
+-    Cfg%mpi_comm  = mpicomm
+-    call MPI_Comm_rank(MPI_COMM_WORLD, Cfg%me, ierr)
++    Cfg%master     = 0
++    Cfg%mpi_comm   = mpicomm
++    Cfg%iau_offset = 0
++    Cfg%restart    = .false.
++    call MPI_Comm_rank(Cfg%mpi_comm, Cfg%me, ierr)
++    if (ierr /= MPI_SUCCESS) call mpas_log_write(subname // ' ERROR: MPI_Comm_rank failed', messageType=MPAS_LOG_CRIT)
++    call MPI_Comm_size(Cfg%mpi_comm, mpi_size, ierr)
++    if (ierr /= MPI_SUCCESS) call mpas_log_write(subname // ' ERROR: MPI_Comm_size failed', messageType=MPAS_LOG_CRIT)
++    Cfg%fcst_ntasks = mpi_size
++    Cfg%logunit = output_unit
++    logUnits = [output_unit, error_unit]
+  
+     ! Open log files.
+     if (Cfg % master == Cfg % me) then
+@@ -143,10 +155,10 @@ contains
+   
+     Cfg%dt_phys   = real(dt_atmos)
+     
+-    ! Get forecast start/stop times (year/month/day/hour/minute/second)
+-    call ESMF_TimeIntervalGet(StopTime-StartTime, s=ttime, rc=rc)
+-    call ESMF_TimeGet (StartTime, YY=times(1),MM=times(2),DD=times(3),H=times(4),M=times(5),S=times(6),rc=rc)
+-    call ESMF_TimeGet (StopTime,  YY=timee(1),MM=timee(2),DD=timee(3),H=timee(4),M=timee(5),S=timee(6),rc=rc)
++    ! MPAS starts at the current (restart) time; CCPP keeps the forecast start time below.
++    call ESMF_TimeIntervalGet(Atmos % StopTime-Atmos % CurrTime, s=ttime, rc=rc)
++    call ESMF_TimeGet (Atmos % CurrTime, YY=times(1),MM=times(2),DD=times(3),H=times(4),M=times(5),S=times(6),rc=rc)
++    call ESMF_TimeGet (Atmos % StopTime,  YY=timee(1),MM=timee(2),DD=timee(3),H=timee(4),M=timee(5),S=timee(6),rc=rc)
+ 
+     ! Set forecast time interval
+     call ESMF_TimeIntervalSet(Atmos % timeStep, s=dt_atmos, rc=rc)
+@@ -183,9 +195,10 @@ contains
+     !
+     Cfg % nwat = 6
+     call get_number_tracers(tracer_funit, tracer_filename, Cfg % nConstituents)
+-    allocate (constituent_name(Cfg % nConstituents), is_water_species(Cfg % nConstituents))
++    allocate (constituent_name(Cfg % nConstituents), constituent_units(Cfg % nConstituents), &
++              is_water_species(Cfg % nConstituents))
+     allocate (Cfg % tracer_names(Cfg % nConstituents), Cfg % tracer_types(Cfg % nConstituents))
+-    call get_tracer_names(tracer_funit, tracer_filename, Cfg % nConstituents, Cfg % nwat)
++    call get_tracer_names(tracer_funit, tracer_filename, Cfg % nConstituents, Cfg % nwat, Cfg % tracer_types)
+     do i = 1, Cfg % nConstituents
+        Cfg % tracer_names(i) = trim(constituent_name(i))
+     enddo
+@@ -214,6 +227,9 @@ contains
+     ! - Setup physical constants used by MPAS dycore
+     call ufs_mpas_init(Cfg, times, timee, ttime, calendar, logUnits, mpas_from_ufs_cnst, ufs_from_mpas_cnst, debug)
+ 
++    Cfg%dt_phys = real(dt_atmos, kind=MPAS_kind_phys)
++    Cfg%dt_dycore = real(dt_atmos, kind=MPAS_kind_phys)
++
+     !
+     ! Read in MPAS Stream_list file(s) (master processor only in ufs_mpas_read_stream_lists)
+     !
+@@ -235,8 +251,10 @@ contains
+ #else
+     nthrds = 1
+ #endif
+-    ! Set file ID for namelist file
+-    Cfg%nlunit = nml_funit
++    ! CCPP schemes may close and later reopen the namelist unit.  NEWUNIT values
++    ! such as nml_funit can be negative, which makes a later OPEN(UNIT=...) invalid.
++    ! Give CCPP the same fixed positive unit as the FV3 host.
++    Cfg%nlunit = 9999
+     
+     ! Number of physics blocks
+     Atmos % nblks = nCellsSolve / blocksize
+@@ -251,10 +269,13 @@ contains
+     allocate(UFSATM_interstitial(nthrds+1))
+     
+     ! Update time (UFS specific time formatting array)
++    ! GFS date arrays are [year, month, day, timezone, hour, minute, second, millisecond].
+     Cfg%bdat(:) = 0
+-    call ESMF_TimeGet (StartTime, YY=Cfg%bdat(1),MM=Cfg%bdat(2),DD=Cfg%bdat(3),H=Cfg%bdat(4),M=Cfg%bdat(5),S=Cfg%bdat(6),rc=rc)
++    call ESMF_TimeGet (Atmos % StartTime, YY=Cfg%bdat(1), MM=Cfg%bdat(2), DD=Cfg%bdat(3), &
++         H=Cfg%bdat(5), M=Cfg%bdat(6), S=Cfg%bdat(7), rc=rc)
+     Cfg%cdat(:) = 0
+-    call ESMF_TimeGet (CurrTime,  YY=Cfg%cdat(1),MM=Cfg%cdat(2),DD=Cfg%cdat(3),H=Cfg%cdat(4),M=Cfg%cdat(5),S=Cfg%cdat(6),rc=rc)
++    call ESMF_TimeGet (Atmos % CurrTime, YY=Cfg%cdat(1), MM=Cfg%cdat(2), DD=Cfg%cdat(3), &
++         H=Cfg%cdat(5), M=Cfg%cdat(6), S=Cfg%cdat(7), rc=rc)
+ 
+     ! Read in physics namelist and allocate data containers.
+     Cfg%fn_nml = nml_filename
+@@ -273,7 +294,16 @@ contains
+     ! in a different "piece" later, but copying the Updated state from the dycore before calling
+     ! the microphsyics.
+     !
+-    call ufs_mpas_to_physics(UFSATM_statein, UFSATM_sfcprop)
++    call ufs_mpas_to_physics(UFSATM_statein, UFSATM_sfcprop, initialize_surface=.true.)
++
++    ! Several GFS schemes use the FV3 control fields ak, bk and lonr, although MPAS
++    ! has no hybrid coordinate and no longitude count. Build MPAS equivalents from
++    ! the pressure state and the mesh before UGWP is initialized in physics_init.
++    call initialize_mpas_gfs_reference_geometry(Cfg%mpi_comm)
++
++    ! MPAS has no fast-physics saturation-adjustment group, so schemes that read this
++    ! flag (TEMPO) must condense internally.
++    GFDL_interstitial%do_sat_adj = .false.
+ 
+     ! Register CCPP
+     call CCPP_step (step="register", nblks=Atmos % nblks, ierr=ierr, dycore='mpas')
+@@ -287,6 +317,11 @@ contains
+     call CCPP_step (step="physics_init", nblks=Atmos % nblks, ierr=ierr, dycore='mpas')
+     if (ierr/=0) call mpas_log_write(subname // " ERROR: Call to CCPP physics_init step failed",messageType=MPAS_LOG_CRIT)
+ 
++    ! Some schemes allocate or clear surface fields during physics_init.
++    ! Fill them again from the MPAS initial state.
++    call ufs_mpas_to_physics(UFSATM_statein, UFSATM_sfcprop, initialize_surface=.true., &
++         initialize_noahmp_liquid=.true.)
++
+     ! Initialize stochastic physics pattern generation / cellular automata
+     ! NOT YET IMPLEMENTED
+ 
+@@ -298,6 +333,108 @@ contains
+     !
+   end subroutine atmos_model_init
+ 
++  !> #########################################################################################
++  !> Set the GFS reference pressure profile (ak, bk) and the equivalent longitude count
++  !> (lonr) from the MPAS mesh and the initial pressure state.
++  !>
++  !> #########################################################################################
++  subroutine initialize_mpas_gfs_reference_geometry(communicator)
++    use ufs_mpas_io, only : domain_ptr
++    use mpas_derived_types, only : mpas_pool_type
++    use mpas_pool_routines, only : mpas_pool_get_subpool, mpas_pool_get_array
++
++    type(MPI_Comm), intent(in) :: communicator
++
++    integer :: ierr, k, local_count, global_count
++    real(MPAS_kind_phys) :: local_area, global_area, mean_area
++    real(MPAS_kind_phys) :: equivalent_radius, equivalent_spacing
++    real(MPAS_kind_phys), allocatable :: local_pressure_area(:), global_pressure_area(:)
++    real(MPAS_kind_phys), pointer :: live_area_cell(:)
++    type(mpas_pool_type), pointer :: mesh_pool
++    character(len=1024) :: message
++
++    call mpas_pool_get_subpool(domain_ptr%blocklist%structs, 'mesh', mesh_pool)
++    call mpas_pool_get_array(mesh_pool, 'areaCell', live_area_cell)
++    if (.not. associated(live_area_cell)) then
++       call mpas_log_write('initialize_mpas_gfs_reference_geometry ERROR: MPAS areaCell is not associated', &
++            messageType=MPAS_LOG_CRIT)
++    endif
++    if (.not. associated(UFSATM_statein%prsi)) then
++       call mpas_log_write('initialize_mpas_gfs_reference_geometry ERROR: CCPP prsi is not associated', &
++            messageType=MPAS_LOG_CRIT)
++    endif
++    if (storage_size(0.0_MPAS_kind_phys) /= 64) then
++       call mpas_log_write('initialize_mpas_gfs_reference_geometry ERROR: requires 64-bit kind_phys', &
++            messageType=MPAS_LOG_CRIT)
++    endif
++    if (size(UFSATM_statein%prsi, 1) < nCellsSolve .or. &
++        size(UFSATM_statein%prsi, 2) /= UFSATM_control%levsp1) then
++       call mpas_log_write('initialize_mpas_gfs_reference_geometry ERROR: unexpected prsi dimensions', &
++            messageType=MPAS_LOG_CRIT)
++    endif
++
++    allocate(local_pressure_area(UFSATM_control%levsp1))
++    allocate(global_pressure_area(UFSATM_control%levsp1))
++    local_pressure_area = 0.0_MPAS_kind_phys
++    local_area = sum(live_area_cell(1:nCellsSolve))
++    local_count = nCellsSolve
++    do k = 1, UFSATM_control%levsp1
++       local_pressure_area(k) = sum(live_area_cell(1:nCellsSolve) * &
++            UFSATM_statein%prsi(1:nCellsSolve, k))
++    enddo
++
++    call MPI_Allreduce(local_area, global_area, 1, MPI_DOUBLE_PRECISION, MPI_SUM, communicator, ierr)
++    if (ierr /= MPI_SUCCESS) call mpas_log_write( &
++         'initialize_mpas_gfs_reference_geometry ERROR: MPI_Allreduce area failed', messageType=MPAS_LOG_CRIT)
++    call MPI_Allreduce(local_pressure_area, global_pressure_area, UFSATM_control%levsp1, &
++         MPI_DOUBLE_PRECISION, MPI_SUM, communicator, ierr)
++    if (ierr /= MPI_SUCCESS) call mpas_log_write( &
++         'initialize_mpas_gfs_reference_geometry ERROR: MPI_Allreduce pressure failed', messageType=MPAS_LOG_CRIT)
++    call MPI_Allreduce(local_count, global_count, 1, MPI_INTEGER, MPI_SUM, communicator, ierr)
++    if (ierr /= MPI_SUCCESS) call mpas_log_write( &
++         'initialize_mpas_gfs_reference_geometry ERROR: MPI_Allreduce cell count failed', messageType=MPAS_LOG_CRIT)
++
++    if (global_count /= nCellsGlobal .or. global_area <= 0.0_MPAS_kind_phys) then
++       write(message,'(a,i0,a,i0,a,es24.16)') &
++            'initialize_mpas_gfs_reference_geometry ERROR: global mesh mismatch cells=', global_count, &
++            ' expected=', nCellsGlobal, ' area=', global_area
++       call mpas_log_write(trim(message), messageType=MPAS_LOG_CRIT)
++    endif
++
++    if (associated(UFSATM_control%ak)) deallocate(UFSATM_control%ak)
++    if (associated(UFSATM_control%bk)) deallocate(UFSATM_control%bk)
++    allocate(UFSATM_control%ak(UFSATM_control%levsp1))
++    allocate(UFSATM_control%bk(UFSATM_control%levsp1))
++    UFSATM_control%ak = global_pressure_area / global_area
++    UFSATM_control%bk = 0.0_MPAS_kind_phys
++
++    ! MPAS levels and CCPP arrays are bottom-up.  UGWP requires a positive,
++    ! strictly decreasing reference interface-pressure profile.
++    if (any(UFSATM_control%ak <= 0.0_MPAS_kind_phys)) then
++       call mpas_log_write('initialize_mpas_gfs_reference_geometry ERROR: nonpositive reference pressure', &
++            messageType=MPAS_LOG_CRIT)
++    endif
++    do k = 1, UFSATM_control%levs
++       if (UFSATM_control%ak(k+1) >= UFSATM_control%ak(k)) then
++          write(message,'(a,i0,2(a,es24.16))') &
++               'initialize_mpas_gfs_reference_geometry ERROR: nondecreasing pressure at interface ', k, &
++               ' p_lower=', UFSATM_control%ak(k), ' p_upper=', UFSATM_control%ak(k+1)
++          call mpas_log_write(trim(message), messageType=MPAS_LOG_CRIT)
++       endif
++    enddo
++
++    ! Convert the mean Voronoi-cell area to the center spacing of an equivalent
++    ! regular hexagonal mesh.  lonr is then the number of those spacings around
++    ! a great circle, which is the resolution quantity UGWP actually uses.
++    mean_area = global_area / real(global_count, MPAS_kind_phys)
++    equivalent_radius = sqrt(global_area / (4.0_MPAS_kind_phys * pi))
++    equivalent_spacing = sqrt(2.0_MPAS_kind_phys * mean_area / sqrt(3.0_MPAS_kind_phys))
++    UFSATM_control%lonr = max(4, nint(2.0_MPAS_kind_phys * pi * equivalent_radius / equivalent_spacing))
++
++    deallocate(local_pressure_area, global_pressure_area)
++    nullify(live_area_cell, mesh_pool)
++  end subroutine initialize_mpas_gfs_reference_geometry
++
+   !> #########################################################################################
+   !> Procedure to finalize atmospheric forecast.
+   !>
+@@ -328,12 +465,25 @@ contains
+     close(unit=mpas_errfile_funit)
+   end subroutine atmos_model_end
+ 
++  !> #########################################################################################
++  !> Advance one model step: one physics call for each MPAS dynamics step.
++  !>
++  !> #########################################################################################
++  subroutine atmos_model_run_coupled_interval(Atmos)
++    type(atmos_control_type), intent(inout) :: Atmos
++
++    call update_atmos_model_state(Atmos, advance_time=.false.)
++    call atmos_model_radiation_physics(Atmos)
++    call atmos_model_dynamics(Atmos)
++    call atmos_model_microphysics(Atmos)
++  end subroutine atmos_model_run_coupled_interval
++
+   !> #########################################################################################
+   !> Procedure to call atmospheric radiation and physics groups (CCPP).
+   !>
+   !> #########################################################################################
+   subroutine atmos_model_radiation_physics(Atmos)
+-    use atmos_coupling_mod,     only : ufs_mpas_to_physics
++    use atmos_coupling_mod,     only : ufs_mpas_to_physics, ufs_statein_to_stateout
+     type (atmos_control_type), intent(inout) :: Atmos
+     ! Locals
+     integer :: ierr
+@@ -342,6 +492,7 @@ contains
+ 
+     ! Populate physics inputs with MPAS data.
+     call ufs_mpas_to_physics(UFSATM_statein, UFSATM_sfcprop)
++    call populate_mpas_radiation_seeds()
+ 
+     ! Call CCPP Timestep_initialize Group
+     start_time = MPI_Wtime()
+@@ -350,23 +501,20 @@ contains
+     stop_time = MPI_Wtime()
+     setupClock = setupClock + (stop_time - start_time)
+ 
++    ! Start the physics output state from the current MPAS state.
++    call ufs_statein_to_stateout(UFSATM_statein, UFSATM_stateout)
++
+     ! Call CCPP Radiation Group
+     start_time = MPI_Wtime()
++    ierr = 0
+     if (UFSATM_control%lsswr .or. UFSATM_control%lslwr) then
+-       ! DJS to GJF: If you un comment this line, you will get an error in the RRTMG radiation.
+-       ! Needless to say, I didn't see why, but I assume it is due to one of the many instances
+-       ! that we will need to identify as being FV3/MPAS specifc. Mostly in the Typedefs I suspect,
+-       ! but there may be interstitial schemes (NOTE that I added an new MPAS specific interstital file
+-       ! already, GFS_rad_time_vary.mpas.F90. I don't think it is complete.
+-       ! 
+-       !call CCPP_step (step="radiation", nblks=Atmos % nblks, ierr=ierr, dycore='mpas')
++       call CCPP_step (step="radiation", nblks=Atmos % nblks, ierr=ierr, dycore='mpas')
+        if (ierr/=0) call mpas_log_write(subname // " ERROR: Call to CCPP radiation step failed",messageType=MPAS_LOG_CRIT)
+     endif
+     stop_time = MPI_Wtime()
+     radClock = radClock + (stop_time - start_time)
+ 
+     ! Call CCPP Physics Group
+-    ! NOT YET IMPLEMENTED in SDF
+     start_time = MPI_Wtime()
+     call CCPP_step (step="physics", nblks=Atmos % nblks, ierr=ierr, dycore='mpas')
+     if (ierr/=0) call mpas_log_write(subname // " ERROR: Call to CCPP physics step failed",messageType=MPAS_LOG_CRIT)
+@@ -375,24 +523,90 @@ contains
+ 
+   end subroutine atmos_model_radiation_physics
+ 
++  !> #########################################################################################
++  !> Set the McICA random seeds for each column from its global cell index, so that the
++  !> seeds do not depend on the domain decomposition.
++  !>
++  !> #########################################################################################
++  subroutine populate_mpas_radiation_seeds()
++    use mersenne_twister,   only : random_setseed, random_index, random_stat
++    use radcons,            only : con_100
++    use ufs_mpas_io,        only : domain_ptr
++    use mpas_derived_types, only : mpas_pool_type
++    use mpas_pool_routines, only : mpas_pool_get_subpool, mpas_pool_get_array
++
++    type(mpas_pool_type), pointer :: mesh_pool
++    type(random_stat) :: stat
++    integer, pointer :: indexToCellID(:)
++    integer, allocatable :: permutation(:)
++    integer :: iCell, global_id, ipseed
++
++    if (.not. UFSATM_control % lrseeds) return
++    if (.not. associated(UFSATM_tbd % rseeds)) then
++       call mpas_log_write('populate_mpas_radiation_seeds ERROR: McICA seed storage is not allocated', &
++            messageType=MPAS_LOG_CRIT)
++    endif
++    if (size(UFSATM_tbd % rseeds, 2) < 2) then
++       call mpas_log_write('populate_mpas_radiation_seeds ERROR: McICA requires shortwave and longwave seed streams', &
++            messageType=MPAS_LOG_CRIT)
++    endif
++    if (nCellsGlobal <= 0) then
++       call mpas_log_write('populate_mpas_radiation_seeds ERROR: invalid global MPAS cell count', &
++            messageType=MPAS_LOG_CRIT)
++    endif
++
++    call mpas_pool_get_subpool(domain_ptr % blocklist % structs, 'mesh', mesh_pool)
++    call mpas_pool_get_array(mesh_pool, 'indexToCellID', indexToCellID)
++    allocate(permutation(2 * nCellsGlobal))
++    ipseed = mod(nint(con_100 * sqrt(max(UFSATM_control % sec, 0.0_MPAS_kind_phys))), &
++         UFSATM_control % ipsdlim) + 1 + UFSATM_control % ipsd0
++    call random_setseed(ipseed, stat)
++    call random_index(UFSATM_control % ipsdlim, permutation, stat)
++
++    do iCell = 1, nCellsSolve
++       global_id = indexToCellID(iCell)
++       if (global_id < 1 .or. global_id > nCellsGlobal) then
++          call mpas_log_write('populate_mpas_radiation_seeds ERROR: indexToCellID is outside the global cell range', &
++               messageType=MPAS_LOG_CRIT)
++       endif
++       UFSATM_tbd % rseeds(iCell, 1) = permutation(2 * global_id - 1)
++       UFSATM_tbd % rseeds(iCell, 2) = permutation(2 * global_id)
++    enddo
++
++    deallocate(permutation)
++  end subroutine populate_mpas_radiation_seeds
++
+   !> #########################################################################################
+   !> Procedure to call atmospheric dynamics (MPAS).
+   !>
+   !> #########################################################################################
+   subroutine atmos_model_dynamics(Atmos)
+-    use ufs_mpas_subdriver, only : ufs_mpas_run
+-    use atmos_coupling_mod, only : ufs_physics_to_mpas
++    use ufs_mpas_subdriver, only : ufs_mpas_run, ufs_mpas_refresh_diagnostics
++    use ufs_mpas_io,        only : domain_ptr
++    use atmos_coupling_mod, only : ufs_physics_to_mpas, ufs_sfcprop_to_mpas
++    use atmos_coupling_mod, only : ufs_physics_forcing_save, ufs_physics_forcing_apply
++    use mpas_atm_halos,     only : exchange_halo_group
+     use MPAS_init,          only : MPAS_initialize
+     
+     type (atmos_control_type), intent(inout) :: Atmos
+     real(MPAS_kind_phys) :: start_time, stop_time
++    integer :: ierr
+     
+     ! Prepare MPAS dycore inputs with CCPP physics outputs.
+-    ! NOT YET IMPLEMENTED
+-    call ufs_physics_to_mpas()
++    call ufs_physics_forcing_save()
++    call ufs_physics_to_mpas(UFSATM_stateout)
++    call ufs_sfcprop_to_mpas(UFSATM_sfcprop)
++    call exchange_halo_group(domain_ptr, 'dynamics:mpas_ccpp_commit', ierr=ierr)
++    if (ierr /= 0) then
++       call mpas_log_write('atmos_model_dynamics ERROR: halo exchange after physics update failed', &
++            messageType=MPAS_LOG_CRIT)
++    endif
++    ! Pass the heating and wind changes to the dycore as forcing in the RK step.
++    call ufs_physics_forcing_apply()
++    call ufs_mpas_refresh_diagnostics('after_radiation_physics_commit')
+     
+     ! Call MPAS dycore
+-    call ufs_mpas_run(mpasClock, outClock, debug)
++    call ufs_mpas_run(mpasClock, outClock, debug, UFSATM_control % kdt)
+     
+   end subroutine atmos_model_dynamics
+ 
+@@ -402,6 +616,10 @@ contains
+   !> #########################################################################################
+   subroutine atmos_model_microphysics(Atmos)
+     use atmos_coupling_mod, only : ufs_mpas_to_microphysics, ufs_microphysics_to_mpas
++    use atmos_coupling_mod, only : ufs_microphysics_diabatic_save, ufs_microphysics_diabatic_apply
++    use ufs_mpas_io,        only : domain_ptr
++    use ufs_mpas_subdriver, only : ufs_mpas_refresh_diagnostics
++    use mpas_atm_halos,     only : exchange_halo_group
+     type (atmos_control_type), intent(inout) :: Atmos
+     ! Locals
+     integer :: ierr
+@@ -409,11 +627,9 @@ contains
+     real(MPAS_kind_phys) :: start_time, stop_time
+  
+     ! Prepare CCPP physics inputs with MPAS dycore outputs.
+-    ! NOT YET IMPLEMENTED
+-    call ufs_mpas_to_microphysics(UFSATM_statein)
++    call ufs_mpas_to_microphysics(UFSATM_statein, UFSATM_sfcprop, UFSATM_stateout)
+ 
+     ! Call CCPP Microphysics Group
+-    ! NOT YET IMPLEMENTED in SDF
+     start_time = MPI_Wtime()
+     call CCPP_step (step="microphysics", nblks=Atmos % nblks, ierr=ierr, dycore='mpas')
+     if (ierr/=0) call mpas_log_write(subname // " ERROR: Call to CCPP microphysics step failed",messageType=MPAS_LOG_CRIT)
+@@ -428,7 +644,16 @@ contains
+     setupClock = setupClock + (stop_time - start_time)
+   
+     ! Prepare MPAS dycore inputs with CCPP physics outputs.
++    call ufs_microphysics_diabatic_save()
+     call ufs_microphysics_to_mpas(UFSATM_stateout)
++    call exchange_halo_group(domain_ptr, 'dynamics:mpas_ccpp_commit', ierr=ierr)
++    if (ierr /= 0) then
++       call mpas_log_write('atmos_model_microphysics ERROR: halo exchange after microphysics update failed', &
++            messageType=MPAS_LOG_CRIT)
++    endif
++    ! Keep the microphysics heating rate for the next dycore step.
++    call ufs_microphysics_diabatic_apply()
++    call ufs_mpas_refresh_diagnostics('after_microphysics_commit')
+ 
+   end subroutine atmos_model_microphysics
+ 
+@@ -436,13 +661,56 @@ contains
+   !> Procedure to advance the model forecast time
+   !>
+   !> #########################################################################################
+-  subroutine update_atmos_model_state(Atmos)
++  subroutine update_atmos_model_state(Atmos, advance_time)
+     type (atmos_control_type), intent(inout) :: Atmos
++    logical, intent(in), optional :: advance_time
++    integer :: rc
++    integer :: forecast_seconds
++    integer :: yy, mm, dd, hh, mn, ss
++    logical :: do_advance
++    real(MPAS_kind_phys), parameter :: con_hr = 3600.0_MPAS_kind_phys
+     character(len=*), parameter :: subname = 'atmos_model::update_atmos_model_state'
+ 
+     ! Advance time
+-    !Atmos % Time = Atmos % Time + Atmos % Time_step
+-    Atmos % CurrTime = Atmos % CurrTime + Atmos % TimeStep
++    do_advance = .true.
++    if (present(advance_time)) do_advance = advance_time
++    if (do_advance) then
++       Atmos % CurrTime = Atmos % CurrTime + Atmos % TimeStep
++    endif
++
++    ! Keep the CCPP calendar and step counter consistent with the model clock.
++    call ESMF_TimeIntervalGet(Atmos % CurrTime - Atmos % StartTime, s=forecast_seconds, rc=rc)
++    if (rc /= ESMF_SUCCESS) call mpas_log_write(subname // " ERROR: failed to compute forecast seconds", &
++         messageType=MPAS_LOG_CRIT)
++
++    call ESMF_TimeGet(Atmos % CurrTime, YY=yy, MM=mm, DD=dd, H=hh, M=mn, S=ss, rc=rc)
++    if (rc /= ESMF_SUCCESS) call mpas_log_write(subname // " ERROR: failed to read current model time", &
++         messageType=MPAS_LOG_CRIT)
++
++    UFSATM_control % jdat(:) = 0
++    UFSATM_control % jdat(1) = yy
++    UFSATM_control % jdat(2) = mm
++    UFSATM_control % jdat(3) = dd
++    UFSATM_control % jdat(4) = 0
++    UFSATM_control % jdat(5) = hh
++    UFSATM_control % jdat(6) = mn
++    UFSATM_control % jdat(7) = ss
++    UFSATM_control % jdat(8) = 0
++
++    UFSATM_control % sec = real(forecast_seconds, kind=MPAS_kind_phys)
++    UFSATM_control % phour = UFSATM_control % sec / con_hr
++    UFSATM_control % fhour = (UFSATM_control % sec + UFSATM_control % dtp) / con_hr
++    if (UFSATM_control % fhzero > 0.0_MPAS_kind_phys) then
++       UFSATM_control % zhour = mod(UFSATM_control % phour, UFSATM_control % fhzero)
++    else
++       UFSATM_control % zhour = UFSATM_control % phour
++    endif
++    if (UFSATM_control % dtp <= 0.0_MPAS_kind_phys) then
++       call mpas_log_write(subname // " ERROR: non-positive CCPP physics timestep", &
++            messageType=MPAS_LOG_CRIT)
++    endif
++    UFSATM_control % kdt = nint((UFSATM_control % sec + UFSATM_control % dtp) / UFSATM_control % dtp)
++    UFSATM_control % first_time_step = (UFSATM_control % kdt == 1)
+   end subroutine update_atmos_model_state
+ 
+   !> #########################################################################################
+@@ -467,29 +735,56 @@ contains
+     close(funit)
+   end subroutine get_number_tracers
+   !> #########################################################################################
+-  !> Internal procedure to get tracer names from the tracer table file.
+-  !> ach line of the tracer table is of this format: (a10,a,a40,a,a10,a,i1)
++  !> Internal procedure to get tracer names, units and types from the tracer table file.
++  !> Each line of the tracer table has four comma-separated fields:
++  !> name, long name, units, type.
+   !>
+   !> #########################################################################################
+-  subroutine get_tracer_names(funit, fname, ntracers, nwat)
++  subroutine get_tracer_names(funit, fname, ntracers, nwat, tracer_types)
+     integer,          intent(inout) :: funit
+     character(len=*), intent(in)    :: fname
+     integer,          intent(in)    :: ntracers
+     integer,          intent(out)   :: nwat
++    integer,          intent(out)   :: tracer_types(ntracers)
+ 
+-    integer :: itracer, status
++    integer :: itracer, status, comma1, comma2, comma3, relpos
++    character(len=256) :: line
+     character(len=10) :: tracer_name
+-    character(len=1) :: c1,c2,c3
+-    character(len=40) :: tracer_long_name
+-    character(len=10) :: tracer_unit
++    character(len=32) :: tracer_units
+     integer :: tracer_type
+ 
+     nwat = 0
+     is_water_species(:) = .false.
++    tracer_types(:) = 0
+     open(newunit=funit,file=trim(fname),status='unknown')
+     do itracer=1,ntracers
+-       read(funit, "(a10,a,a40,a,a10,a,i1)",iostat=status) tracer_name,c1,tracer_long_name,c2,tracer_unit,c3,tracer_type
++       read(funit, "(a)",iostat=status) line
++       if (status /= 0) then
++          write(*,'(a,1x,a,1x,i0,1x,i0)') 'ERROR: failed to read tracer table', &
++               trim(fname), itracer, status
++          stop 74
++       end if
++       comma1 = index(line, ',')
++       relpos = index(line(comma1+1:), ',')
++       comma2 = comma1 + relpos
++       relpos = index(line(comma2+1:), ',')
++       comma3 = comma2 + relpos
++       if (comma1 <= 1 .or. comma2 <= comma1 .or. comma3 <= comma2) then
++          write(*,'(a,1x,a,1x,i0,1x,a)') 'ERROR: malformed tracer table', &
++               trim(fname), itracer, trim(line)
++          stop 75
++       end if
++       tracer_name = adjustl(line(1:comma1-1))
++       tracer_units = adjustl(line(comma2+1:comma3-1))
++       read(line(comma3+1:), *, iostat=status) tracer_type
++       if (status /= 0) then
++          write(*,'(a,1x,a,1x,i0,1x,a)') 'ERROR: invalid tracer type in tracer table', &
++               trim(fname), itracer, trim(line(comma3+1:))
++          stop 76
++       end if
+        constituent_name(itracer) = tracer_name
++       constituent_units(itracer) = tracer_units
++       tracer_types(itracer) = tracer_type
+        if (tracer_type == 0) then
+           is_water_species(itracer) = .true.
+           nwat = nwat+1
+diff --git a/mpas/module_fcst_grid_comp.F90 b/mpas/module_fcst_grid_comp.F90
+index cd0d0a2..88419ed 100644
+--- a/mpas/module_fcst_grid_comp.F90
++++ b/mpas/module_fcst_grid_comp.F90
+@@ -11,8 +11,7 @@ module module_fcst_grid_comp
+   use esmf
+   use nuopc
+   use atmos_model_mod,    only: atmos_model_init, atmos_model_end, atmos_control_type
+-  use atmos_model_mod,    only: atmos_model_radiation_physics, atmos_model_dynamics,        &
+-                                atmos_model_microphysics, update_atmos_model_state
++  use atmos_model_mod,    only: atmos_model_run_coupled_interval, update_atmos_model_state
+   use module_mpas_config, only: dt_atmos, fcst_mpi_comm, fcst_ntasks, calendar
+   use CCPP_data,          only: GFS_control
+   use mpas_log,            only : mpas_log_write
+@@ -297,10 +296,8 @@ contains
+        Atmos%isAtCapTime = .false.
+     endif
+     
+-    ! Call forecast integration subroutines...
+-    call atmos_model_radiation_physics (Atmos)
+-    call atmos_model_dynamics (Atmos)
+-    call atmos_model_microphysics (Atmos)
++    ! Call forecast integration subroutines for one coupling interval.
++    call atmos_model_run_coupled_interval(Atmos)
+ 
+     ! Timing info (debug mode)
+     if (mype == 0) write(*,'(A,I16,A,F16.6)')'PASS(fcstRUN phase 1), n_atmsteps = ', &
+diff --git a/mpas/ufs_mpas_subdriver.F90 b/mpas/ufs_mpas_subdriver.F90
+index 534c0b1..45a0b84 100644
+--- a/mpas/ufs_mpas_subdriver.F90
++++ b/mpas/ufs_mpas_subdriver.F90
+@@ -42,6 +42,7 @@ module ufs_mpas_subdriver
+   public :: MPAS_control_type
+   public :: ufs_mpas_init
+   public :: ufs_mpas_run
++  public :: ufs_mpas_refresh_diagnostics
+ 
+   logical :: init_lbc    = .true.
+   integer :: nRecord_lbc = 1
+@@ -136,7 +137,7 @@ contains
+     type (field3dReal), pointer :: scalarsField
+     character (len=StrKIND), pointer :: initial_time, config_start_time
+     integer, pointer :: num_scalars, mpas_from_ufs_cnst2(:), ufs_from_mpas_cnst2(:)
+-    logical, pointer :: config_apply_lbcs
++    logical, pointer :: config_apply_lbcs, config_do_restart
+     logical :: file_exists
+ 
+     ! Setup MPAS infrastructure
+@@ -169,7 +170,11 @@ contains
+     ! 3) *_setup_core to assign the setup_log function pointer
+     domain_ptr % core % git_version = 'unknown'
+     domain_ptr % core % build_target = 'N/A'
+-    ierr = domain_ptr % core % setup_log(domain_ptr % logInfo, domain_ptr, unitNumbers=logUnits)
++    if (Cfg % me == Cfg % master) then
++       ierr = domain_ptr % core % setup_log(domain_ptr % logInfo, domain_ptr, unitNumbers=logUnits)
++    else
++       ierr = domain_ptr % core % setup_log(domain_ptr % logInfo, domain_ptr)
++    end if
+     if ( ierr /= 0 ) then
+        call mpas_log_write(subname // " Log setup failed for MPAS-A dycore", messageType=MPAS_LOG_CRIT)
+     end if
+@@ -184,11 +189,19 @@ contains
+        call mpas_log_write(subname // " Cannot find MPAS namelist file, input.nml", messageType=MPAS_LOG_CRIT)
+     end if
+ 
++    nullify(config_do_restart)
++    call mpas_pool_get_config(domain_ptr % configs, 'config_do_restart', config_do_restart)
++
+     ! Set forecast start time (config_start_time)
+     ndate1 = time_start(1)*10000 + time_start(2)*100 + time_start(3)
+     tod    = time_start(4)*3600  + time_start(5)*60  + time_start(6)
+-    call mpas_pool_add_config(domain_ptr % configs, 'config_start_time', date2yyyymmdd(ndate1)//'_'//sec2hms(tod))
+-    call mpas_log_write('config_start_time = '//date2yyyymmdd(ndate1)//'_'//sec2hms(tod))
++    if (associated(config_do_restart) .and. config_do_restart) then
++       call mpas_pool_add_config(domain_ptr % configs, 'config_start_time', 'file')
++       call mpas_log_write('config_start_time = file (restart_timestamp)')
++    else
++       call mpas_pool_add_config(domain_ptr % configs, 'config_start_time', date2yyyymmdd(ndate1)//'_'//sec2hms(tod))
++       call mpas_log_write('config_start_time = '//date2yyyymmdd(ndate1)//'_'//sec2hms(tod))
++    endif
+ 
+     ! Set forecast end time (config_stop_time)
+     ndate2 = time_end(1)*10000   + time_end(2)*100   + time_end(3)
+@@ -433,6 +446,7 @@ contains
+     !
+     call mpas_pool_get_config(domain_ptr % blocklist % configs, 'config_do_restart', config_do_restart)
+     call mpas_pool_get_config(domain_ptr % blocklist % configs, 'config_dt', dt)
++    Cfg % restart = config_do_restart
+ 
+     !
+     ! Read in initial-conditions
+@@ -456,9 +470,14 @@ contains
+        call mpas_log_write('Reading in MPAS restart stream.')
+        call dyn_mpas_read_write_stream(clock, 'r', 'restart', pio_file_desc=pioid_restart, ierr=ierr, &
+                                        timeLevel=1, whence=mpas_NOW, nRecord=1, debug=debug)
+-    end if
+-
+-    if (.not. config_do_restart) then
++       if (ierr /= MPAS_STREAM_MGR_NOERR) then
++          call mpas_log_write(subname // " Could not read from ''restart'' stream ",messageType=MPAS_LOG_CRIT)
++       end if
++       call mpas_log_write('Synchronizing MPAS restart time levels')
++       call mpas_pool_get_subpool(domain_ptr % blocklist  % structs, 'state', state)
++       call mpas_pool_initialize_time_levels(state)
++       nullify (state)
++    else
+        call mpas_log_write('Initializing time levels')
+        call mpas_pool_get_subpool(domain_ptr % blocklist  % structs, 'state', state)
+        call mpas_pool_initialize_time_levels(state)
+@@ -467,9 +486,10 @@ contains
+ 
+     call mpas_log_write('Initializing atmospheric variables')
+ 
+-    ! How many calls to MPAS dycore for each ATMosphere time step?
+-    Cfg%dt_dycore = dt    ! DJS: Does this need to be here?
+-    n_atmos = dt_atmos/dt ! DJS: Does this need to be here?
++    ! The physics is called once per atmospheric time step (dt_atmos), so the
++    ! physics time step is dt_atmos.
++    Cfg%dt_dycore = real(dt_atmos, kind=RKIND)
++    n_atmos = dt_atmos/dt
+ 
+     !
+     ! Set startTimeStamp based on the start time of the simulation clock
+@@ -533,16 +553,188 @@ contains
+     call mpas_log_write('Initializing the dynamics')
+     call mpas_atm_dynamics_init(domain_ptr)
+ 
++    call ufs_mpas_refresh_diagnostics('after_atm_core_init')
++
+     call mpas_log_write('Successful initialization of MPAS dynamical core')
+ 
+   end subroutine ufs_mpas_atm_core_init
+ 
++  !> Recompute MPAS output diagnostics, including the reconstructed cell-centered
++  !> winds used by the physics, after the host changes the MPAS prognostic state.
++  subroutine ufs_mpas_refresh_diagnostics(reason)
++    use atm_core,                    only : atm_compute_output_diagnostics
++    use mpas_derived_types,          only : mpas_pool_type
++    use mpas_pool_routines,          only : mpas_pool_get_array, mpas_pool_get_subpool
++    use mpas_vector_reconstruction,  only : mpas_reconstruct
++
++    character(len=*), intent(in) :: reason
++
++    type(mpas_pool_type), pointer :: state
++    type(mpas_pool_type), pointer :: mesh
++    type(mpas_pool_type), pointer :: diag
++    real(kind=RKIND), dimension(:,:), pointer :: u_edge
++    real(kind=RKIND), dimension(:,:), pointer :: uReconstructX
++    real(kind=RKIND), dimension(:,:), pointer :: uReconstructY
++    real(kind=RKIND), dimension(:,:), pointer :: uReconstructZ
++    real(kind=RKIND), dimension(:,:), pointer :: uReconstructZonal
++    real(kind=RKIND), dimension(:,:), pointer :: uReconstructMeridional
++
++    call mpas_log_write('Refreshing MPAS output diagnostics: '//trim(reason))
++    call mpas_pool_get_subpool(domain_ptr % blocklist % structs, 'state', state)
++    call mpas_pool_get_subpool(domain_ptr % blocklist % structs, 'mesh', mesh)
++    call mpas_pool_get_subpool(domain_ptr % blocklist % structs, 'diag', diag)
++
++    call atm_compute_output_diagnostics(state, 1, diag, mesh)
++    call mpas_pool_get_array(state, 'u', u_edge, timeLevel=1)
++    call mpas_pool_get_array(diag, 'uReconstructX', uReconstructX)
++    call mpas_pool_get_array(diag, 'uReconstructY', uReconstructY)
++    call mpas_pool_get_array(diag, 'uReconstructZ', uReconstructZ)
++    call mpas_pool_get_array(diag, 'uReconstructZonal', uReconstructZonal)
++    call mpas_pool_get_array(diag, 'uReconstructMeridional', uReconstructMeridional)
++    call mpas_reconstruct(mesh, u_edge, uReconstructX, uReconstructY, uReconstructZ, &
++                          uReconstructZonal, uReconstructMeridional)
++
++    nullify(state)
++    nullify(mesh)
++    nullify(diag)
++    nullify(u_edge)
++    nullify(uReconstructX)
++    nullify(uReconstructY)
++    nullify(uReconstructZ)
++    nullify(uReconstructZonal)
++    nullify(uReconstructMeridional)
++  end subroutine ufs_mpas_refresh_diagnostics
++
++  !> Recompute the solve diagnostics used by atm_do_timestep (pv_edge, rho_edge, w)
++  !> from the current prognostic state, so that they are consistent after a restart
++  !> or after the host changes the state.
++  subroutine ufs_mpas_refresh_solve_diagnostics(reason)
++    use atm_time_integration,        only : atm_compute_solve_diagnostics
++    use atm_time_integration,        only : ke_vertex, ke_edge
++    use mpas_atm_halos,              only : exchange_halo_group
++    use mpas_derived_types,          only : mpas_pool_type
++    use mpas_domain_routines,        only : mpas_pool_get_dimension
++    use mpas_pool_routines,          only : mpas_pool_get_config, mpas_pool_get_subpool
++
++    character(len=*), intent(in) :: reason
++
++    type(mpas_pool_type), pointer :: state
++    type(mpas_pool_type), pointer :: mesh
++    type(mpas_pool_type), pointer :: diag
++    real(kind=RKIND), pointer :: config_dt
++    logical, pointer :: config_scalar_advection
++    logical, pointer :: config_split_dynamics_transport
++    integer, pointer :: nEdges
++    integer, pointer :: nVertices
++    integer, pointer :: nVertLevelsLocal
++    integer, pointer :: nThreads
++    integer, dimension(:), pointer :: cellThreadStart
++    integer, dimension(:), pointer :: cellThreadEnd
++    integer, dimension(:), pointer :: vertexThreadStart
++    integer, dimension(:), pointer :: vertexThreadEnd
++    integer, dimension(:), pointer :: edgeThreadStart
++    integer, dimension(:), pointer :: edgeThreadEnd
++    integer :: thread
++    integer :: k
++    integer :: ierr
++
++    call mpas_log_write('Refreshing MPAS solve diagnostics: '//trim(reason))
++
++    nullify(state)
++    nullify(mesh)
++    nullify(diag)
++    nullify(config_dt)
++    nullify(config_scalar_advection)
++    nullify(config_split_dynamics_transport)
++    nullify(nEdges)
++    nullify(nVertices)
++    nullify(nVertLevelsLocal)
++    nullify(nThreads)
++    nullify(cellThreadStart)
++    nullify(cellThreadEnd)
++    nullify(vertexThreadStart)
++    nullify(vertexThreadEnd)
++    nullify(edgeThreadStart)
++    nullify(edgeThreadEnd)
++
++    call mpas_pool_get_subpool(domain_ptr % blocklist % structs, 'state', state)
++    call mpas_pool_get_subpool(domain_ptr % blocklist % structs, 'mesh', mesh)
++    call mpas_pool_get_subpool(domain_ptr % blocklist % structs, 'diag', diag)
++    call mpas_pool_get_config(domain_ptr % blocklist % configs, 'config_dt', config_dt)
++    call mpas_pool_get_config(domain_ptr % blocklist % configs, 'config_scalar_advection', &
++                              config_scalar_advection)
++    call mpas_pool_get_config(domain_ptr % blocklist % configs, 'config_split_dynamics_transport', &
++                              config_split_dynamics_transport)
++
++    call mpas_pool_get_dimension(domain_ptr % blocklist % dimensions, 'nEdges', nEdges)
++    call mpas_pool_get_dimension(domain_ptr % blocklist % dimensions, 'nVertices', nVertices)
++    call mpas_pool_get_dimension(domain_ptr % blocklist % dimensions, 'nVertLevels', nVertLevelsLocal)
++    call mpas_pool_get_dimension(domain_ptr % blocklist % dimensions, 'nThreads', nThreads)
++    call mpas_pool_get_dimension(domain_ptr % blocklist % dimensions, 'cellThreadStart', cellThreadStart)
++    call mpas_pool_get_dimension(domain_ptr % blocklist % dimensions, 'cellThreadEnd', cellThreadEnd)
++    call mpas_pool_get_dimension(domain_ptr % blocklist % dimensions, 'vertexThreadStart', vertexThreadStart)
++    call mpas_pool_get_dimension(domain_ptr % blocklist % dimensions, 'vertexThreadEnd', vertexThreadEnd)
++    call mpas_pool_get_dimension(domain_ptr % blocklist % dimensions, 'edgeThreadStart', edgeThreadStart)
++    call mpas_pool_get_dimension(domain_ptr % blocklist % dimensions, 'edgeThreadEnd', edgeThreadEnd)
++
++    if (.not. associated(state) .or. .not. associated(mesh) .or. .not. associated(diag) .or. &
++        .not. associated(config_dt) .or. .not. associated(nEdges) .or. &
++        .not. associated(nVertices) .or. .not. associated(nVertLevelsLocal) .or. &
++        .not. associated(nThreads) .or. .not. associated(cellThreadStart) .or. &
++        .not. associated(cellThreadEnd) .or. .not. associated(vertexThreadStart) .or. &
++        .not. associated(vertexThreadEnd) .or. .not. associated(edgeThreadStart) .or. &
++        .not. associated(edgeThreadEnd)) then
++       call mpas_log_write('Failed to refresh MPAS solve diagnostics: missing pool/config/dimension', &
++                           messageType=MPAS_LOG_CRIT)
++    endif
++
++    if (allocated(ke_vertex)) deallocate(ke_vertex)
++    if (allocated(ke_edge)) deallocate(ke_edge)
++    allocate(ke_vertex(nVertLevelsLocal, nVertices+1))
++    allocate(ke_edge(nVertLevelsLocal, nEdges+1))
++    do k = 1, nVertLevelsLocal
++       ke_vertex(k,nVertices+1) = 0.0_RKIND
++       ke_edge(k,nEdges+1) = 0.0_RKIND
++    enddo
++
++!$OMP PARALLEL DO
++    do thread=1,nThreads
++       call atm_compute_solve_diagnostics(config_dt, state, 1, diag, mesh, &
++                                          domain_ptr % blocklist % configs, &
++                                          cellThreadStart(thread), cellThreadEnd(thread), &
++                                          vertexThreadStart(thread), vertexThreadEnd(thread), &
++                                          edgeThreadStart(thread), edgeThreadEnd(thread))
++    enddo
++!$OMP END PARALLEL DO
++
++    deallocate(ke_vertex)
++    deallocate(ke_edge)
++
++    if (associated(config_scalar_advection) .and. associated(config_split_dynamics_transport)) then
++       if (config_scalar_advection .and. (.not. config_split_dynamics_transport)) then
++          call exchange_halo_group(domain_ptr, 'dynamics:w,pv_edge,rho_edge,scalars', ierr=ierr)
++       else
++          call exchange_halo_group(domain_ptr, 'dynamics:w,pv_edge,rho_edge', ierr=ierr)
++       endif
++    else
++       call exchange_halo_group(domain_ptr, 'dynamics:w,pv_edge,rho_edge', ierr=ierr)
++    endif
++    if (ierr /= 0) then
++       call mpas_log_write('Failed to exchange halo layers after MPAS solve diagnostic refresh', &
++                           messageType=MPAS_LOG_CRIT)
++    endif
++
++    nullify(state)
++    nullify(mesh)
++    nullify(diag)
++  end subroutine ufs_mpas_refresh_solve_diagnostics
++
+   !> #########################################################################################
+   !> Routine to call MPAS dynamical core
+   !> Loop over dynamical time-step(s) and increment MPAS state (timelevel 1->2)
+   !>
+   !> #########################################################################################
+-  subroutine ufs_mpas_run(mpasClock, outClock, debug)
++  subroutine ufs_mpas_run(mpasClock, outClock, debug, cap_step_index)
+     ! MPAS
+     use atm_core,             only : atm_do_timestep, atm_compute_output_diagnostics
+     use mpas_domain_routines, only : mpas_pool_get_dimension
+@@ -551,6 +743,7 @@ contains
+     use mpas_constants,       only : rvord
+     use mpas_pool_routines,   only : mpas_pool_get_config, mpas_pool_get_subpool
+     use mpas_pool_routines,   only : mpas_pool_shift_time_levels, mpas_pool_get_array
++    use mpas_pool_routines,   only : mpas_pool_initialize_time_levels
+     use mpas_timer,           only : mpas_timer_start, mpas_timer_stop
+     use mpas_timekeeping,     only : mpas_advance_clock, mpas_get_clock_time, mpas_get_time
+     use mpas_timekeeping,     only : mpas_NOW, mpas_is_clock_stop_time, mpas_dmpar_get_time
+@@ -558,6 +751,7 @@ contains
+     ! Arguments
+     real(kind=R8KIND), intent(inout) :: mpasClock,outClock
+     logical, intent(in   ) :: debug
++    integer, intent(in), optional :: cap_step_index
+     ! Locals
+     character(len=*), parameter :: subname = 'ufs_mpas_run::ufs_mpas_run'
+     real (kind=RKIND), pointer :: config_dt
+@@ -565,6 +759,9 @@ contains
+     type (mpas_Time_type) :: timeNow, timeStop,timeLBCnew
+     character(len=StrKIND) :: timeStamp, timeStampOutFile
+     integer :: ierr, itime, itimestep, iout
++    integer :: expected_completed_dycore_timesteps
++    integer :: run_interval_seconds
++    integer, save :: total_dycore_timesteps = 0
+     real (kind=R8KIND) :: integ_start_time, integ_stop_time
+     logical, pointer :: config_apply_lbcs
+     type(mpas_timeinterval_type) :: mpas_time_interval, mpas_output_interval, mpas_restart_interval
+@@ -577,11 +774,31 @@ contains
+     call mpas_pool_get_subpool(domain_ptr % blocklist % structs, 'state', state)
+     call mpas_pool_get_subpool(domain_ptr % blocklist % structs, 'diag',  diag)
+     call mpas_pool_get_subpool(domain_ptr % blocklist % structs, 'mesh',  mesh)
+-    call atm_compute_output_diagnostics(state, 1, diag, mesh)
++    call mpas_log_write('Synchronizing MPAS dycore time levels before timestep')
++    call mpas_pool_initialize_time_levels(state)
++    call ufs_mpas_refresh_diagnostics('before_dycore_timestep')
++    call ufs_mpas_refresh_solve_diagnostics('before_dycore_timestep')
+ 
+     ! Grab runtime configuration
+     call mpas_pool_get_config( domain_ptr % blocklist % configs, 'config_dt',         config_dt)
+     call mpas_pool_get_config( domain_ptr % blocklist % configs, 'config_apply_lbcs', config_apply_lbcs)
++
++    run_interval_seconds = dt_atmos
++    if (run_interval_seconds <= 0) then
++       call mpas_log_write(subname // ' invalid non-positive integration interval', messageType=MPAS_LOG_CRIT)
++    endif
++    if (real(run_interval_seconds, kind=RKIND) /= config_dt) then
++       call mpas_log_write(subname // ' dt_atmos must equal config_dt', &
++            messageType=MPAS_LOG_CRIT)
++    endif
++
++    if (present(cap_step_index)) then
++       expected_completed_dycore_timesteps = nint(real(max(0, cap_step_index - 1), kind=RKIND) * &
++            real(run_interval_seconds, kind=RKIND) / config_dt)
++       if (expected_completed_dycore_timesteps > total_dycore_timesteps) then
++          total_dycore_timesteps = expected_completed_dycore_timesteps
++       endif
++    endif
+     
+     ! Set up clock
+     timeNow  = mpas_get_clock_time(clock, mpas_NOW, ierr=ierr)
+@@ -596,7 +813,7 @@ contains
+     endif
+ 
+     ! Set dycore interval
+-    call MPAS_set_timeInterval(mpas_time_interval, S=dt_atmos, ierr=ierr)
++    call MPAS_set_timeInterval(mpas_time_interval, S=run_interval_seconds, ierr=ierr)
+     if (ierr /= 0) then
+        call mpas_log_write(subname // ' Failed to set dynamics time step',messageType=MPAS_LOG_CRIT)
+     endif
+@@ -624,6 +841,7 @@ contains
+     call mpas_log_write('MPAS dynamics start timestep')
+     do while (timeNow .LT. timeStop)
+        itimestep = itimestep + 1
++       total_dycore_timesteps = total_dycore_timesteps + 1
+ 
+        call mpas_get_time(curr_time=timeNow, dateTimeString=timeStamp, ierr=ierr)
+        if ( ierr /= 0 ) then
+@@ -650,7 +868,7 @@ contains
+        ! Integrate forward one dycore time step
+        call mpas_timer_start('time integration')
+        call mpas_dmpar_get_time(integ_start_time)
+-       call atm_do_timestep(domain_ptr, config_dt, itimestep)
++       call atm_do_timestep(domain_ptr, config_dt, total_dycore_timesteps)
+        call mpas_dmpar_get_time(integ_stop_time)
+        call mpas_timer_stop('time integration')
+        call mpas_log_write(' Timing for integration step: $r s', realArgs=(/real(integ_stop_time - integ_start_time, kind=RKIND)/))
+@@ -693,16 +911,22 @@ contains
+     call create_file_timeStamp(timeStop,timeStampOutFile)
+ 
+     ! Output stream
+-    if (timeStop .EQ. mpas_output_times(out_file_index)) then
+-       call ufs_mpas_write("output", timeStampOutFile, debug)
+-       out_file_index = out_file_index + 1
++    if (allocated(mpas_output_times)) then
++       if (out_file_index <= size(mpas_output_times)) then
++          if (timeStop .EQ. mpas_output_times(out_file_index)) then
++             call ufs_mpas_write("output", timeStampOutFile, debug)
++             out_file_index = out_file_index + 1
++          end if
++       end if
+     end if
+ 
+     ! Restart stream
+     if (allocated(mpas_restart_times)) then
+-       if (timeStop .EQ. mpas_restart_times(restart_file_index)) then
+-          call ufs_mpas_write("restart", timeStampOutFile, debug)
+-          restart_file_index = restart_file_index + 1
++       if (restart_file_index <= size(mpas_restart_times)) then
++          if (timeStop .EQ. mpas_restart_times(restart_file_index)) then
++             call ufs_mpas_write("restart", timeStampOutFile, debug)
++             restart_file_index = restart_file_index + 1
++          end if
+        end if
+     end if
+ 
+@@ -784,6 +1008,7 @@ contains
+     integer                 :: mpas_pio_stride                     = 1
+     ! Namelist assimilation
+     logical                 :: mpas_jedi_da                        = .false.
++    logical                 :: mpas_ufs_ccpp_gwd_static            = .false.
+     ! Namelist decomposition
+     character (len=StrKIND) :: mpas_block_decomp_file_prefix       = 'x1.40962.graph.info.part.'
+     ! Namelist restart
+@@ -813,7 +1038,7 @@ contains
+     !
+     namelist /mpas_io/ mpas_pio_num_iotasks, mpas_pio_stride
+     !
+-    namelist /mpas_assimilation/ mpas_jedi_da
++    namelist /mpas_assimilation/ mpas_jedi_da, mpas_ufs_ccpp_gwd_static
+     !
+     namelist /mpas_decomposition/ mpas_block_decomp_file_prefix
+     !
+@@ -924,6 +1149,7 @@ contains
+     call mpi_bcast(mpas_pio_stride,                     1, mpi_integer,   master, mpicomm, mpierr)
+     !
+     call mpi_bcast(mpas_jedi_da,                        1, mpi_logical,   master, mpicomm, mpierr)
++    call mpi_bcast(mpas_ufs_ccpp_gwd_static,            1, mpi_logical,   master, mpicomm, mpierr)
+     !
+     call mpi_bcast(mpas_block_decomp_file_prefix, StrKIND, mpi_character, master, mpicomm, mpierr)
+     !
+@@ -986,6 +1212,7 @@ contains
+     call mpas_pool_add_config(configPool, 'config_pio_stride',                     mpas_pio_stride)
+     !
+     call mpas_pool_add_config(configPool, 'config_jedi_da',                        mpas_jedi_da)
++    call mpas_pool_add_config(configPool, 'config_ufs_ccpp_gwd_static',            mpas_ufs_ccpp_gwd_static)
+     !
+     call mpas_pool_add_config(configPool, 'config_block_decomp_file_prefix',       mpas_block_decomp_file_prefix)
+     !
+@@ -1050,6 +1277,7 @@ contains
+        call mpas_log_write('   mpas_pio_num_iotasks                = '//int2str(mpas_pio_num_iotasks))
+        call mpas_log_write('   mpas_pio_stride                     = '//int2str(mpas_pio_stride))
+        call mpas_log_write('   mpas_jedi_da                        = '//log2str(mpas_jedi_da))
++       call mpas_log_write('   mpas_ufs_ccpp_gwd_static            = '//log2str(mpas_ufs_ccpp_gwd_static))
+        call mpas_log_write('   mpas_block_decomp_file_prefix       = '//trim(mpas_block_decomp_file_prefix))
+        call mpas_log_write('   mpas_do_restart                     = '//log2str(mpas_do_restart))
+        call mpas_log_write('   mpas_print_global_minmax_vel        = '//log2str(mpas_print_global_minmax_vel))
