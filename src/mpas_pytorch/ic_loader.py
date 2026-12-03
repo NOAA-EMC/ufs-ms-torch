@@ -468,7 +468,10 @@ def _synthesize_advective_stencil_fields(
         # ``-(dcEdge**2) * coefficient / 12``.  Precomputing
         # ``-(dcEdge**2)/12`` changes the rounded static operator and that
         # difference feeds every horizontal transport call.
-        dc_squared = dc_edge[edge_row] ** 2
+        # ``dcEdge**2`` is one multiplication in the Fortran. A NumPy scalar's ``** 2`` calls pow(), which
+        # rounds differently for some float64 lengths (44 of the 30720 x1.10242 edges of a float64 IC).
+        dc = float(dc_edge[edge_row])
+        dc_squared = dc * dc
         edge_adv[:n] = -(dc_squared) * edge_adv[:n] / 12.0
         edge_adv_3rd[:n] = -(dc_squared) * edge_adv_3rd[:n] / 12.0
 

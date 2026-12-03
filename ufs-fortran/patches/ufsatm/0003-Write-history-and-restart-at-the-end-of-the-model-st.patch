@@ -1,0 +1,117 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Xiaoxu Tian <ianicweather@gmail.com>
+Date: Thu, 3 Dec 2026 14:12:49 -0500
+Subject: [PATCH] Write history and restart at the end of the model step
+
+- The output and restart streams were written at the end of the MPAS
+  dynamics, before the microphysics of the same step. History files then
+  held a state without that step's condensation and precipitation, and
+  restart files a state the next step does not start from.
+- Write both streams after microphysics, from the refreshed diagnostics,
+  so they hold the state at the end of the whole step.
+---
+ mpas/atmos_model.F90        |  3 +++
+ mpas/ufs_mpas_subdriver.F90 | 42 ++++++++++++++++++++++++-------------
+ 2 files changed, 31 insertions(+), 14 deletions(-)
+
+diff --git a/mpas/atmos_model.F90 b/mpas/atmos_model.F90
+index 234595b..e88526f 100644
+--- a/mpas/atmos_model.F90
++++ b/mpas/atmos_model.F90
+@@ -470,12 +470,15 @@ contains
+   !>
+   !> #########################################################################################
+   subroutine atmos_model_run_coupled_interval(Atmos)
++    use ufs_mpas_subdriver, only : ufs_mpas_write_streams
+     type(atmos_control_type), intent(inout) :: Atmos
+ 
+     call update_atmos_model_state(Atmos, advance_time=.false.)
+     call atmos_model_radiation_physics(Atmos)
+     call atmos_model_dynamics(Atmos)
+     call atmos_model_microphysics(Atmos)
++    ! History and restart hold the state at the end of the whole step, after microphysics.
++    call ufs_mpas_write_streams(outClock, debug)
+   end subroutine atmos_model_run_coupled_interval
+ 
+   !> #########################################################################################
+diff --git a/mpas/ufs_mpas_subdriver.F90 b/mpas/ufs_mpas_subdriver.F90
+index 45a0b84..846baab 100644
+--- a/mpas/ufs_mpas_subdriver.F90
++++ b/mpas/ufs_mpas_subdriver.F90
+@@ -42,6 +42,7 @@ module ufs_mpas_subdriver
+   public :: MPAS_control_type
+   public :: ufs_mpas_init
+   public :: ufs_mpas_run
++  public :: ufs_mpas_write_streams
+   public :: ufs_mpas_refresh_diagnostics
+ 
+   logical :: init_lbc    = .true.
+@@ -900,41 +901,54 @@ contains
+     call mpas_pool_get_subpool(domain_ptr % blocklist % structs, 'mesh',  mesh)
+     call atm_compute_output_diagnostics(state, 1, diag, mesh)
+ 
+-    !
+-    ! Write any output streams
+-    !
++  end subroutine ufs_mpas_run
++
++  !> #########################################################################################
++  !> Write the MPAS output and restart streams that are due at the current model time. The host
++  !> calls this at the end of a complete model step, after microphysics, so that history and
++  !> restart files hold the state the next step starts from.
++  !> #########################################################################################
++  subroutine ufs_mpas_write_streams(outClock, debug)
++    use mpas_derived_types,   only : mpas_Time_type
++    use mpas_kind_types,      only : StrKIND, R8KIND
++    use mpas_timekeeping,     only : mpas_get_clock_time, mpas_get_time, mpas_NOW, operator(.EQ.)
++    real(kind=R8KIND), intent(inout) :: outClock
++    logical, intent(in) :: debug
++    character(len=*), parameter :: subname = 'ufs_mpas_subdriver::ufs_mpas_write_streams'
++    type (mpas_Time_type) :: timeNow
++    character(len=StrKIND) :: timeStamp, timeStampOutFile
++    integer :: ierr
++    real (kind=RKIND) :: start_time, stop_time
++
+     start_time = MPI_Wtime()
+-    call mpas_get_time(curr_time=timeStop, dateTimeString=timeStamp, ierr=ierr)
+-    if ( ierr /= 0 ) then
+-       call mpas_log_write(subname // ' Failed to get time timeStop"',messageType=MPAS_LOG_CRIT)
++    timeNow = mpas_get_clock_time(clock, mpas_NOW, ierr=ierr)
++    if (ierr /= 0) then
++       call mpas_log_write(subname // ' Failed to get clock_time for "mpas_NOW"', messageType=MPAS_LOG_CRIT)
+     end if
+-    call create_file_timeStamp(timeStop,timeStampOutFile)
++    call mpas_get_time(curr_time=timeNow, dateTimeString=timeStamp, ierr=ierr)
++    call create_file_timeStamp(timeNow, timeStampOutFile)
+ 
+-    ! Output stream
+     if (allocated(mpas_output_times)) then
+        if (out_file_index <= size(mpas_output_times)) then
+-          if (timeStop .EQ. mpas_output_times(out_file_index)) then
++          if (timeNow .EQ. mpas_output_times(out_file_index)) then
+              call ufs_mpas_write("output", timeStampOutFile, debug)
+              out_file_index = out_file_index + 1
+           end if
+        end if
+     end if
+-
+-    ! Restart stream
+     if (allocated(mpas_restart_times)) then
+        if (restart_file_index <= size(mpas_restart_times)) then
+-          if (timeStop .EQ. mpas_restart_times(restart_file_index)) then
++          if (timeNow .EQ. mpas_restart_times(restart_file_index)) then
+              call ufs_mpas_write("restart", timeStampOutFile, debug)
+              restart_file_index = restart_file_index + 1
+           end if
+        end if
+     end if
+ 
+-    ! Stop timer outClock
+     stop_time = MPI_Wtime()
+     outClock = outClock + (stop_time - start_time)
++  end subroutine ufs_mpas_write_streams
+ 
+-  end subroutine ufs_mpas_run
+ 
+   !> #########################################################################################
+   !> Procedure to read MPAS namelist(s).

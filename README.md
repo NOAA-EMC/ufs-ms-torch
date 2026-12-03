@@ -32,7 +32,9 @@ be differentiated in reverse and forward mode.
 4. Run on one GPU, or with `torchrun` on several, and read the speed from the run record of each process.
 
 Two cases are ready: 60 km (163,842 cells) and 24 km (1,024,002 cells). On one RTX PRO 6000 the 60 km case
-runs at 3.28 s per forecast hour (0.33 s per step) in float32 after the first compile.
+runs at 3.28 s per forecast hour (0.33 s per step) in float32 after the first compile. That first compile takes
+about 75 minutes, and about 8 minutes from a warm compile cache; `cases/README.md` shows how to keep the cache
+and shorten it. For a forecast of a few hours, run without `--compile`.
 
 ## Install
 
@@ -202,8 +204,11 @@ cases.
 
 ## Status
 
-CPU in float64 is the reference configuration. GPU and float32 runs work; their
-accuracy against the Fortran model is not yet established. Limited-area
+CPU in float64 is the reference configuration. There ufs-ms-torch and the Fortran
+model of `ufs-fortran/` give identical history files when PyTorch uses the system math
+library for `exp`, `log` and `pow`; with the stock wheels they differ by round-off, and
+the differences grow as round-off differences do (`ufs-fortran/README.md`). GPU and
+float32 runs work; their accuracy against the Fortran model is not yet established. Limited-area
 configurations with lateral boundary conditions are not supported.
 
 ## Tests

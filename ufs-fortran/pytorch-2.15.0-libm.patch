@@ -1,0 +1,59 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 142937a..c072d0f 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1215,11 +1215,7 @@ if(USE_PYTORCH_QNNPACK)
+ endif()
+ 
+ # Enable sleef on macOS with Apple silicon by default
+-if((${CMAKE_SYSTEM_NAME} STREQUAL "Darwin") AND ("${CMAKE_SYSTEM_PROCESSOR}" STREQUAL "arm64"))
+-  message(STATUS "Running on macOS with Apple silicon")
+-  string(APPEND CMAKE_CXX_FLAGS " -DAT_BUILD_ARM_VEC256_WITH_SLEEF")
+-  add_compile_definitions(AT_BUILD_ARM_VEC256_WITH_SLEEF)
+-endif()
++# No SLEEF on macOS arm64: float64 exp, log and pow then call the system math library, as Fortran does.
+ 
+ # Enable sleef on Arm(R) architecture by default (except Android)
+ if((NOT ${CMAKE_SYSTEM_NAME} STREQUAL "Android")
+diff --git a/aten/src/ATen/cpu/vec/vec128/vec128_double_neon.h b/aten/src/ATen/cpu/vec/vec128/vec128_double_neon.h
+index 739ad6f..ca37dcc 100644
+--- a/aten/src/ATen/cpu/vec/vec128/vec128_double_neon.h
++++ b/aten/src/ATen/cpu/vec/vec128/vec128_double_neon.h
+@@ -490,26 +490,29 @@ Vectorized<double> inline minimum(
+   return vminq_f64(a, b);
+ }
+ 
++// clamp, clamp_min and clamp_max select as the scalar kernel does: on a signed-zero tie they keep the
++// argument, and they keep NaN. vmaxq_f64 and vminq_f64 choose +0 or -0, so vector lanes and the scalar
++// tail of one kernel could disagree.
+ template <>
+-Vectorized<double> inline clamp(
++Vectorized<double> inline clamp_min(
+     const Vectorized<double>& a,
+-    const Vectorized<double>& min,
+-    const Vectorized<double>& max) {
+-  return vminq_f64(max, vmaxq_f64(min, a));
++    const Vectorized<double>& min) {
++  return vbslq_f64(vcltq_f64(a, min), min, a);
+ }
+ 
+ template <>
+ Vectorized<double> inline clamp_max(
+     const Vectorized<double>& a,
+     const Vectorized<double>& max) {
+-  return vminq_f64(max, a);
++  return vbslq_f64(vcltq_f64(max, a), max, a);
+ }
+ 
+ template <>
+-Vectorized<double> inline clamp_min(
++Vectorized<double> inline clamp(
+     const Vectorized<double>& a,
+-    const Vectorized<double>& min) {
+-  return vmaxq_f64(min, a);
++    const Vectorized<double>& min,
++    const Vectorized<double>& max) {
++  return clamp_max(clamp_min(a, min), max);
+ }
+ 
+ template <>

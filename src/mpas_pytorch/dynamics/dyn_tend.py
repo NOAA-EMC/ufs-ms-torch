@@ -2472,8 +2472,11 @@ def _mixing_initialization_mixing_initialization_region(
             "and '2d_fixed'."
         )
 
+    # The Fortran's integer powers of these Python floats are products; ``**`` would call pow(), which rounds
+    # differently for many lengths.
+    len_disp_squared = config_len_disp * config_len_disp
     if horiz_mixing == "2d_smagorinsky":
-        h_mom_eddy_visc4 = config_visc4_2dsmag * config_len_disp**3
+        h_mom_eddy_visc4 = config_visc4_2dsmag * (len_disp_squared * config_len_disp)
         h_theta_eddy_visc4 = h_mom_eddy_visc4
     else:
         h_mom_eddy_visc4 = config_h_mom_eddy_visc4
@@ -2496,8 +2499,9 @@ def _mixing_initialization_mixing_initialization_region(
             v=v,
         )
         deformation = fct_sqrt_pos(d_diag * d_diag + d_off_diag * d_off_diag)
-        kdiff_cap = (0.01 * config_len_disp**2) * inv_dt
-        kdiff_raw = ((c_s * config_len_disp) ** 2) * deformation
+        kdiff_cap = (0.01 * len_disp_squared) * inv_dt
+        cs_len_disp = c_s * config_len_disp
+        kdiff_raw = (cs_len_disp * cs_len_disp) * deformation
         if smagorinsky_scale is not None:
             kdiff_raw = kdiff_raw * (smagorinsky_scale * smagorinsky_scale)
         kdiff_cell_patch = fct_min(

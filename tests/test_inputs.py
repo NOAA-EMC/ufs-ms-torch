@@ -124,3 +124,50 @@ def test_fetch_adds_the_aerosol_months_only_when_asked(tmp_path, monkeypatch):
         dest = tmp_path / f"run{int(flag)}"
         assert tool.fetch(manifest, dest, base_url=None, urls=None, jobs=1, all_aerosol_months=flag) == 0
         assert (dest / "aeroclim.m02.nc").exists() == present
+
+
+def test_start_time_comes_from_model_configure_as_in_the_fortran_host(tmp_path):
+    (tmp_path / "model_configure").write_text(
+        "start_year:              2023\nstart_month:             3\nstart_day:               10\n"
+        "start_hour:              15\nstart_minute:            0\nstart_second:            0\nnhours_fcst: 3\n")
+    # The Fortran model does not read config_start_time when model_configure gives the start.
+    start = native_case.configured_start(tmp_path, "2023-03-10_15.00.00:00")
+    assert start == native_case.datetime(2023, 3, 10, 15)
+
+
+def test_start_time_without_model_configure_is_the_namelist_value(tmp_path):
+    assert native_case.configured_start(tmp_path, "2024-05-21_00:00:00") == native_case.datetime(2024, 5, 21)
+    with pytest.raises(ValueError, match="YYYY-MM-DD_hh:mm:ss"):
+        native_case.configured_start(tmp_path, "2023-03-10_15.00.00:00")
+
+
+def test_advection_coefficients_square_the_cell_distance_as_one_product():
+    # MPAS computes -(dcEdge**2) * c / 12 with dcEdge**2 a single multiplication. For this float64 length
+    # (an edge of an x1.10242 initial condition) pow(dcEdge, 2) is one unit in the last place larger.
+    from mpas_pytorch.ic_loader import _synthesize_advective_stencil_fields
+
+    dc, dv = 243198.61082392198, 140000.0
+    mesh = {"nCells": 2, "nEdges": 1, "maxEdges": 1,
+            "cellsOnEdge": torch.tensor([[1, 2]]), "cellsOnCell": torch.tensor([[2], [1]]),
+            "nEdgesOnCell": torch.tensor([1, 1]),
+            "dcEdge": torch.tensor([dc, 0.0], dtype=torch.float64),
+            "dvEdge": torch.tensor([dv, 0.0], dtype=torch.float64)}
+    state = {"deriv_two": torch.ones((1, 2, 2), dtype=torch.float64)}
+    _synthesize_advective_stencil_fields(state, mesh, coef_3rd_order=0.25)
+    expected = (-(dc * dc) * 2.0 / 12.0 + 0.5) * dv
+    assert state["adv_coefs"][0, :2].tolist() == [expected, expected]
+
+
+def test_smagorinsky_fourth_order_viscosity_cubes_the_length_as_products():
+    # MPAS computes config_visc4_2dsmag * config_len_disp**3, and gfortran forms the cube as (L*L)*L.
+    # For this length pow(L, 3) rounds differently.
+    from mpas_pytorch.dynamics.dyn_tend import _mixing_initialization_mixing_initialization_region
+
+    length = 57621.988351
+    _, _, visc4, _ = _mixing_initialization_mixing_initialization_region(
+        rk_step=2, edge_count=1, n_vert_levels=1, config_horiz_mixing="2d_smagorinsky", cell_edge_relation=None,
+        defc_a_cell=None, defc_b_cell=None, u=torch.zeros(1, 1, dtype=torch.float64), v=None, c_s=0.125,
+        config_len_disp=length, inv_dt=1.0 / 720.0, config_h_theta_eddy_visc2=0.0, config_visc4_2dsmag=0.05,
+        config_h_mom_eddy_visc4=0.0, config_h_theta_eddy_visc4=0.0, config_mpas_cam_coef=0.0,
+        config_number_cam_damping_levels=0)
+    assert visc4 == 0.05 * ((length * length) * length)

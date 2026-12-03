@@ -295,6 +295,31 @@ def _ic_and_grid(run_dir: Path, namelist, ic_name: str | None) -> tuple[Path, st
     return ic, match.group(0), run_dir / f"{match.group(0)}.grid.nc"
 
 
+MODEL_CONFIGURE_START = ("start_year", "start_month", "start_day", "start_hour", "start_minute", "start_second")
+
+
+def configured_start(run_dir: Path, config_start_time: str) -> datetime:
+    """The forecast start time as the Fortran UFS host takes it.
+
+    With a ``model_configure`` in the folder the start comes from its ``start_*`` entries, and the
+    ``config_start_time`` of ``namelist.atmosphere`` is not read, as in the Fortran model. Without one
+    (the case folders of ``scripts/case.py``) it is ``config_start_time``.
+    """
+    path = Path(run_dir) / "model_configure"
+    if path.is_file():
+        entries = dict(line.split(":", 1) for line in path.read_text().splitlines() if ":" in line)
+        values = {key.strip(): value.split("#")[0].strip() for key, value in entries.items()}
+        missing = [key for key in MODEL_CONFIGURE_START if not values.get(key)]
+        if missing:
+            raise ValueError(f"model_configure has no {', '.join(missing)}")
+        return datetime(*(int(values[key]) for key in MODEL_CONFIGURE_START))
+    try:
+        return datetime.strptime(config_start_time, "%Y-%m-%d_%H:%M:%S")
+    except ValueError:
+        raise ValueError(f"config_start_time = '{config_start_time}' in namelist.atmosphere is not "
+                         "YYYY-MM-DD_hh:mm:ss; give it in that form or add the folder's model_configure") from None
+
+
 def runtime_inputs(run_dir: Path, *, ic_name: str | None = None,
                    physics_overrides: dict | None = None) -> dict[str, Path]:
     """Every file ``build_native_case`` reads, by role, at the path where it reads it.
@@ -450,8 +475,10 @@ def build_native_case(
                 config_len_disp=float(config["config_len_disp"]),
                 nominal_min_dc=float(d["nominalMinDc"][...]) if "nominalMinDc" in d.variables else None)
             config.update({name: length for name in ("config_len_disp", "len_disp") if name in config})
-    if start != datetime.strptime(config["config_start_time"], "%Y-%m-%d_%H:%M:%S"):
-        raise ValueError("initial-condition valid time differs from the configured start time")
+    configured = configured_start(run_dir, config["config_start_time"])
+    if start != configured:
+        raise ValueError(f"initial-condition valid time {start:%Y-%m-%d_%H:%M:%S} differs from the "
+                         f"configured start time {configured:%Y-%m-%d_%H:%M:%S}")
     identity = {}
     for name, path in (("input", ic), ("mesh", grid_file)):
         with path.open("rb") as stream:

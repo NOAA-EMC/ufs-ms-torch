@@ -12,7 +12,7 @@ Key modules:
 """
 
 # Written to and checked in history and restart files (io_schema.PACKAGE_VERSION).
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 
 from mpas_pytorch.atmosphere_model import (
     prepare_initial_state,

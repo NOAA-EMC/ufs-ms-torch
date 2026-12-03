@@ -110,6 +110,14 @@ On macOS, give torchrun a static rendezvous on the loopback address (`--rdzv_bac
 The first start compiles the model for the GPU, mesh and precision; the persistent cache shortens later starts of
 the same code. Rank 0 prints one line per output time with the wall time since the start.
 
+The compile cache is valid for the same code, PyTorch build, GPU model, mesh and precision. Put
+`TORCHINDUCTOR_CACHE_DIR` on a file system that outlives the job: the default, `torchinductor_$USER` in the
+temporary directory, is often cleared on batch nodes, and every job then compiles from the beginning. Most of a
+cold compile is the tuning of GPU kernel launch shapes. `TORCHINDUCTOR_COORDINATE_DESCENT_TUNING=0` turns that
+tuning off. The results stay the same, the first compile is much shorter, and later steps take about 4 % longer:
+ten steps of the 60 km case in float32 took 4.69 s instead of 4.53 s. For a forecast of a few hours, run without
+`--compile`.
+
 On a CPU, the 60 km case needs about 90 GB of host memory (peak 84 GiB on an Apple M3 Ultra); use a GPU for
 anything longer than a check.
 
