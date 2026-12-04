@@ -45,6 +45,9 @@ advection and diffusion, MEKE, bottom drag, shear and ePBL mixing, frazil, HYCOM
 restart carry and surface exports. Its functions run in float64 by default and support reverse- and
 forward-mode AD. `mom6_torch.ocean_interval.advance_ocean_interval` and `continue_ocean_interval` advance
 one coupling interval from MOM6 state and forcing tensors.
+As for the atmosphere (see Status), bitwise agreement with the original Fortran routines, and between
+the eager and compiled paths, needs PyTorch with the system math library for `exp`, `log` and `pow`;
+with the stock wheels they differ by round-off.
 
 This release has no ready-to-run ocean case or command-line driver, and the ocean is not coupled to
 the atmosphere model. Options outside the selected configuration are rejected. The translated MOM6 and

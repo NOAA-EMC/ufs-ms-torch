@@ -259,17 +259,17 @@ def _zero_fallback(op):
         return op.redispatch(keyset&_ZERO_BELOW,*args,**kwargs)
     return kernel
 def _zero_out(self,other,kind=None):
-    # other may arrive as a Python number (a wrapped scalar of the Tensor overload): it promotes as a scalar.
+    # Either operand may arrive as a Python number (a wrapped scalar of the Tensor overload): it promotes as a scalar.
     from torch._prims_common import ELEMENTWISE_TYPE_PROMOTION_KIND,elementwise_dtypes
-    tensor=isinstance(other,torch.Tensor)
-    device=other.device if tensor and self.device.type=="cpu" else self.device
+    a,b=(x if isinstance(x,torch.Tensor) else None for x in (self,other))
+    device=b.device if b is not None and (a is None or a.device.type=="cpu") else a.device
     dtype=elementwise_dtypes(self,other,type_promotion_kind=kind or ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT)[1]
-    return torch.broadcast_shapes(self.shape,other.shape if tensor else ()),dtype,device
+    return torch.broadcast_shapes(*(x.shape for x in (a,b) if x is not None)),dtype,device
 def _zero_tensor(x):
     return isinstance(x,torch.Tensor) and x._is_zerotensor()
 def _zero_add(self,other,alpha=1):
     shape,dtype,device=_zero_out(self,other)
-    if not isinstance(other,torch.Tensor):other=torch.scalar_tensor(other,dtype=dtype,device=device)
+    self,other=(x if isinstance(x,torch.Tensor) else torch.scalar_tensor(x,dtype=dtype,device=device) for x in (self,other))
     if self._is_zerotensor() and other._is_zerotensor():return torch._efficientzerotensor(shape,dtype=dtype,device=device)
     res=torch.ops.aten._to_copy.default((other if self._is_zerotensor() else self).expand(shape),dtype=dtype,device=device)
     return res.mul(alpha) if self._is_zerotensor() and alpha!=1 else res
@@ -279,7 +279,8 @@ def _zero_mul(self,other):
 def _zero_div(self,other):
     from torch._prims_common import ELEMENTWISE_TYPE_PROMOTION_KIND
     shape,dtype,device=_zero_out(self,other,ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT)
-    if _zero_tensor(other) or (not isinstance(other,torch.Tensor) and other==0):return torch.full(shape,float("nan") if self._is_zerotensor() else float("inf"),dtype=dtype,device=device)
+    def zero(x):return _zero_tensor(x) or (not isinstance(x,torch.Tensor) and x==0)
+    if zero(other):return torch.full(shape,float("nan") if zero(self) else float("inf"),dtype=dtype,device=device)
     return torch._efficientzerotensor(shape,dtype=dtype,device=device)
 
 
