@@ -14,6 +14,9 @@ licensed as stated in LICENSE and PERMISSIONS.md.
   src/rrtmgp_radiation_torch       CCPP RRTMGP interface and RTE+RRTMGP v1.9.3
                                    (AER, University of Colorado, Columbia University)
   src/tempo_torch                  TEMPO microphysics v3.1.1 (NOAA, UCAR/NCAR, CU/CIRES)
+  src/mom6_torch                   MOM6, NOAA-EMC/MOM6 db16644cb43aefef5495f528474437499db06eb6
+                                   (as pinned by the UFS Weather Model), and FMS 2025.04
+                                   routines (NOAA GFDL); see src/mom6_torch/SOURCE_NOTICE.md
 
 The modified files differ from the originals: they are rewritten in Python.
 
@@ -135,7 +138,44 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ================================================================================
-Apache License, Version 2.0 (applies to the CCPP physics and TEMPO portions)
+MOM6
+================================================================================
+
+MOM6, the Modular Ocean Model version 6, https://github.com/NOAA-EMC/MOM6,
+commit db16644cb43aefef5495f528474437499db06eb6. Its source files carry this notice:
+
+  This file is part of MOM6, the Modular Ocean Model version 6.
+  See the LICENSE file for licensing information.
+  SPDX-License-Identifier: Apache-2.0
+
+MOM6 is licensed under the Apache License, Version 2.0 (below). MOM6 ships no
+NOTICE file.
+
+================================================================================
+FMS
+================================================================================
+
+GFDL Flexible Modeling System (FMS), https://github.com/NOAA-GFDL/FMS, release
+2025.04 (3ac30e9a50fe9e12ef038e7c0bcede0f11a24e86). Its source files carry this notice:
+
+  Apache License 2.0
+
+  This file is part of the GFDL Flexible Modeling System (FMS).
+
+  Licensed under the Apache License, Version 2.0 (the "License");
+  you may not use this file except in compliance with the License.
+  You may obtain a copy of the License at
+
+      http://www.apache.org/licenses/LICENSE-2.0
+
+  FMS is distributed in the hope that it will be useful, but WITHOUT
+  WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied;
+  without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+  PARTICULAR PURPOSE. See the License for the specific language
+  governing permissions and limitations under the License.
+
+================================================================================
+Apache License, Version 2.0 (applies to the CCPP physics, TEMPO, MOM6 and FMS portions)
 ================================================================================
 
 

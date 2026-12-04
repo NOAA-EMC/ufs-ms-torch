@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ufs-ms-torch"
-version = "0.4.1"
-description = "MPAS-Atmosphere dynamics coupled to the GFS v17 CCPP physics, in PyTorch"
+version = "0.5.0"
+description = "MPAS-Atmosphere dynamics coupled to the GFS v17 CCPP physics, and the MOM6 ocean, in PyTorch"
 readme = "README.md"
 requires-python = ">=3.11,<3.13"
 license = "PolyForm-Noncommercial-1.0.0"
@@ -27,6 +27,7 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 noahmp_land_surface_torch = ["data/*/*.tbl"]
+mom6_torch = ["SOURCE_NOTICE.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

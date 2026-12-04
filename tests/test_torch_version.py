@@ -8,6 +8,7 @@ import torch
 
 SRC = Path(__file__).resolve().parents[1] / "src"
 COMPAT = SRC / "mpas_pytorch" / "_torch_compat.py"
+MOM6_COMPAT = SRC / "mom6_torch" / "_torch_compat.py"
 POLICY = SRC / "ufs_physics_common" / "compile_policy.py"
 
 
@@ -52,6 +53,6 @@ def test_level_helpers_follow_forward_ad_and_functorch():
 @pytest.mark.parametrize("name", ["torch._C._functorch", "forward_ad._current_level", "eval_frame"])
 def test_private_torch_names_stay_in_the_compat_module(name):
     found = [f"{path.relative_to(SRC)}:{number}"
-             for path in sorted(SRC.rglob("*.py")) if path not in (COMPAT, POLICY)
+             for path in sorted(SRC.rglob("*.py")) if path not in (COMPAT, MOM6_COMPAT, POLICY)
              for number, line in enumerate(path.read_text().splitlines(), 1) if name in line]
     assert not found, found

@@ -18,6 +18,7 @@ be differentiated in reverse and forward mode.
 | `sa_sas_deep_convection_torch`, `sa_sas_shallow_convection_torch` | Scale-aware SAS convection |
 | `gfs_surface_layer_torch` | GFS surface layer |
 | `noahmp_land_surface_torch` | Noah-MP land surface |
+| `mom6_torch` | MOM6 ocean: the selected split dynamics, tracer transport, vertical mixing and ALE remapping of one coupling interval |
 
 ## Quick start: a real forecast from public inputs
 
@@ -35,6 +36,19 @@ Two cases are ready: 60 km (163,842 cells) and 24 km (1,024,002 cells). On one R
 runs at 3.28 s per forecast hour (0.33 s per step) in float32 after the first compile. That first compile takes
 about 75 minutes, and about 8 minutes from a warm compile cache; `cases/README.md` shows how to keep the cache
 and shorten it. For a forecast of a few hours, run without `--compile`.
+
+## Ocean: MOM6
+
+`mom6_torch` translates the MOM6 ocean model (NOAA-EMC/MOM6 `db16644c`, the version pinned by the UFS
+Weather Model) for one selected configuration: split RK2 dynamics with the barotropic solver, tracer
+advection and diffusion, MEKE, bottom drag, shear and ePBL mixing, frazil, HYCOM1/PPM ALE remapping,
+restart carry and surface exports. Its functions run in float64 by default and support reverse- and
+forward-mode AD. `mom6_torch.ocean_interval.advance_ocean_interval` and `continue_ocean_interval` advance
+one coupling interval from MOM6 state and forcing tensors.
+
+This release has no ready-to-run ocean case or command-line driver, and the ocean is not coupled to
+the atmosphere model. Options outside the selected configuration are rejected. The translated MOM6 and
+FMS routines and their notices are listed in `src/mom6_torch/SOURCE_NOTICE.md` and `NOTICE`.
 
 ## Install
 

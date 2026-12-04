@@ -8,7 +8,7 @@ import pytest
 
 import tempo_torch.host_constants as tempo_constants
 
-PACKAGES = ("gfs_surface_layer_torch", "mpas_pytorch", "noahmp_land_surface_torch", "rrtmgp_radiation_torch",
+PACKAGES = ("gfs_surface_layer_torch", "mom6_torch", "mpas_pytorch", "noahmp_land_surface_torch", "rrtmgp_radiation_torch",
             "sa_sas_deep_convection_torch", "sa_sas_shallow_convection_torch", "sa_tke_edmf_torch", "tempo_torch",
             "ufs_mpas_ccpp", "ufs_physics_common")
 
