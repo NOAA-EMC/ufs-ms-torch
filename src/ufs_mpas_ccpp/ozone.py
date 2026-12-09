@@ -11,6 +11,7 @@ from dataclasses import dataclass, replace
 
 import torch
 from mpas_pytorch import _torch_compat as torch_compat
+from ufs_physics_common.precision import wide_dtype
 
 from .containers import static_tensor
 from .distributed import rank_values
@@ -147,7 +148,8 @@ def ozone_forecast_day(jdat: torch.Tensor) -> torch.Tensor:
         "invalid Gregorian ozone day",
     )
     doy = month_offset + day + (leap & (month > 2)).to(torch.int64)
-    return doy.to(torch.float64) + hour.to(torch.float64) / 24.0
+    clock = wide_dtype(jdat)  # the source formula in the clock dtype (clock.py), from exact integers
+    return doy.to(clock) + hour.to(clock) / 24.0
 
 
 def update_ozone_forcing(
@@ -181,16 +183,16 @@ def update_h2o_forcing(
 def _checked_forecast_day(table: PrognosticOzone, forecast_day: torch.Tensor) -> torch.Tensor:
     if (
         forecast_day.numel() != 1
-        or forecast_day.dtype != torch.float64
+        or forecast_day.dtype != wide_dtype(forecast_day)
         or forecast_day.device != table.data.device
     ):
-        raise ValueError("photochemistry forecast day requires a colocated float64 scalar")
+        raise ValueError("photochemistry forecast day requires a colocated scalar in the clock dtype")
     return forecast_day.reshape(())
 
 
 def _photochemistry_day(table: PrognosticOzone, day: torch.Tensor) -> torch.Tensor:
     """``if (rjday < time(1)) rjday = rjday + 365.``"""
-    return torch.where(day < table.time[0], day + 365.0, day)
+    return torch.where(day < table.time[0], day + torch.full_like(day, 365.0), day)
 
 
 def _update_photochemistry_forcing(
@@ -224,7 +226,7 @@ def _update_photochemistry_forcing(
     t1 = table.time.index_select(0, first).reshape(())
     t2 = table.time.index_select(0, second).reshape(())
     tx1 = (t2 - day) / (t2 - t1)
-    tx2 = 1.0 - tx1
+    tx2 = torch.ones_like(tx1) - tx1
     j1, j2 = jindx1.to(torch.int64) - 1, jindx2.to(torch.int64) - 1
     h = weight[:, None, None]
     tem = 1.0 - h
@@ -328,6 +330,11 @@ def ozone_2015(
     overhead = prod[..., 3] * (column_ozone - column_reference)
     source = prod[..., 0] - loss * prod[..., 5] + thermal + overhead
     updated = (ozone + source * dtp) / (1.0 - loss * dtp)
+    # Where the coefficients' equilibrium, prod[5] + prod[0]/|loss|, is negative (in the polar-night upper
+    # atmosphere, for example -6.5e-5 kg/kg at 4 Pa, 81S, May), ozone decays through zero at any step. Upstream
+    # ozphys_2015 does not floor the update; here it is floored at zero where it is produced, so the commit's
+    # check for negative tracers stays strict.
+    updated = torch.where(updated < 0., torch.zeros_like(updated), updated)
     result = {"oz": updated, "do3_dt_prd": prod[..., 0] * dtp,
               "do3_dt_ozmx": loss * (updated - prod[..., 5]) * dtp,
               "do3_dt_temp": thermal * dtp, "do3_dt_ohoz": overhead * dtp}

@@ -3306,6 +3306,7 @@ def build_compiled_step_plan(
             int(monotonic_scalar_transport_streaming_scalar_tile_width),
         ),
         ("namelist", namelist_key),
+        ("physics_calorics", _compiled_plan_freeze_value(config.get("_physics_calorics"))),
         (
             "rk_weights",
             tuple((key, tuple(value)) for key, value in sorted(rk_weights.items())),
@@ -5072,6 +5073,27 @@ def _use_deferred_acoustic_edge_forms(
     return rtheta_pp_old_damping_only and edge_start == 1 and edge_end == n_edges
 
 
+def physics_energy_to_rtheta(power, rtheta, zz, *, constants, heat_capacity=None, vapor=0.):
+    """Convert native thermal power to theta forcing with the live EOS conjugate.
+
+    Power is per metric volume. Only physical solve rows enter: padding has no
+    EOS and must not evaluate a fractional power or its singular derivative.
+    Cached diagnostic Exner remains fixed within a dynamics substep.
+    """
+    assert_async((torch.isfinite(power) & torch.isfinite(rtheta) & (rtheta > 0.)
+                  & torch.isfinite(zz) & (zz > 0.)).all(), "invalid native thermal power operands")
+    pi = (zz * (constants.RD / constants.P0) * rtheta).pow(
+        rtheta.new_tensor(constants.RD / constants.CV))
+    forcing = power / (constants.CP * pi)
+    if heat_capacity is not None:
+        vapor = vapor + torch.zeros_like(rtheta)
+        assert_async((torch.isfinite(heat_capacity) & (heat_capacity > 0.)
+                      & torch.isfinite(vapor) & (1.+constants.RVORD*vapor > 0.)).all(),
+                     "invalid physical mixture heat capacity")
+        forcing = forcing * (constants.CV * (1.+constants.RVORD*vapor) / heat_capacity)
+    return forcing
+
+
 def execute_rk_step(
     rk_step: int,
     state_dict: dict[str, Any],
@@ -6261,6 +6283,29 @@ def execute_rk_step(
                 return result[key]
             return state_dict.get(key)
 
+        theta_physics = get_optional_tensor_dynamics_tendency("tend_rtheta_physics")
+        energy_physics = get_optional_tensor_dynamics_tendency("tend_energy_physics")
+        calorics = config.get("_physics_calorics")
+        heat_capacity, vapor = None, 0.
+        lo, hi = cellSolveStart_dynamics_tendency - 1, cellSolveEnd_dynamics_tendency
+        if calorics is not None:
+            vapor_index, _liquid_indices, _ice_indices = calorics
+            scalar_state = get_tensor_dynamics_tendency("scalars")[lo:hi]
+            vapor = scalar_state[..., vapor_index]
+            heat_capacity = constants.CV*(1.+constants.RVORD*vapor)
+        if energy_physics is not None:
+            reference = get_tensor_dynamics_tendency("rho_zz")
+            if (energy_physics.shape != reference.shape or energy_physics.dtype != reference.dtype
+                    or energy_physics.device != reference.device):
+                raise ValueError("native thermal power differs from the RK atmosphere")
+            converted = physics_energy_to_rtheta(
+                energy_physics[lo:hi],
+                state_dict["rtheta_base"][lo:hi] + get_tensor_dynamics_tendency("rtheta_p")[lo:hi],
+                state_dict["zz"][lo:hi], constants=constants, heat_capacity=heat_capacity, vapor=vapor)
+            converted = torch.cat((torch.zeros_like(reference[:lo]), converted,
+                                   torch.zeros_like(reference[hi:])), dim=0)
+            theta_physics = converted if theta_physics is None else theta_physics + converted
+
         dynamics_tendency_compile_region_names: tuple[str, ...] = ()
         compile_whole_dynamics_tendency = False
         if compile_on:
@@ -6440,8 +6485,10 @@ def execute_rk_step(
             "gravity": constants.G,
             "omega": constants.OMEGA,
             "prandtl": constants.PRANDTL,
+            "cp": constants.CP,
             "config_mpas_cam_coef": config_mpas_cam_coef_dynamics_tendency,
             "config_mix_full": config_mix_full_dynamics_tendency,
+            "momentum_mixing_heat": config.get("_physics_calorics") is not None,
             "config_rayleigh_damp_u": config_rayleigh_damp_u_dynamics_tendency,
             "config_rayleigh_damp_u_timescale_days": config_rayleigh_damp_u_timescale_days_dynamics_tendency,
             "config_number_rayleigh_damp_u_levels": config_number_rayleigh_damp_u_levels_dynamics_tendency,
@@ -6544,9 +6591,7 @@ def execute_rk_step(
             "tend_theta_euler_in": tend_theta_euler_in_dynamics_tendency,
             "tend_rho_in": tend_rho_in_dynamics_tendency,
             "tend_ru_physics": get_optional_tensor_dynamics_tendency("tend_ru_physics"),
-            "tend_rtheta_physics": get_optional_tensor_dynamics_tendency(
-                "tend_rtheta_physics"
-            ),
+            "tend_rtheta_physics": theta_physics,
             "tend_rho_physics": get_optional_tensor_dynamics_tendency(
                 "tend_rho_physics"
             ),
@@ -7458,6 +7503,7 @@ def execute_rk_step(
                     ),
                 )
 
+
             acoustic_result = checkpoint_if_enabled(
                 _run_acoustic_substep,
                 ru_p,
@@ -7485,6 +7531,7 @@ def execute_rk_step(
             rtheta_pp_old = acoustic_result["rtheta_pp_old"]
             ruAvg = acoustic_result["ruAvg"]
             wwAvg = acoustic_result["wwAvg"]
+
 
             if small_step < nAcousticSteps:
                 acoustic_halos = {"rho_pp": rho_pp, "rtheta_pp": rtheta_pp}

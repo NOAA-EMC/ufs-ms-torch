@@ -20,6 +20,7 @@ from .momentum import (
     commit_momentum,
     commit_surface_pressure,
     prepare_cell_wind_increment,
+    momentum_entry_density,
 )
 from .projection import TracerContract
 from .refresh import OutputDiagnostics, ReconstructionMesh, refresh_host_diagnostics
@@ -88,6 +89,16 @@ class CommitGeometry:
                 values["east"],
                 values["north"],
                 values["edgeNormalVectors"],
+                values["edgesOnCell"],
+                values["nEdgesOnCell"],
+                values["coeffs_reconstruct"],
+                values["areaCell"],
+                values["dcEdge"],
+                values["dvEdge"],
+                values["verticesOnEdge"],
+                values["cellsOnVertex"],
+                values["kiteAreasOnVertex"],
+                values["areaTriangle"],
             ),
             ReconstructionMesh(
                 nc,
@@ -121,6 +132,7 @@ class NativeCommitResult:
     ledgers: CommitLedgers | None  # None with observers off: no physics reads the ledgers
     surface_mirror: SurfaceMirror | None
     edge_density: torch.Tensor | None = None  # donor-mean rho_zz of the owned edges, zero on the others
+    thermal_energy_increment: torch.Tensor | None = None  # owned phase1 EOS thermal increment, J/metric volume
 
 
 def commit_mpas_state(
@@ -137,14 +149,15 @@ def commit_mpas_state(
     water_species: tuple[bool, ...],
     cumulative: CumulativeLimiter | None,
     sfcprop: SurfaceMirrorInputs | None,
+    update_source: torch.Tensor | None = None,
 ) -> tuple[dict[str, Any], NativeCommitResult]:
     """Commit live physics into the maintained MPAS state and carry map.
 
     Both phases run the same operators; ``result.state`` holds the state they propose. Microphysics
     installs it and leaves its heating rate in ``rt_diabatic_tend`` for the next dycore step, as
     ``microphysics_to_MPAS`` does. Radiation/physics installs its tracers and surface, and hands its
-    theta_m and u changes to the dycore as the RK forcing ``tend_rtheta_physics`` and
-    ``tend_ru_physics``, as ``physics_get_tend`` does in standalone MPAS. Heating written directly at
+    heat and u changes to the dycore as RK forcing ``tend_energy_physics`` and
+    ``tend_ru_physics``. Each RK stage converts power with its live EOS Exner. Heating written directly at
     constant density is a pressure jump, largest in the thinnest layers, and the horizontal pressure
     gradient answers it with a wind impulse that grows with the timestep; through the acoustic steps
     the vertically implicit solve adjusts it as it arrives. Both paths are needed at the official
@@ -188,11 +201,14 @@ def commit_mpas_state(
         water_species=water_species,
         sfcprop=sfcprop,
         halo=config.get("_halo_exchanger"),
+        update_source=update_source,
     )
     atmosphere = result.state.atmosphere
     if phase is CommitPhase.RADIATION_PHYSICS:
-        fresh, tend_rtheta, tend_ru = glue(_radiation_physics_forcing)(
-            {name: before[name] for name in _DYCORE_WORK_FIELDS}, before["rho_zz"], atmosphere.theta_m,
+        heat = result.thermal_energy_increment
+        heat = torch.cat((heat, torch.zeros_like(before["rho_zz"][domain.n_cells:])), dim=0)
+        fresh, tend_energy, tend_ru = glue(_radiation_physics_forcing)(
+            {name: before[name] for name in _DYCORE_WORK_FIELDS}, heat,
             result.state.u, result.edge_density, dt=config["config_dt"])
         after = {
             **before,
@@ -200,7 +216,8 @@ def commit_mpas_state(
             "scalars": atmosphere.scalars,
             "qv": atmosphere.scalars[..., 0],
             "t": fresh["theta_m"],
-            "tend_rtheta_physics": tend_rtheta,
+            "tend_rtheta_physics": torch.zeros_like(before["rho_zz"]),
+            "tend_energy_physics": tend_energy,
             "tend_ru_physics": tend_ru,
         }
     else:
@@ -257,13 +274,13 @@ def commit_mpas_state(
 _DYCORE_WORK_FIELDS = ("theta_m", "theta", "exner", "pressure_p", "rtheta_p", "u", "ru")
 
 
-def _radiation_physics_forcing(work, rho_zz, theta_m, u, edge_density, *, dt):
+def _radiation_physics_forcing(work, thermal_energy_increment, u, edge_density, *, dt):
     """The dycore's copies of its work fields and the RK-stage physics forcing of the phase-1 commit.
 
     One region (``glue``): each copy forms in the kernel that also reads its field for the forcing.
     """
     fresh = {name: value.clone() for name, value in work.items()}
-    return (fresh, rho_zz * (theta_m - work["theta_m"]) / dt,
+    return (fresh, thermal_energy_increment / dt,
             edge_density * (u - work["u"]) / dt)
 
 
@@ -280,6 +297,7 @@ def commit_native(
     sfcprop: SurfaceMirrorInputs | None,
     constants: ConstantsProfile = UFS_CONSTANTS,
     halo=None,
+    update_source: torch.Tensor | None = None,
 ) -> NativeCommitResult:
     """Compose the actual TL1 boundary without captured intermediate injection.
 
@@ -337,6 +355,7 @@ def commit_native(
         tracers=tracers,
         constants=constants,
         ledgers=observe,
+        update_source=update_source,
     )
     ledgers = None
     if observe:
@@ -353,6 +372,9 @@ def commit_native(
         exchanged = _exchanged(halo, "ufs_commit:wind_increment",
                                zonal=increments.zonal, meridional=increments.meridional)
         increments = replace(increments, **exchanged)
+    entry_density = glue(momentum_entry_density)(before.atmosphere, water_species)
+    if partitioned:
+        entry_density = _exchanged(halo, "ufs_commit:entry_density", density=entry_density)["density"]
     winds = glue(commit_momentum)(
         cells.atmosphere,
         stateout,
@@ -360,6 +382,7 @@ def commit_native(
         u=before.u,
         ru=before.ru,
         exchanged_increment=increments,
+        entry_moist_density=entry_density,
     )
     # Every commit refreshes the output diagnostics (surface pressure, theta, reconstructed winds, rho and
     # pressure), so its result is never stale. In phase 1 only observers read them (the dycore diagnoses its own);
@@ -403,6 +426,7 @@ def commit_native(
         ledgers,
         mirrored,
         winds.edge_density,
+        cells.thermal_energy_increment,
     )
 
 

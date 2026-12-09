@@ -17,6 +17,7 @@ from typing import Any
 import torch
 
 from mpas_pytorch.constants import DTYPE, constants_for_config
+from mpas_pytorch.distributed.setup import mesh_max
 from mpas_pytorch.exceptions import MpasConfigError
 from mpas_pytorch.precision import floating_dtype
 from mpas_pytorch.utils.sentinel import is_sentinel_batch
@@ -289,7 +290,7 @@ def compute_mesh_scaling(
     elif scaling_type == "dcEdge" and "dcEdge" in mesh_dict:
         # Scale based on edge length
         dcEdge = mesh_dict["dcEdge"]
-        dc_max = dcEdge[:nEdges].max()
+        dc_max = mesh_max(dcEdge[:nEdges].max())
 
         meshScalingDel2 = torch.ones(nEdges + 1, dtype=compute_dtype, device=device)
         meshScalingDel4 = torch.ones(nEdges + 1, dtype=compute_dtype, device=device)

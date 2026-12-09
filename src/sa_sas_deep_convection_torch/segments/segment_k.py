@@ -13,6 +13,7 @@ from sa_sas_deep_convection_torch.compile import (
     ordered_chunks_enabled,
 )
 from sa_sas_deep_convection_torch.segments.segment_d import _gather_column
+from sa_sas_deep_convection_torch.samf_interstitials import updraft_vapor_partition
 from sa_sas_deep_convection_torch.state import runtime_dimensions, SaSasDeepConvectionState, require_real
 
 
@@ -97,6 +98,7 @@ def run(state: SaSasDeepConvectionState) -> SaSasDeepConvectionState:
         sumx,
         xlamd,
         etad,
+        updraft_vapor,
     ) = _recurrence_coordinator(
         "k_shear_downdraft_seed",
         "shear_downdraft_seed",
@@ -139,6 +141,7 @@ def run(state: SaSasDeepConvectionState) -> SaSasDeepConvectionState:
         state.require("hvap"),
         bool(state.config.get("progsigma", False)),
         int(state.config.get("ncloud", 0)),
+        kbcon,
     )
 
     return state.with_updates(
@@ -163,6 +166,7 @@ def run(state: SaSasDeepConvectionState) -> SaSasDeepConvectionState:
             "sumx": sumx,
             "xlamd": xlamd,
             "etad": etad,
+            "updraft_vapor": updraft_vapor,
         }
     )
 
@@ -212,6 +216,7 @@ def _shear_downdraft_seed_block(
     hvap: torch.Tensor,
     progsigma: bool,
     ncloud: int,
+    kbcon: torch.Tensor,
 ) -> tuple[torch.Tensor, ...]:
     KM = zi.shape[1]
     chunk_size = recurrence_chunk_size()
@@ -265,6 +270,10 @@ def _shear_downdraft_seed_block(
         qcko = torch.where(layer, qrch[:, None], qcko)
         zdqca = torch.where(layer, dq[:, None], zdqca)
 
+    cloud_layers = (active[:, None] & (levels[None, :] >= kbcon[:, None])
+                    & (levels[None, :] < ktcon[:, None]))
+    updraft_vapor = updraft_vapor_partition(qcko, qeso, to, dbyo, cloud_layers, el2orc, hvap)
+
     vshear = torch.where(active, torch.zeros_like(vshear), vshear)
     shear_rows = chunks.pack_profiles(uo, vo)
     sum_size = recurrence_chunk_size()
@@ -314,6 +323,6 @@ def _shear_downdraft_seed_block(
         carry = values[:, 0]
         end = start
     etad = chunks.join_levels(etad, pieces[::-1], 0)
-    return cnvflg, omegac, zeta, ktcon, ktcon1, qcko, zdqca, qlko_ktcon, vshear, edt, edto, edtx, sumx, xlamd, etad
+    return cnvflg, omegac, zeta, ktcon, ktcon1, qcko, zdqca, qlko_ktcon, vshear, edt, edto, edtx, sumx, xlamd, etad, updraft_vapor
 
 

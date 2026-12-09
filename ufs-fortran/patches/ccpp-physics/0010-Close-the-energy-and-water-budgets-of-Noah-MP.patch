@@ -1,0 +1,3178 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Xiaoxu Tian <ianicweather@gmail.com>
+Date: Wed, 9 Dec 2026 10:11:06 -0500
+Subject: [PATCH] Close the energy and water budgets of Noah-MP
+
+Noah-MP now carries the heat of the water it stores and moves, and returns
+the heat and longwave exchange it actually computes to the atmosphere:
+
+- Heat storage: anchor the canopy heat capacity across the nonlinear
+  iterations; conserve the finite phase heat of soil, snow and canopy; keep
+  heat through the snow layer remapping, thin snow in the shared soil node,
+  internal snow liquid, complete snow drainage and buried biomass; carry
+  sub-ULP soil heat and compensated soil liquid additions across steps
+  (slc_roundoffxy, canopy_heat_capacityxy, tburxy are new land state).
+- Water heat: transport heat on the actual soil-water faces; carry the
+  enthalpy of precipitation through interception, surface water, rain and
+  frost on snow, groundwater and the bucket; return unused fusion heat when
+  soil ice cannot supply evaporation; let thawed ground take the evaporation
+  that its top-layer liquid cannot supply from that layer's ice.
+- Limits: fund root withdrawal and frozen-soil liquid flux before the fine
+  water and heat steps; limit canopy heat and humidity by the actual water
+  fluxes; floor the ground-to-canopy-air resistance at its division guard.
+- Precipitation: keep the supplied phase through the mixing and take the
+  precipitation enthalpy flux from the atmosphere (precipheatprv), on land
+  and glacier; give the glacier the same phase, percolation, vapour and
+  collapse energy terms.
+- Vapour: hand the ground and canopy vapour flux and its heat to the PBL
+  (land_vapor_flux, land_vapor_heat_flux).
+- Longwave: compute the land net longwave and downward flux from one
+  inventory (land_net_lw, land_lw_down) on the held downward flux, in one
+  pass, for the atmospheric heating.
+- Similarity: remove the discontinuous stable inversion and the unstable
+  approximation of the canopy similarity functions and keep the neutral
+  canopy temperature and below-canopy stability limits.
+- Remove the snow when its water equivalent is not positive, instead of below
+  1 mm, so that no snow water is discarded.
+---
+ .../Land/Noahmp/module_sf_noahmp_glacier.F90  |  317 ++++-
+ .../Land/Noahmp/module_sf_noahmplsm.F90       | 1208 ++++++++++++++---
+ physics/SFC_Models/Land/Noahmp/noahmpdrv.F90  |  129 +-
+ physics/SFC_Models/Land/Noahmp/noahmpdrv.meta |  175 +++
+ 4 files changed, 1556 insertions(+), 273 deletions(-)
+
+diff --git a/physics/SFC_Models/Land/Noahmp/module_sf_noahmp_glacier.F90 b/physics/SFC_Models/Land/Noahmp/module_sf_noahmp_glacier.F90
+index ee84ef0..e377027 100644
+--- a/physics/SFC_Models/Land/Noahmp/module_sf_noahmp_glacier.F90
++++ b/physics/SFC_Models/Land/Noahmp/module_sf_noahmp_glacier.F90
+@@ -24,11 +24,11 @@ module noahmp_glacier_globals
+   real (kind=kind_phys), parameter :: sb     = 5.67e-08  !< stefan-boltzmann constant (w/m2/k4)
+   real (kind=kind_phys), parameter :: vkc    = 0.40      !< von karman constant
+   real (kind=kind_phys), parameter :: tfrz   = 273.16    !< freezing/melting point (k)
+-  real (kind=kind_phys), parameter :: hsub   = 2.8440e06 !< latent heat of sublimation (j/kg)
+-  real (kind=kind_phys), parameter :: hvap   = 2.5104e06 !< latent heat of vaporization (j/kg)
+-  real (kind=kind_phys), parameter :: hfus   = 0.3336e06 !< latent heat of fusion (j/kg)
+-  real (kind=kind_phys), parameter :: cwat   = 4.188e06  !< specific heat capacity of water (j/m3/k)
+-  real (kind=kind_phys), parameter :: cice   = 2.094e06  !< specific heat capacity of ice (j/m3/k)
++  real (kind=kind_phys), parameter :: hsub   = 2833580.0
++  real (kind=kind_phys), parameter :: hvap   = 2500000.0
++  real (kind=kind_phys), parameter :: hfus   = 333580.0
++  real (kind=kind_phys), parameter :: cwat   = 4185500.0
++  real (kind=kind_phys), parameter :: cice   = 2106.0*917.0
+   real (kind=kind_phys), parameter :: cpair  = 1004.64   !< heat capacity dry air at const pres (j/kg/k)
+   real (kind=kind_phys), parameter :: tkwat  = 0.6       !< thermal conductivity of water (w/m/k)
+   real (kind=kind_phys), parameter :: tkice  = 2.2       !< thermal conductivity of ice (w/m/k)
+@@ -141,7 +141,7 @@ contains
+                    qsnbot    ,ponding ,ponding1 ,ponding2 ,t2m,q2e ,z0h_total , & ! out :
+ #ifdef CCPP
+                    emissi    ,fpice   ,ch2b     , esnow   , albsnd , albsni   , &
+-                   errmsg    ,errflg) 
++                   errmsg    ,errflg,precipitation_heat_flux,precipitation_frozen,land_vapor_heat_flux)
+ #else
+                    emissi    ,fpice   ,ch2b     , esnow.  , albsnd , albsni) 
+ #endif
+@@ -160,6 +160,9 @@ contains
+   integer                        , intent(in)    :: nsnow  !< maximum no. of snow layers        
+   integer                        , intent(in)    :: nsoil  !< no. of soil layers        
+   integer                        , intent(in)    :: psi_opt
++  real(kind_phys), intent(in), optional :: precipitation_heat_flux,precipitation_frozen
++  real(kind_phys), intent(out), optional :: land_vapor_heat_flux
++  real(kind_phys) :: vapor_condensed_heat
+ 
+   real (kind=kind_phys)                           , intent(in)    :: dt     !< time step [sec]
+   real (kind=kind_phys)                           , intent(in)    :: sfctmp !< surface air temperature [k]
+@@ -274,6 +277,13 @@ contains
+ ! --------------------------------------------------------------------------------------------------
+ ! re-process atmospheric forcing
+ 
++   if(present(land_vapor_heat_flux)) then
++     if(opt_gla/=2) then
++       errmsg='paired glacier vapor heat requires opt_gla=2'
++       errflg=1
++       return
++     end if
++   end if
+    call atm_glacier (ep_2, epsm1,sfcprs ,sfctmp ,q2     ,soldn  ,cosz   ,thair  , & 
+                      qair   ,eair   ,rhoair ,solad  ,solai  ,swdown )
+ 
+@@ -328,12 +338,14 @@ contains
+                          isnow  ,snowh  ,sneqv   ,snice    ,snliq    ,stc    , & !inout
+                          dzsnso ,sh2o   ,sice    ,ponding  ,zsnso    ,fsh    , & !inout
+                          runsrf ,runsub ,qsnow   ,ponding1 ,ponding2 ,qsnbot , & !out
+-                         fpice  ,esnow)                                          !out
++                         fpice  ,esnow   ,                                     &
++                         precipitation_heat_flux,precipitation_frozen,vapor_condensed_heat)
+ 
+      if(opt_gla == 2) then
+        edir = qvap - qdew
+        fgev = edir * lathea
+      end if
++     if(present(land_vapor_heat_flux)) land_vapor_heat_flux=fgev+vapor_condensed_heat
+ 
+ !    if(maxval(sice) < 0.0001) then
+ !      write(message,*) "glacier has melted at:",iloc,jloc," are you sure this should be a glacier point?"
+@@ -2153,7 +2165,7 @@ end if  ! opt_gla == 2
+          mliq(j) = max(0.,wmass0(j)-mice(j))
+ 
+          if (abs(heatr(j)) > 0.) then
+-            stc(j) = stc(j) + fact(j)*heatr(j)
++            stc(j) = stc(j) + dt*heatr(j)/((cice/denice)*mice(j)+(cwat/denh2o)*mliq(j))
+             if (mliq(j)*mice(j)>0.) stc(j) = tfrz
+          endif
+ 
+@@ -2404,7 +2416,8 @@ end if   ! opt_gla == 1
+                             isnow  ,snowh  ,sneqv   ,snice    ,snliq    ,stc    , & !inout
+                             dzsnso ,sh2o   ,sice    ,ponding  ,zsnso    ,fsh    , & !inout
+                             runsrf ,runsub ,qsnow   ,ponding1 ,ponding2 ,qsnbot , & !out
+-                            fpice  ,esnow)                                          !out
++                            fpice  ,esnow   ,                                     &
++                            precipitation_heat_flux,precipitation_frozen,vapor_condensed_heat)
+ ! ----------------------------------------------------------------------  
+ ! code history:
+ ! initial code: guo-yue niu, oct. 2007
+@@ -2418,6 +2431,8 @@ end if   ! opt_gla == 1
+   real (kind=kind_phys),                            intent(in)    :: dt      !< main time step (s)
+   real (kind=kind_phys),                            intent(in)    :: prcp    !< precipitation (mm/s)
+   real (kind=kind_phys),                            intent(in)    :: sfctmp  !< surface air temperature [k]
++  real(kind_phys), intent(in), optional :: precipitation_heat_flux,precipitation_frozen
++  real(kind_phys), intent(out) :: vapor_condensed_heat
+   real (kind=kind_phys),                            intent(inout) :: qvap    !< soil surface evaporation rate[mm/s]
+   real (kind=kind_phys),                            intent(inout) :: qdew    !< soil surface dew rate[mm/s]
+   real (kind=kind_phys), dimension(-nsnow+1:    0), intent(in)    :: ficeold !< ice fraction at last timestep
+@@ -2460,6 +2475,7 @@ end if   ! opt_gla == 1
+   real (kind=kind_phys), dimension(       1:nsoil)                :: sice_save  !< soil ice content [m3/m3]
+   real (kind=kind_phys), dimension(       1:nsoil)                :: sh2o_save  !< soil liquid water content [m3/m3]
+   integer :: ilev
++  real(kind_phys) :: donor_temperature,capacity_flux
+ 
+ 
+ ! ----------------------------------------------------------------------
+@@ -2506,6 +2522,12 @@ end if   ! opt_gla == 1
+        endif
+      endif
+ !     print*, 'fpice: ',fpice
++     if(present(precipitation_frozen)) then
++       if(prcp<0..or.precipitation_frozen<0..or.precipitation_frozen>prcp) &
++         error stop 'invalid glacier precipitation phase mass'
++       fpice=0._kind_phys
++       if(prcp>0.) fpice=precipitation_frozen/prcp
++     end if
+ 
+ ! hedstrom nr and jw pomeroy (1998), hydrol. processes, 12, 1611-1625
+ ! fresh snow density
+@@ -2515,6 +2537,19 @@ end if   ! opt_gla == 1
+      qrain   = prcp * (1.-fpice)
+      qsnow   = prcp * fpice
+      snowhin = qsnow/bdfall
++     donor_temperature=sfctmp
++     if(present(precipitation_heat_flux)) then
++       if(.not.present(precipitation_frozen)) error stop 'glacier heat requires supplied phases'
++       if(opt_snf/=4.and.opt_snf/=5) error stop 'glacier heat requires supplied phases'
++       capacity_flux=(cwat/denh2o)*qrain+(cice/denice)*qsnow
++       donor_temperature=tfrz
++       if(capacity_flux>0.) then
++         donor_temperature=tfrz+(precipitation_heat_flux+hfus*qsnow)/capacity_flux
++       else if(precipitation_heat_flux/=0.) then
++         error stop 'glacier precipitation heat without mass'
++       end if
++       if(.not.(donor_temperature>0.)) error stop 'invalid glacier precipitation donor'
++     end if
+ !     print *, 'qrain, qsnow',qrain,qsnow,qrain*dt,qsnow*dt
+ 
+ ! sublimation, frost, evaporation, and dew
+@@ -2523,13 +2558,14 @@ end if   ! opt_gla == 1
+      qsnfro = qdew
+      esnow = qsnsub*2.83e+6
+ 
+-     call snowwater_glacier (nsnow   ,nsoil   ,imelt    ,dt     ,sfctmp , & !in
++     call snowwater_glacier (nsnow   ,nsoil   ,imelt    ,dt     ,donor_temperature, & !in
+                              snowhin ,qsnow   ,qsnfro   ,qsnsub ,qrain  , & !in
+                              ficeold ,zsoil   ,                           & !in
+                              isnow   ,snowh   ,sneqv    ,snice  ,snliq  , & !inout
+                              sh2o    ,sice    ,stc      ,dzsnso ,zsnso  , & !inout
+                              fsh     ,                                    & !inout
+-                             qsnbot  ,snoflow ,ponding1 ,ponding2)          !out
++                             qsnbot  ,snoflow ,ponding1 ,ponding2,         & !out
++                             vapor_condensed_heat)                           !out
+ 
+     !ponding: melting water from snow when there is no layer
+     
+@@ -2576,7 +2612,8 @@ end if   ! opt_gla == 1
+                                 isnow   ,snowh   ,sneqv    ,snice  ,snliq  , & !inout
+                                 sh2o    ,sice    ,stc      ,dzsnso ,zsnso  , & !inout
+                                 fsh     ,                                    & !inout
+-                                qsnbot  ,snoflow ,ponding1 ,ponding2)          !out
++                                qsnbot  ,snoflow ,ponding1 ,ponding2,         & !out
++                                vapor_condensed_heat)                           !out
+ ! ----------------------------------------------------------------------
+   implicit none
+ ! ----------------------------------------------------------------------
+@@ -2612,20 +2649,20 @@ end if   ! opt_gla == 1
+   real (kind=kind_phys),                              intent(out) :: snoflow!< glacier flow [mm]
+   real (kind=kind_phys),                              intent(out) :: ponding1 !<
+   real (kind=kind_phys),                              intent(out) :: ponding2 !<
++  real(kind_phys), intent(out) :: vapor_condensed_heat
+ 
+ ! local
+   integer :: iz
+   real (kind=kind_phys)    :: bdsnow  !< bulk density of snow (kg/m3)
++  real(kind_phys) :: precipitation_runoff
+   real (kind=kind_phys),parameter :: mwd  = 600.   !< maximum water depth (mm)
+ ! ----------------------------------------------------------------------
+    snoflow = 0.0
+    ponding1 = 0.0
+    ponding2 = 0.0
+ 
+-   call snowfall_glacier (nsoil  ,nsnow  ,dt     ,qsnow  ,snowhin, & !in
+-                          sfctmp ,                                 & !in
+-                          isnow  ,snowh  ,dzsnso ,stc    ,snice  , & !inout
+-                          snliq  ,sneqv  )                           !inout
++   call glacier_precipitation_transfer(nsoil,nsnow,dt,qsnow,qrain,snowhin,sfctmp, &
++       isnow,snowh,dzsnso,stc,snice,snliq,sneqv,precipitation_runoff)
+ 
+    if(isnow < 0) then        !when more than one layer
+      call  compact_glacier (nsnow  ,nsoil  ,dt     ,stc    ,snice  , & !in
+@@ -2633,7 +2670,7 @@ end if   ! opt_gla == 1
+                             isnow  ,dzsnso )                           !inout
+ 
+    if(isnow < 0) &        !when multi-layer
+-     call  combine_glacier (nsnow    ,nsoil  ,                         & !in
++     call  combine_glacier_heat (nsnow    ,nsoil  ,                    & !in
+                             isnow    ,sh2o   ,stc    ,snice  ,snliq  , & !inout
+                             dzsnso   ,sice   ,snowh  ,sneqv  ,         & !inout
+                             ponding1 ,ponding2)                          !out
+@@ -2644,11 +2681,12 @@ end if   ! opt_gla == 1
+    end if
+ 
+    call  snowh2o_glacier (nsnow    ,nsoil    ,dt     ,qsnfro ,qsnsub , & !in 
+-                          qrain    ,                                   & !in
++                          0._kind_phys,                                & !in
+                           isnow    ,dzsnso   ,snowh  ,sneqv  ,snice  , & !inout
+                           snliq    ,sh2o     ,sice   ,stc    ,         & !inout
+                           ponding1 ,ponding2 ,fsh    ,                 & !inout
+-                          qsnbot )                                       !out
++                          qsnbot,vapor_condensed_heat)                    !out
++   qsnbot=qsnbot+precipitation_runoff/dt
+ 
+ !reset the glacier to 2m depth with 600mm SWE
+ 
+@@ -2719,6 +2757,128 @@ end if   ! opt_gla == 1
+    end do
+ 
+   end subroutine snowwater_glacier
++
++  subroutine glacier_percolate_snow(nsnow,nsoil,isnow,dt,dzsnso,stc,snice,snliq,qsnbot,runoff_heat)
++    implicit none
++    integer,intent(in)::nsnow,nsoil,isnow
++    real(kind_phys),intent(in)::dt,dzsnso(-nsnow+1:nsoil)
++    real(kind_phys),intent(inout)::stc(-nsnow+1:nsoil),snice(-nsnow+1:0),snliq(-nsnow+1:0)
++    real(kind_phys),intent(out)::qsnbot,runoff_heat
++    real(kind_phys)::vol_ice(-nsnow+1:0),vol_liq(-nsnow+1:0),epore(-nsnow+1:0)
++    real(kind_phys)::qin,qout,donor,water,ice,liquid,temperature,capacity,sensible,phase,remaining
++    real(kind_phys)::own_ice,own_pore,own_liquid,ci,cw,receiver_capacity
++    integer::j
++    ci=cice/denice
++    cw=cwat/denh2o
++    do j=-nsnow+1,0
++      if(j>=isnow+1)then
++        vol_ice(j)=min(1._kind_phys,snice(j)/(dzsnso(j)*917._kind_phys))
++        epore(j)=1._kind_phys-vol_ice(j)
++        vol_liq(j)=min(epore(j),snliq(j)/(dzsnso(j)*1000._kind_phys))
++      endif
++    enddo
++    qin=0._kind_phys
++    donor=stc(-nsnow+1)
++    do j=-nsnow+1,0
++      if(j>=isnow+1)then
++        water=snliq(j)+qin
++        if(qin>0._kind_phys)then
++          capacity=ci*snice(j)+cw*water
++          sensible=capacity*(stc(j)-tfrz)+cw*qin*(donor-stc(j))
++          phase=min(max(sensible/hfus,-water),snice(j))
++          ice=snice(j)-phase
++          liquid=water+phase
++          remaining=sensible-hfus*phase
++          capacity=ci*ice+cw*liquid
++          temperature=tfrz+remaining/merge(capacity,1._kind_phys,capacity>0._kind_phys)
++          snice(j)=ice
++          water=liquid
++          stc(j)=temperature
++        endif
++        own_ice=min(1._kind_phys,snice(j)/(dzsnso(j)*917._kind_phys))
++        own_pore=1._kind_phys-own_ice
++        own_liquid=min(own_pore,water/(dzsnso(j)*1000._kind_phys))
++        qout=max((own_liquid-.03_kind_phys*own_pore)*dzsnso(j),0._kind_phys)
++        if(j<0)then
++          if(own_pore<.05_kind_phys.or.epore(j+1)<.05_kind_phys)then
++            qout=0._kind_phys
++          else
++            receiver_capacity=(1._kind_phys-vol_ice(j+1)-vol_liq(j+1))*dzsnso(j+1)
++            qout=min(qout,max(receiver_capacity,0._kind_phys))
++          endif
++        endif
++        qout=min(qout*1000._kind_phys,water)
++        snliq(j)=water-qout
++        qin=qout
++        donor=stc(j)
++      endif
++    enddo
++    qsnbot=qin/dt
++    runoff_heat=qin/dt*cw*(donor-tfrz)
++  end subroutine glacier_percolate_snow
++
++  subroutine glacier_precipitation_transfer(nsoil,nsnow,dt,qsnow,qrain,snowhin,donor, &
++      isnow,snowh,dzsnso,stc,snice,snliq,sneqv,ponded)
++    integer,intent(in)::nsoil,nsnow
++    real(kind_phys),intent(in)::dt,qsnow,qrain,snowhin,donor
++    integer,intent(inout)::isnow
++    real(kind_phys),intent(inout)::snowh,sneqv
++    real(kind_phys),intent(inout)::dzsnso(-nsnow+1:nsoil),stc(-nsnow+1:nsoil)
++    real(kind_phys),intent(inout)::snice(-nsnow+1:0),snliq(-nsnow+1:0)
++    real(kind_phys),intent(out)::ponded
++    real(kind_phys)::ci,cw,di,dl,transfer,capacity,sensible,phase,remaining
++    real(kind_phys)::total_ice,soil_capacity,liquid,temperature,new_depth
++    integer::top
++    ponded=0._kind_phys
++    if(qsnow+qrain<=0.) return
++    ci=cice/denice
++    cw=cwat/denh2o
++    di=qsnow*dt
++    dl=qrain*dt
++    transfer=ci*di+cw*dl
++    if(isnow<0) then
++      top=isnow+1
++      snice(top)=snice(top)+di
++      snliq(top)=snliq(top)+dl
++      capacity=snice(top)*ci+snliq(top)*cw
++      sensible=capacity*(stc(top)-tfrz)+transfer*(donor-stc(top))
++      phase=min(max(sensible/hfus,-snliq(top)),snice(top))
++      snice(top)=snice(top)-phase
++      snliq(top)=snliq(top)+phase
++      sensible=sensible-hfus*phase
++      capacity=snice(top)*ci+snliq(top)*cw
++      stc(top)=tfrz+sensible/capacity
++      dzsnso(top)=dzsnso(top)+snowhin*dt
++    else
++      total_ice=sneqv+di
++      soil_capacity=1.e6*(.8194+.1309*.5*dzsnso(1))*dzsnso(1)
++      sensible=(soil_capacity+ci*total_ice+cw*dl)*(stc(1)-tfrz)+transfer*(donor-stc(1))
++      phase=min(max(sensible/hfus,-dl),total_ice)
++      remaining=total_ice-phase
++      liquid=dl+phase
++      capacity=soil_capacity+ci*remaining+cw*liquid
++      temperature=tfrz+(sensible-hfus*phase)/capacity
++      phase=total_ice-remaining
++      new_depth=snowh+snowhin*dt
++      if(phase>0.) then
++        if(total_ice>0.) new_depth=new_depth*(remaining/total_ice)
++      else
++        new_depth=new_depth-phase/denice
++      end if
++      snowh=new_depth
++      sneqv=remaining
++      stc(1)=temperature
++      ponded=liquid
++      if(snowh>=.025.and.remaining>0.) then
++        isnow=-1
++        stc(0)=temperature
++        dzsnso(0)=snowh
++        snice(0)=sneqv
++        snliq(0)=0._kind_phys
++        snowh=0._kind_phys
++      end if
++    end if
++  end subroutine glacier_precipitation_transfer
+ ! ==================================================================================================
+ !>\ingroup NoahMP_LSM
+   subroutine snowfall_glacier (nsoil  ,nsnow  ,dt     ,qsnow  ,snowhin , & !in
+@@ -2887,6 +3047,30 @@ end if   ! opt_gla == 1
+ 
+   end subroutine compact_glacier
+ ! ==================================================================================================
++!>\ingroup NoahMP_LSM
++  subroutine combine_glacier_heat(nsnow,nsoil,isnow,sh2o,stc,snice,snliq,dzsnso,sice,snowh,sneqv,ponding1,ponding2)
++    implicit none
++    integer,intent(in)::nsnow,nsoil
++    integer,intent(inout)::isnow
++    real(kind_phys),intent(inout)::sh2o(nsoil),sice(nsoil),stc(-nsnow+1:nsoil),dzsnso(-nsnow+1:nsoil)
++    real(kind_phys),intent(inout)::snice(-nsnow+1:0),snliq(-nsnow+1:0),snowh,sneqv,ponding1,ponding2
++    real(kind_phys)::soil_capacity,snow_heat,capacity,soil_temperature,ponded
++    integer::j,old_levels
++    old_levels=isnow
++    soil_temperature=stc(1)
++    soil_capacity=1.e6_kind_phys*(.8194_kind_phys+.1309_kind_phys*.5_kind_phys*dzsnso(1))*dzsnso(1)
++    snow_heat=0.
++    do j=isnow+1,0
++      snow_heat=snow_heat+(cice/denice*snice(j)+cwat/denh2o*snliq(j))*(stc(j)-tfrz)
++    end do
++    call combine_glacier(nsnow,nsoil,isnow,sh2o,stc,snice,snliq,dzsnso,sice,snowh,sneqv,ponding1,ponding2)
++    if(old_levels<0.and.isnow==0)then
++      ponded=ponding1+ponding2
++      capacity=soil_capacity+cice/denice*sneqv+cwat/denh2o*ponded
++      stc(1)=tfrz+(soil_capacity*(soil_temperature-tfrz)+snow_heat)/capacity
++    end if
++  end subroutine combine_glacier_heat
++! ==================================================================================================
+ !>\ingroup NoahMP_LSM
+   subroutine combine_glacier (nsnow    ,nsoil  ,                         & !in
+                               isnow    ,sh2o   ,stc    ,snice  ,snliq  , & !inout
+@@ -2932,14 +3116,12 @@ end if   ! opt_gla == 1
+        do j = isnow_old+1,0
+           if (snice(j) <= .1) then
+              if(j /= 0) then
+-                snliq(j+1) = snliq(j+1) + snliq(j)
+-                snice(j+1) = snice(j+1) + snice(j)
+-                dzsnso(j+1) = dzsnso(j+1) + dzsnso(j)
++                call combo_glacier(dzsnso(j+1),snliq(j+1),snice(j+1), &
++                     stc(j+1),dzsnso(j),snliq(j),snice(j),stc(j))
+              else
+                if (isnow_old < -1) then
+-                snliq(j-1) = snliq(j-1) + snliq(j)
+-                snice(j-1) = snice(j-1) + snice(j)
+-                dzsnso(j-1) = dzsnso(j-1) + dzsnso(j)
++                call combo_glacier(dzsnso(j-1),snliq(j-1),snice(j-1), &
++                     stc(j-1),dzsnso(j),snliq(j),snice(j),stc(j))
+                else
+                  if(snice(j) >= 0.) then
+                   ponding1 = snliq(j)    ! isnow will get set to zero below; ponding1 will get
+@@ -3105,16 +3287,15 @@ end if   ! opt_gla == 1
+     dzc = dz+dz2
+     wicec = (wice+wice2)
+     wliqc = (wliq+wliq2)
+-    h = (cice*wice+cwat*wliq) * (t-tfrz)+hfus*wliq
+-    h2= (cice*wice2+cwat*wliq2) * (t2-tfrz)+hfus*wliq2
++    ! Phase masses are conserved; their latent references cancel.
++    h = (cice/denice*wice+cwat/denh2o*wliq) * (t-tfrz)
++    h2= (cice/denice*wice2+cwat/denh2o*wliq2) * (t2-tfrz)
+ 
+     hc = h + h2
+-    if(hc < 0.)then
+-       tc = tfrz + hc/(cice*wicec + cwat*wliqc)
+-    else if (hc.le.hfus*wliqc) then
+-       tc = tfrz
++    if(wicec+wliqc > 0.)then
++       tc = tfrz + hc/(cice/denice*wicec + cwat/denh2o*wliqc)
+     else
+-       tc = tfrz + (hc - hfus*wliqc) / (cice*wicec + cwat*wliqc)
++       tc = tfrz
+     end if
+ 
+     dz = dzc
+@@ -3251,12 +3432,37 @@ end if   ! opt_gla == 1
+   end subroutine divide_glacier
+ ! ==================================================================================================
+ !>\ingroup NoahMP_LSM
++  subroutine glacier_snow_vapor(nsnow,nsoil,isnow,dt,stc,snice,qsnsub,qsnfro,fsh,heat)
++    implicit none
++    integer,intent(in)::nsnow,nsoil,isnow
++    real(kind_phys),intent(in)::dt,stc(-nsnow+1:nsoil)
++    real(kind_phys),intent(inout)::snice(-nsnow+1:0),qsnsub,qsnfro,fsh
++    real(kind_phys),intent(out)::heat
++    real(kind_phys)::available,removed,sublimation,frost,temperature
++    sublimation=0.
++    frost=0.
++    heat=0.
++    if(isnow<0) then
++      available=max(snice(isnow+1),0._kind_phys)
++      removed=min(qsnsub*dt,available)
++      sublimation=qsnsub
++      if(qsnsub*dt>available) sublimation=available/dt
++      frost=qsnfro
++      temperature=stc(isnow+1)
++      heat=(sublimation-frost)*(cice/denice*(temperature-tfrz)-hfus)
++      snice(isnow+1)=snice(isnow+1)-removed+frost*dt
++    end if
++    fsh=fsh+((qsnsub-sublimation)-(qsnfro-frost))*hsub
++    qsnsub=sublimation
++    qsnfro=frost
++  end subroutine glacier_snow_vapor
++
+   subroutine snowh2o_glacier (nsnow    ,nsoil    ,dt     ,qsnfro ,qsnsub , & !in 
+                               qrain    ,                                   & !in
+                               isnow    ,dzsnso   ,snowh  ,sneqv  ,snice  , & !inout
+                               snliq    ,sh2o     ,sice   ,stc    ,         & !inout
+                               ponding1 ,ponding2 ,fsh    ,                 & !inout
+-                              qsnbot )                                       !out
++                              qsnbot,vapor_condensed_heat)                    !out
+ ! ----------------------------------------------------------------------
+ !> renew the mass of ice lens (snice) and liquid (snliq) of the
+ !! surface snow layer resulting from sublimation (frost) / evaporation (dew)
+@@ -3275,6 +3481,7 @@ end if   ! opt_gla == 1
+ ! output
+ 
+    real (kind=kind_phys),                            intent(out)   :: qsnbot !< melting water out of snow bottom [mm/s]
++   real(kind_phys),intent(out)::vapor_condensed_heat
+ 
+ ! input and output
+ 
+@@ -3351,12 +3558,14 @@ end if   ! opt_gla == 1
+ 
+ ! for deep snow
+ 
++   vapor_condensed_heat=0.
++   if(opt_gla==2) call glacier_snow_vapor(nsnow,nsoil,isnow,dt,stc,snice,qsnsub,qsnfro,fsh,vapor_condensed_heat)
+    if ( isnow < 0 ) then !kwm added this if statement to prevent out-of-bounds array references
+ 
+-      wgdif = snice(isnow+1) - qsnsub*dt + qsnfro*dt
+-      snice(isnow+1) = wgdif
++      if(opt_gla/=2) snice(isnow+1)=snice(isnow+1)-qsnsub*dt+qsnfro*dt
++      wgdif = snice(isnow+1)
+       if (wgdif < 1.e-6 .and. isnow <0) then
+-         call  combine_glacier (nsnow  ,nsoil  ,                         & !in
++         call  combine_glacier_heat (nsnow  ,nsoil  ,                    & !in
+                                 isnow  ,sh2o   ,stc    ,snice  ,snliq  , & !inout
+                                 dzsnso ,sice   ,snowh  ,sneqv  ,         & !inout
+                                ponding1, ponding2 )                        !inout
+@@ -3373,41 +3582,7 @@ end if   ! opt_gla == 1
+ 
+    !kwm looks to me like loop index / if test can be simplified.
+ 
+-   do j = -nsnow+1, 0
+-      if (j >= isnow+1) then
+-         vol_ice(j)      = min(1., snice(j)/(dzsnso(j)*denice))
+-         epore(j)        = 1. - vol_ice(j)
+-         vol_liq(j)      = min(epore(j),snliq(j)/(dzsnso(j)*denh2o))
+-      end if
+-   end do
+-
+-   qin = 0.
+-   qout = 0.
+-
+-   !kwm looks to me like loop index / if test can be simplified.
+-
+-   do j = -nsnow+1, 0
+-      if (j >= isnow+1) then
+-         snliq(j) = snliq(j) + qin
+-         if (j <= -1) then
+-            if (epore(j) < 0.05 .or. epore(j+1) < 0.05) then
+-               qout = 0.
+-            else
+-               qout = max(0.,(vol_liq(j)-ssi*epore(j))*dzsnso(j))
+-               qout = min(qout,(1.-vol_ice(j+1)-vol_liq(j+1))*dzsnso(j+1))
+-            end if
+-         else
+-            qout = max(0.,(vol_liq(j) - ssi*epore(j))*dzsnso(j))
+-         end if
+-         qout = qout*1000.
+-         snliq(j) = snliq(j) - qout
+-         qin = qout
+-      end if
+-   end do
+-
+-! liquid water from snow bottom to soil
+-
+-   qsnbot = qout / dt           ! mm/s
++   call glacier_percolate_snow(nsnow,nsoil,isnow,dt,dzsnso,stc,snice,snliq,qsnbot,qin)
+ 
+    ! The layer updates above change the layer masses directly; keep the
+    ! total snow water equivalent consistent with them.
+diff --git a/physics/SFC_Models/Land/Noahmp/module_sf_noahmplsm.F90 b/physics/SFC_Models/Land/Noahmp/module_sf_noahmplsm.F90
+index 5d357ac..cdb8fbe 100644
+--- a/physics/SFC_Models/Land/Noahmp/module_sf_noahmplsm.F90
++++ b/physics/SFC_Models/Land/Noahmp/module_sf_noahmplsm.F90
+@@ -185,11 +185,13 @@ use machine ,   only : kind_phys
+   real (kind=kind_phys), parameter :: sb     = 5.67e-08  !< stefan-boltzmann constant (w/m2/k4)
+   real (kind=kind_phys), parameter :: vkc    = 0.40      !< von karman constant
+   real (kind=kind_phys), parameter :: tfrz   = 273.16    !< freezing/melting point (k)
+-  real (kind=kind_phys), parameter :: hsub   = 2.8440e06 !< latent heat of sublimation (j/kg)
+-  real (kind=kind_phys), parameter :: hvap   = 2.5104e06 !< latent heat of vaporization (j/kg)
+-  real (kind=kind_phys), parameter :: hfus   = 0.3336e06 !< latent heat of fusion (j/kg)
+-  real (kind=kind_phys), parameter :: cwat   = 4.188e06  !< specific heat capacity of water (j/m3/k)
+-  real (kind=kind_phys), parameter :: cice   = 2.094e06  !< specific heat capacity of ice (j/m3/k)
++  real (kind=kind_phys), parameter :: hsub   = 2833580.0
++  real (kind=kind_phys), parameter :: hvap   = 2500000.0
++  real (kind=kind_phys), parameter :: hfus   = 333580.0
++  real (kind=kind_phys), parameter :: cwat   = 4185500.0
++  real (kind=kind_phys), parameter :: cice   = 2106.0*917.0
++  real (kind=kind_phys), parameter :: soil_cice = 2106.0*1000.0
++  real (kind=kind_phys), parameter :: cbiom_capacity = 4188000.0
+   real (kind=kind_phys), parameter :: cpair  = 1004.64   !< heat capacity dry air at const pres (j/kg/k)
+   real (kind=kind_phys), parameter :: tkwat  = 0.6       !< thermal conductivity of water (w/m/k)
+   real (kind=kind_phys), parameter :: tkice  = 2.2       !< thermal conductivity of ice (w/m/k)
+@@ -451,12 +453,12 @@ contains
+                    ghb     , irg     , irc     , irb     , tr      , evc     , & ! out :
+                    chleaf  , chuc    , chv2    , chb2    , fpice   , pahv    , &
+                    pahg    , pahb    , pah     , esnow   , canhs   , laisun  , &
+-                   laisha  , rb      , qsfcveg , qsfcbare                      &
++                   laisha  , rb      , qsfcveg , qsfcbare,                     &
++                   land_vapor_heat_flux,taq &
+ #ifdef CCPP
+-                   ,errmsg, errflg)
+-#else
+-                   )
++                   ,errmsg, errflg &
+ #endif
++                   ,slc_roundoff,canopy_capacity,tbur,precipitation_heat_flux)
+ 
+ ! --------------------------------------------------------------------------------------------------
+ ! initial code: guo-yue niu, oct. 2007
+@@ -736,6 +738,24 @@ contains
+   logical                             :: crop_active !< flag to run crop model
+ ! add canopy heat storage (C.He added based on GY Niu's communication)
+   real (kind=kind_phys)   , intent(out)  :: canhs ! canopy heat storage change w/m2
++  real(kind=kind_phys) :: rain_temperature, leaf_exchange_temperature, intercepted_heat, ground_vapor_heat
++  real(kind=kind_phys) :: liquid_latent_return
++  real(kind=kind_phys), intent(out) :: land_vapor_heat_flux
++  real(kind=kind_phys), intent(inout) :: taq ! aquifer temperature minus tfrz [K]
++  real(kind=kind_phys), intent(inout), optional :: canopy_capacity(2),tbur
++  real(kind=kind_phys), intent(in), optional :: precipitation_heat_flux
++  real(kind=kind_phys) :: precipitation_temperature
++  real(kind=kind_phys) :: buried_capacity,buried_temperature,calendar_heat
++  integer :: buried_layer
++  real(kind=kind_phys), intent(inout), optional :: slc_roundoff(nsoil)
++  real(kind=kind_phys) :: retained_roundoff(nsoil),entry_liquid(nsoil),entry_water(nsoil)
++  retained_roundoff=0.
++  entry_liquid=sh2o
++  entry_water=smc
++  if(present(slc_roundoff)) then
++    if(.not.all(abs(slc_roundoff)<=epsilon(sh2o)*abs(sh2o))) error stop 'invalid soil liquid roundoff'
++    retained_roundoff=slc_roundoff
++  endif
+   
+   ! intent (out) variables need to be assigned a value.  these normally get assigned values
+   ! only if dveg == 2.
+@@ -815,15 +835,34 @@ contains
+      if(parameters%urban_flag .or. vegtyp == parameters%isbarren) fveg = 0.0
+      if(elai+esai == 0.0) fveg = 0.0
+ 
++     buried_capacity=0.
++     buried_temperature=tv
++     buried_layer=isnow+1
++     if(present(canopy_capacity)) then
++       if(.not.present(tbur)) error stop 'buried biomass requires its temperature'
++       call canopy_heat_remap(parameters,nsnow,nsoil,isnow,snowh,zsnso,stc, &
++            lai,sai,elai,esai,shdmax,canliq,canice,canopy_capacity,tv,tbur,buried_layer,calendar_heat)
++       buried_capacity=canopy_capacity(2)
++       buried_temperature=tbur
++     endif
++
++    precipitation_temperature=sfctmp
++    if(present(precipitation_heat_flux)) then
++      if(opt_snf/=4.and.opt_snf/=5) error stop 'paired precipitation requires supplied phases'
++      precipitation_temperature=precipitation_donor_temperature(precipitation_heat_flux,rain,snow)
++      if(.not.(precipitation_temperature>0.)) error stop 'invalid precipitation donor temperature'
++      if(rain+snow<=0..and.precipitation_heat_flux/=0.) error stop 'precipitation heat without mass'
++    endif
+     call precip_heat(parameters,iloc   ,jloc   ,vegtyp ,dt     ,uu     ,vv     , & !in
+                      elai   ,esai   ,fveg   ,ist    ,                 & !in
+                      bdfall ,rain   ,snow   ,fp     ,                 & !in
+-                     canliq ,canice ,tv     ,sfctmp ,tg     ,         & !in
++                     canliq ,canice ,tv     ,precipitation_temperature,tg, & !in
+                      qintr  ,qdripr ,qthror ,qints  ,qdrips ,qthros , & !out
+                      pahv   ,pahg   ,pahb   ,qrain  ,qsnow  ,snowhin, & !out
+                      fwet   ,cmc                                    )   !out
+ 
+ ! compute energy budget (momentum & energy fluxes and phase changes) 
++    rain_temperature=tg
+ 
+     call energy (parameters,ice    ,vegtyp ,ist    ,nsnow  ,nsoil  , & !in
+                  isnow  ,dt     ,rhoair ,sfcprs ,qair   , & !in
+@@ -856,7 +895,9 @@ contains
+                  fsrg   ,rssun   ,rssha ,albd  ,albi ,albsnd,albsni, bgap  ,wgap, tgv,tgb,&
+                  q1     ,q2v    ,q2b    ,q2e    ,chv   ,chb     , & !out
+                  emissi ,pah    ,canhs,                           &
+-                 shg,shc,shb,evg,evb,ghv,ghb,irg,irc,irb,tr,evc,chleaf,chuc,chv2,chb2 )                                            !out
++                 shg,shc,shb,evg,evb,ghv,ghb,irg,irc,irb,tr,evc,chleaf,chuc,chv2,chb2, &
++                 buried_capacity,buried_temperature,buried_layer)
++    if(present(tbur)) tbur=buried_temperature
+ 
+     qsfcveg  = eah*ep_2/(sfcprs + epsm1*eah)
+     qsfcbare = qsfc
+@@ -873,20 +914,29 @@ contains
+     edir = qvap - qdew
+ 
+ ! compute water budgets (water storages, et components, and runoff)
++    leaf_exchange_temperature=tv
+ 
+      call water (parameters,vegtyp ,nsnow  ,nsoil  ,imelt  ,dt     ,uu     , & !in
+                  vv     ,fcev   ,fctr   ,qprecc ,qprecl ,elai   , & !in
+                  esai   ,sfctmp ,qvap   ,qdew   ,zsoil  ,btrani , & !in
+                  ficeold,ponding,tg     ,ist    ,fveg   ,iloc,jloc , smceq , & !in
+                  bdfall ,fp     ,rain   ,snow   ,                 & !in  mb/an: v3.7
+-                 qsnow  ,qrain  ,snowhin,latheav,latheag,frozen_canopy,frozen_ground,  & !in  mb
++                 qsnow  ,qrain  ,snowhin,latheav,latheag,frozen_canopy,frozen_ground,rain_temperature,  & !in  mb
+                  isnow  ,canliq ,canice ,tv     ,snowh  ,sneqv  , & !inout
+                  snice  ,snliq  ,stc    ,zsnso  ,sh2o   ,smc    , & !inout
+                  sice   ,zwt    ,wa     ,wt     ,dzsnso ,wslake , & !inout
+                  smcwtd ,deeprech,rech                          , & !inout
+                  cmc    ,ecan   ,etran  ,fwet   ,runsrf ,runsub , & !out
+                  qin    ,qdis   ,ponding1       ,ponding2,&
+-                 qsnbot ,esnow   )  !out
++                 qsnbot ,esnow, fgev, ground_vapor_heat,taq,liquid_latent_return,retained_roundoff, &
++                 entry_water,entry_liquid )  !out
++    if(present(slc_roundoff)) slc_roundoff=retained_roundoff
++    ssoil=ssoil+liquid_latent_return
++    intercepted_heat=(cwat/denh2o)*(leaf_exchange_temperature-tfrz)
++    if(frozen_canopy) intercepted_heat=(cice/denice) &
++      *(leaf_exchange_temperature-tfrz)-hfus
++    land_vapor_heat_flux=((fcev+fctr)+intercepted_heat*ecan) &
++      +(cwat/denh2o)*(leaf_exchange_temperature-tfrz)*etran+ground_vapor_heat
+ 
+ !     write(*,'(a20,10f15.5)') 'sflx:runoff=',runsrf*dt,runsub*dt,edir*dt
+ 
+@@ -944,7 +994,7 @@ contains
+        q2b = qsfc
+     end if
+ 
+-    if(snowh <= 1.e-6 .or. sneqv <= 1.e-3) then
++    if(sneqv <= 0.) then
+      snowh = 0.0
+      sneqv = 0.0
+     end if
+@@ -1092,7 +1142,8 @@ contains
+      if(opt_snf == 4 .or. opt_snf == 5) then
+         prcp_frozen = prcpsnow + prcpgrpl + prcphail
+         if(prcpnonc > 0. .and. prcp_frozen > 0.) then
+-          fpice = min(1.0,prcp_frozen/prcpnonc)
++          ! Preserve supplied solid mass when total precipitation includes convective liquid.
++          fpice = min(1.0,prcp_frozen/prcp)
+           fpice = max(0.0,fpice)
+           if(opt_snf==4) bdfall = bdfall*(prcpsnow/prcp_frozen) + rho_grpl*(prcpgrpl/prcp_frozen) + &
+                      rho_hail*(prcphail/prcp_frozen)
+@@ -1230,6 +1281,15 @@ endif   ! croptype == 0
+ !>\ingroup NoahMP_LSM
+ !! Michael Barlage: Oct 2013 - Split canwater to calculate precip movement for
+ !! tracking of advected heat.
++  pure function precipitation_donor_temperature(heat,liquid,ice) result(temperature)
++    real(kind_phys),intent(in) :: heat,liquid,ice
++    real(kind_phys) :: temperature,capacity
++    capacity=4185.5_kind_phys*liquid+2106._kind_phys*ice
++    temperature=273.16_kind_phys
++    if(capacity>0._kind_phys) temperature=temperature &
++      +(heat+333580._kind_phys*ice)/capacity
++  end function precipitation_donor_temperature
++
+   subroutine precip_heat (parameters,iloc   ,jloc   ,vegtyp ,dt     ,uu     ,vv     , & !in
+                           elai   ,esai   ,fveg   ,ist    ,                 & !in
+                           bdfall ,rain   ,snow   ,fp     ,                 & !in
+@@ -1396,11 +1456,12 @@ endif   ! croptype == 0
+ 
+ ! heat transported by snow/ice
+ 
+-      pah_ac = pah_ac +  fveg * snow * (cice/1000.0) * (sfctmp - tv)
+-      pah_cg = pah_cg + qdrips * (cice/1000.0) * (tv - tg)
+-      pah_ag = pah_ag + qthros * (cice/1000.0) * (sfctmp - tg)
++      pah_ac = pah_ac +  fveg * snow * (cice/denice) * (sfctmp - tv)
++      pah_cg = pah_cg + qdrips * (cice/denice) * (tv - tg)
++      pah_ag = pah_ag + qthros * (cice/denice) * (sfctmp - tg)
+       
+-      pahv = pah_ac - pah_cg
++! Incoming precipitation cools to canopy; drip cools to ground only once.
++      pahv = pah_ac
+       pahg = pah_cg
+       pahb = pah_ag
+       
+@@ -1415,12 +1476,6 @@ endif   ! croptype == 0
+         pahb = 0.0
+       end if
+       
+-      pahv = max(pahv,-20.0)       ! put some artificial limits here for stability
+-      pahv = min(pahv,20.0)
+-      pahg = max(pahg,-20.0)
+-      pahg = min(pahg,20.0)
+-      pahb = max(pahb,-20.0)
+-      pahb = min(pahb,20.0)
+       
+ !      print*, 'precip_heat sfctmp,tv,tg:',sfctmp,tv,tg
+ !      print*, 'precip_heat 3600.0*qints+qdrips+qthros:',3600.0*(qints+qdrips+qthros)
+@@ -1699,7 +1754,8 @@ endif   ! croptype == 0
+                      t2mv   ,t2mb   ,fsrv   , &
+                      fsrg   ,rssun  ,rssha  ,albd  ,albi,albsnd  ,albsni,bgap   ,wgap,tgv,tgb,&
+                      q1     ,q2v    ,q2b    ,q2e    ,chv  ,chb, emissi,pah,canhs,&
+-                     shg,shc,shb,evg,evb,ghv,ghb,irg,irc,irb,tr,evc,chleaf,chuc,chv2,chb2 )   !out 
++                     shg,shc,shb,evg,evb,ghv,ghb,irg,irc,irb,tr,evc,chleaf,chuc,chv2,chb2, &
++                     buried_capacity,buried_temperature,buried_layer)
+ !jref:end                            
+ 
+ ! --------------------------------------------------------------------------------------------------
+@@ -1856,6 +1912,9 @@ endif   ! croptype == 0
+   real (kind=kind_phys)                              , intent(out)   :: bgap   !<
+   real (kind=kind_phys)                              , intent(out)   :: wgap   !<
+   real (kind=kind_phys)                              , intent(out)   :: canhs  !< canopy heat storage change (w/m2) 
++  real(kind=kind_phys), intent(in) :: buried_capacity
++  real(kind=kind_phys), intent(inout) :: buried_temperature
++  integer, intent(in) :: buried_layer
+   real (kind=kind_phys), dimension(1:2)              , intent(out)   :: albd   !< albedo (direct)
+   real (kind=kind_phys), dimension(1:2)              , intent(out)   :: albi   !< albedo (diffuse)
+   real (kind=kind_phys), dimension(1:2)              , intent(out)   :: albsnd   !< snow albedo (direct)
+@@ -2046,7 +2105,7 @@ endif   ! croptype == 0
+ ! ground snow cover fraction [niu and yang, 2007, jgr]
+ 
+      fsno = 0.
+-     if(snowh <= 1.e-6 .or. sneqv <= 1.e-3) then
++     if(sneqv <= 0.) then
+        snowh = 0.0
+        sneqv = 0.0
+      end if
+@@ -2124,7 +2183,7 @@ endif   ! croptype == 0
+                    smc     ,sh2o    ,tg      ,stc     ,ur      , & !in
+                    lat     ,z0m     ,zlvl    ,vegtyp  ,  & !in
+                    df      ,hcpct   ,snicev  ,snliqv  ,epore   , & !out
+-                   fact    )                              !out
++                   fact,sneqv)                              !out
+ 
+ ! solar radiation: absorbed & reflected by the ground and canopy
+ 
+@@ -2423,10 +2482,11 @@ endif   ! croptype == 0
+                   sag     ,dt      ,snowh   ,dzsnso  , & !in
+                   tg      ,iloc    ,jloc    ,                   & !in
+ #ifdef CCPP
+-                  stc     ,errmsg  ,errflg     )                  !inout
++                  stc     ,errmsg  ,errflg, &
+ #else
+-                  stc     )                                       !inout
++                  stc, &
+ #endif
++                  buried_capacity,buried_temperature,buried_layer)
+ 
+ #ifdef CCPP
+     if (errflg /= 0) return
+@@ -2472,7 +2532,7 @@ endif   ! croptype == 0
+                          smc     ,sh2o    ,tg      ,stc     ,ur      , & !in
+                          lat     ,z0m     ,zlvl    ,vegtyp  , & !in
+                          df      ,hcpct   ,snicev  ,snliqv  ,epore   , & !out
+-                         fact    )                                       !out
++                         fact,thin_snow_water_equiv)                       !out
+ ! ------------------------------------------------------------------------------------------------- 
+   implicit none
+ ! --------------------------------------------------------------------------------------------------
+@@ -2490,6 +2550,7 @@ endif   ! croptype == 0
+   real (kind=kind_phys), dimension(       1:nsoil), intent(in)  :: smc     !< soil moisture (ice + liq.) [m3/m3]
+   real (kind=kind_phys), dimension(       1:nsoil), intent(in)  :: sh2o    !< liquid soil moisture [m3/m3]
+   real (kind=kind_phys)                           , intent(in)  :: snowh   !< snow height [m]
++  real(kind=kind_phys), intent(in) :: thin_snow_water_equiv
+   real (kind=kind_phys),                            intent(in)  :: tg      !< surface temperature (k)
+   real (kind=kind_phys), dimension(-nsnow+1:nsoil), intent(in)  :: stc     !< snow/soil/lake temp. (k)
+   real (kind=kind_phys),                            intent(in)  :: ur      !< wind speed at zlvl (m/s)
+@@ -2542,7 +2603,7 @@ endif   ! croptype == 0
+     do  iz = 1, nsoil
+        sice(iz)  = smc(iz) - sh2o(iz)
+        hcpct(iz) = sh2o(iz)*cwat + (1.0-parameters%smcmax(iz))*parameters%csoil &
+-                + (parameters%smcmax(iz)-smc(iz))*cpair + sice(iz)*cice
++                + (parameters%smcmax(iz)-smc(iz))*cpair + sice(iz)*soil_cice
+        call tdfcnd (parameters,iz,df(iz), smc(iz), sh2o(iz))
+ 
+ ! adjust for soil carbon organic content
+@@ -2581,6 +2642,7 @@ endif   ! croptype == 0
+ 
+ ! combine a temporary variable used for melting/freezing of snow and frozen soil
+ 
++    if(isnow==0) hcpct(1)=hcpct(1)+thin_snow_water_equiv*(cice/denice)/dzsnso(1)
+     do iz = isnow+1,nsoil
+      fact(iz) = dt/(hcpct(iz)*dzsnso(iz))
+     end do
+@@ -3887,6 +3949,8 @@ endif   ! croptype == 0
+ 
+   real (kind=kind_phys) :: mol          !monin-obukhov length (m)
+   real (kind=kind_phys) :: dtv          !change in tv, last iteration (k)
++  real (kind=kind_phys) :: tv_entry, stored_heat
++  real (kind=kind_phys) :: evc_cap, latent_scale
+   real (kind=kind_phys) :: dtg          !change in tg, last iteration (k)
+ 
+   real (kind=kind_phys) :: air,cir      !coefficients for ir as function of ts**4
+@@ -4089,6 +4153,7 @@ endif   ! croptype == 0
+        endif
+ 
+ ! ---------------------------------------------------------------------------------------------
++      tv_entry = tv
+       loop1: do iter = 1, niterc    !  begin stability iteration
+ 
+ !      if(iter == 1) then
+@@ -4240,7 +4305,7 @@ endif   ! croptype == 0
+         evpot= fveg*rhoair*cpair*vaie/rb * (estv-eah) / gammav
+         caw  = 1./rawc
+         if(evpot > 0. .and. fwet > 0.) then
+-          if (tv > tfrz) then
++          if (latheav == hvap) then
+             cew = min(fwet,canliq*latheav/dt/evpot) * vaie/rb
+           else
+             cew = min(fwet,canice*latheav/dt/evpot) * vaie/rb
+@@ -4250,40 +4315,25 @@ endif   ! croptype == 0
+         endif
+         ctw  = (1.-fwet)*(laisune/(rb+rssun) + laishae/(rb+rssha))
+         cgw  = 1./(rawg+rsurf)
+-        cond = caw + cew + ctw + cgw
+-        aea  = (eair*caw + estg*cgw) / cond
+-        bea  = (cew+ctw)/cond
+-        cev  = (1.-bea)*cew*rhoair*cpair/gammav   ! barlage: change to vegetation v3.6
+-        ctr  = (1.-bea)*ctw*rhoair*cpair/gammav
+-
+-! evaluate surface fluxes with current temperature and solve for dts
+-
+-        tah = ata + bta*tv               ! canopy air t.
+-        eah = aea + bea*estv             ! canopy air e
+-
++! Solve canopy heat and humidity with the same finite-water constraints.
++        tah = ata + bta*tv
+         irc = fveg*(air + cir*tv**4)
+-        shc = fveg*rhoair*cpair*cvh * (  tv-tah)
+-        evc = fveg*rhoair*cpair*cew * (estv-eah) / gammav ! barlage: change to v in v3.6
+-        tr  = fveg*rhoair*cpair*ctw * (estv-eah) / gammav
+-        if (tv > tfrz) then
+-          evc = min(canliq*latheav/dt,evc)    ! barlage: add if block for canice in v3.6
++        shc = fveg*rhoair*cpair*cvh * (tv-tah)
++        if (latheav == hvap) then
++          evc_cap = canliq*latheav/dt
+         else
+-          evc = min(canice*latheav/dt,evc)
++          evc_cap = canice*latheav/dt
+         end if
+-
+-! canopy heat capacity
+-        hcv = fveg*(parameters%cbiom*vaie*cwat + canliq*cwat/denh2o + canice*cice/denice) !j/m2/k
+-
+-        b   = sav-irc-shc-evc-tr+pahv                          !additional w/m2
+-!       a   = fveg*(4.*cir*tv**3 + csh + (cev+ctr)*destv) !volumetric heat capacity
+-        a   = fveg*(4.*cir*tv**3 + csh + (cev+ctr)*destv) + hcv/dt !volumetric heat capacity
+-        dtv = b/a
+-
++        hcv = fveg*parameters%cbiom*vaie*cbiom_capacity + canliq*cwat/denh2o + canice*cice/denice
++        stored_heat = hcv*(tv-tv_entry)/dt
++        b = sav-irc-shc+pahv-stored_heat
++        a = fveg*(4.*cir*tv**3+csh)+hcv/dt
++        latent_scale = fveg*rhoair*cpair/gammav
++        call canopy_latent_heat_solve(b,a,estv,destv,caw,cew,ctw,cgw,eair,estg, &
++                                     latent_scale,evc_cap,dtv,evc,tr,eah)
+         irc = irc + fveg*4.*cir*tv**3*dtv
+         shc = shc + fveg*csh*dtv
+-        evc = evc + fveg*cev*destv*dtv
+-        tr  = tr  + fveg*ctr*destv*dtv                               
+-        canhs = dtv*hcv/dt
++        canhs = (tv+dtv-tv_entry)*hcv/dt
+ 
+ ! update vegetation surface temperature
+         tv  = tv + dtv
+@@ -4437,6 +4487,70 @@ endif   ! croptype == 0
+ 
+   end subroutine vege_flux
+ 
++  subroutine canopy_latent_heat_solve(heat,heat_slope,estv,destv,caw,cew,ctw,cgw, &
++                                     eair,estg,scale,cap,dtv,evc,tr,eah)
++    implicit none
++    real(kind_phys), intent(in) :: heat,heat_slope,estv,destv,caw,cew,ctw,cgw,eair,estg,scale,cap
++    real(kind_phys), intent(out) :: dtv,evc,tr,eah
++    real(kind_phys) :: environment,cond,aea,bea,deficit,evap,transp,evap_slope,transp_slope
++    real(kind_phys) :: delta,free_evap,free_transp,free_eah
++    real(kind_phys) :: dew_cond,dew_a,dew_b,dew_evap,dew_slope,dew_delta,dew_eah
++    real(kind_phys) :: limited_cond,safe_scale,limited_a,limited_b,limited_transp
++    real(kind_phys) :: limited_slope,limited_delta,limited_eah
++
++    environment = eair*caw+estg*cgw
++    cond = caw+cew+ctw+cgw
++    aea = environment/cond
++    bea = (cew+ctw)/cond
++    deficit = estv-(aea+bea*estv)
++    evap = scale*cew*deficit
++    transp = scale*ctw*deficit
++    evap_slope = (1.-bea)*cew*scale
++    transp_slope = (1.-bea)*ctw*scale
++    delta = (heat-evap-transp)/(heat_slope+(evap_slope+transp_slope)*destv)
++    free_evap = evap+evap_slope*destv*delta
++    free_transp = transp+transp_slope*destv*delta
++    free_eah = aea+bea*(estv+destv*delta)
++
++    dew_cond = caw+cew+cgw
++    dew_a = environment/dew_cond
++    dew_b = cew/dew_cond
++    dew_evap = scale*cew*(estv-(dew_a+dew_b*estv))
++    dew_slope = (1.-dew_b)*cew*scale
++    dew_delta = (heat-dew_evap)/(heat_slope+dew_slope*destv)
++    dew_evap = dew_evap+dew_slope*destv*dew_delta
++    dew_eah = dew_a+dew_b*(estv+destv*dew_delta)
++
++    limited_cond = caw+ctw+cgw
++    safe_scale = scale
++    if (scale <= 0.) safe_scale = 1.
++    limited_a = (environment+cap/safe_scale)/limited_cond
++    limited_b = ctw/limited_cond
++    limited_transp = scale*ctw*(estv-(limited_a+limited_b*estv))
++    limited_slope = (1.-limited_b)*ctw*scale
++    limited_delta = (heat-cap-limited_transp)/(heat_slope+limited_slope*destv)
++    limited_transp = limited_transp+limited_slope*destv*limited_delta
++    limited_eah = limited_a+limited_b*(estv+destv*limited_delta)
++
++    if (estv+destv*delta < free_eah) then
++      dtv=dew_delta
++      evc=dew_evap
++      tr=0.
++      eah=dew_eah
++    else if (free_evap > cap) then
++      dtv=limited_delta
++      evc=cap
++      tr=limited_transp
++      eah=limited_eah
++    else
++      dtv=delta
++      evc=free_evap
++      tr=free_transp
++      eah=free_eah
++    end if
++  end subroutine canopy_latent_heat_solve
++
++
+ !== begin bare_flux ================================================================================
+ 
+ !>\ingroup NoahMP_LSM
+@@ -5000,21 +5114,21 @@ endif   ! croptype == 0
+   real (kind=kind_phys) :: tmp2         !temporary calculation
+   real (kind=kind_phys) :: tmprah2      !temporary calculation for aerodynamic resistances
+   real (kind=kind_phys) :: tmprb        !temporary calculation for rb
+-  real (kind=kind_phys) :: molg,fhgnew,cwpc
++  real (kind=kind_phys) :: inverse_molg,fhgnew,cwpc
+   real (kind=kind_phys) :: mozgh, fhgnewh
+ ! --------------------------------------------------------------------------------------------------
+ ! stability correction to below canopy resistance
+ 
+        mozg = 0.
+-       molg = 0.
++       inverse_molg = 0.
+        mozgh = 0.
+ 
+        if(iter > 1) then
++        if (fv <= 0.) error stop 'invalid below-canopy friction velocity'
+         tmp1 = vkc * (grav/tah) * hg/(rhoair*cpair)
+-        if (abs(tmp1) .le. mpe) tmp1 = mpe
+-        molg = -1. * fv**3 / tmp1
+-        mozg = min( (zpd-z0mg)/molg, 1.)
+-        mozgh = min( (hcan - zpd)/molg, 1.)
++        inverse_molg = -tmp1 / (fv*fv*fv)
++        mozg = min( (zpd-z0mg)*inverse_molg, 1.)
++        mozgh = min( (hcan-zpd)*inverse_molg, 1.)
+        end if
+ 
+        if (mozg < 0.) then
+@@ -5045,7 +5159,9 @@ endif   ! croptype == 0
+ 
+        kh  = max ( vkc*fv*(hcan-zpd)/(max(fhgh,0.1)), mpe )
+        ramg = 0.
+-       rahg = tmprah2 / kh
++! Floored at the division guard mpe, as kh is: where z0h+zpd is at or near z0hg the two exponentials
++! cancel and 1/rahg is inf (seen in single precision).
++       rahg = max(tmprah2 / kh, mpe)
+        rawg = rahg
+ 
+ ! leaf boundary layer resistance
+@@ -5648,8 +5764,6 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+ !  compute stability indices (rb and hlinf)
+ 
+           dtv     = thv1 - tvs
+-          adtv    = max(abs(dtv),0.001_kind_phys)
+-          dtv     = sign(1.0_kind_phys,dtv) * adtv
+ 
+           if(thsfc_loc) then ! Use local potential temperature
+             rb      = max(-5000.0_kind_phys, (grav+grav) * dtv * z1 &
+@@ -5672,11 +5786,14 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+ !
+           if (dtv >= zero) then
+             hl1 = hlinf                                          ! z/L, xi in STN
+-            if(hlinf > 0.25_kind_phys) then                             ! z/L > 0.25, do two iterations
+-              tem1   = hlinf * z1i                               ! 1/L
++            block
++              real(kind=kind_phys) :: predicted_rb, slope_rb, dfms, dfhs
++              integer :: stable_iteration
++              do stable_iteration = 1, 8
++              tem1   = hl1 * z1i                               ! 1/L
+               hl0inf = z0max * tem1                              ! z0m/z1, zi_0 in STN
+               hltinf = ztmax * tem1                              ! z0t/z1, zi_0 in STN
+-              aa     = sqrt(one + alpha4 * hlinf)                ! sqrt term of STN 2.16 with z
++              aa     = sqrt(one + alpha4 * hl1)                ! sqrt term of STN 2.16 with z
+               aa0    = sqrt(one + alpha4 * hl0inf)               ! sqrt term of STN 2.16 with z0m
+               bb     = aa                                        ! sqrt term of STN 2.16 with z
+               bb0    = sqrt(one + alpha4 * hltinf)               ! sqrt term of STN 2.16 with z0t
+@@ -5684,9 +5801,14 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+               ph     = bb0 - bb + log( (bb + one)/(bb0 + one) )  ! psi_h STN 3.11
+               fms    = fm - pm                                   ! phi_m STN 3.10
+               fhs    = fh - ph                                   ! phi_h STN 3.10
+-              hl1    = fms * fms * rb / fhs                      ! z/L iteration STN 3.8
+-              hl1    = min(hl1, zolmax)                          ! z/L iteration 
+-            endif
++              dfms = 10.0_kind_phys/(one+aa) - 10.0_kind_phys*z0max*z1i/(one+aa0)
++              dfhs = 10.0_kind_phys/(one+bb) - 10.0_kind_phys*ztmax*z1i/(one+bb0)
++              predicted_rb = hl1*fhs/(fms*fms)
++              slope_rb = (fhs+hl1*dfhs)/(fms*fms) - &
++                         2.0_kind_phys*hl1*fhs*dfms/(fms*fms*fms)
++              hl1 = min(max(hl1-(predicted_rb-rb)/slope_rb,zero),zolmax)
++              enddo
++            end block
+ !
+ !  second iteration
+ !
+@@ -5721,24 +5843,24 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+ !
+ !  get pm and ph
+ !
+-            if (hlinf >= -0.5_kind_phys) then
+-              hl1   = hlinf
+-              pm    = (a0  + a1*hl1)  * hl1   / (one+ (b1+b2*hl1)  *hl1)  ! psi_m UTN 2.37
+-              ph    = (a0p + a1p*hl1) * hl1   / (one+ (b1p+b2p*hl1)*hl1)  ! psi_h UTN 2.38
+-              hl110 = hl1 * 10.0_kind_phys * z1i                                 ! 10/L
+-              pm10  = (a0 + a1*hl110) * hl110/(one+(b1+b2*hl110)*hl110)   ! psi_m UTN 2.37 with z=10m
+-              hl12  = (hl1+hl1) * z1i                                     ! 2/L
+-              ph2   = (a0p + a1p*hl12) * hl12/(one+(b1p+b2p*hl12)*hl12)   ! psi_h UTN 2.38 with z=2m
+-            else                                                          ! z/L < -0.5
+-              hl1   = -hlinf                                              ! -z/L
+-              tem1  = one / sqrt(hl1)                                     ! sqrt(-z/L)
+-              pm    = log(hl1) + 2.0_kind_phys * sqrt(tem1) - 0.8776_kind_phys          ! UTN 2.64, first three terms
+-              ph    = log(hl1) + 0.5_kind_phys * tem1 + 1.386_kind_phys                 ! UTN 2.65, first three terms
+-              hl110 = hl1 * 10.0_kind_phys * z1i                                 ! 10/L
+-              pm10  = log(hl110) + 2.0_kind_phys/sqrt(sqrt(hl110)) - 0.8776_kind_phys   ! psi_m UTN 2.64 with z=10m
+-              hl12  = (hl1+hl1) * z1i                                     ! 2/L
+-              ph2   = log(hl12) + 0.5_kind_phys / sqrt(hl12) + 1.386_kind_phys          ! psi_h UTN 2.65 with z=2m
+-            endif
++            block
++              real(kind_phys) :: unstable_root,heat_log
++              hl1 = hlinf
++              unstable_root=sqrt(sqrt(one-16.0_kind_phys*hl1))
++              heat_log=log((one+unstable_root*unstable_root)*0.5_kind_phys)
++              pm=2.0_kind_phys*log((one+unstable_root)*0.5_kind_phys)+heat_log &
++                 -2.0_kind_phys*atan((unstable_root-one)/(unstable_root+one))
++              ph=2.0_kind_phys*heat_log
++              hl110=hl1*10.0_kind_phys*z1i
++              unstable_root=sqrt(sqrt(one-16.0_kind_phys*hl110))
++              heat_log=log((one+unstable_root*unstable_root)*0.5_kind_phys)
++              pm10=2.0_kind_phys*log((one+unstable_root)*0.5_kind_phys)+heat_log &
++                 -2.0_kind_phys*atan((unstable_root-one)/(unstable_root+one))
++              hl12=(hl1+hl1)*z1i
++              unstable_root=sqrt(sqrt(one-16.0_kind_phys*hl12))
++              heat_log=log((one+unstable_root*unstable_root)*0.5_kind_phys)
++              ph2=2.0_kind_phys*heat_log
++            end block
+ 
+           endif          ! end of if (dtv >= 0 ) then loop
+ !
+@@ -6281,10 +6403,11 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+                       sag     ,dt      ,snowh   ,dzsnso  , & !in
+                       tg      ,iloc    ,jloc    ,                   & !in
+ #ifdef CCPP
+-                      stc     ,errmsg  ,errflg)                       !inout
++                      stc     ,errmsg  ,errflg, &
+ #else
+-                      stc     )                                       !inout
++                      stc, &
+ #endif
++                      buried_capacity,buried_temperature,buried_layer)
+ ! --------------------------------------------------------------------------------------------------
+ ! compute snow (up to 3l) and soil (4l) temperature. note that snow temperatures
+ ! during melting season may exceed melting point (tfrz) but later in phasechange
+@@ -6317,6 +6440,10 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+ !input and output
+ 
+     real (kind=kind_phys), dimension(-nsnow+1:nsoil), intent(inout) :: stc  !<
++    real(kind=kind_phys), intent(in) :: buried_capacity
++    real(kind=kind_phys), intent(inout) :: buried_temperature
++    integer, intent(in) :: buried_layer
++    real(kind=kind_phys) :: contact_dt,contact_denom,weight,coupled_capacity,ratio,tbur_begin
+ #ifdef CCPP
+     character(len=*)               , intent(inout) :: errmsg
+     integer                        , intent(inout) :: errflg
+@@ -6358,9 +6485,17 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+                   ai        ,bi        ,ci        ,rhsts     , &
+                   eflxb     )
+ 
++      contact_dt=dt*df(buried_layer)
++      contact_denom=parameters%cbiom*cbiom_capacity*.5*dzsnso(buried_layer)+contact_dt
++      weight=0.
++      if(buried_capacity>0.) weight=contact_dt/merge(contact_denom,1._kind_phys,contact_denom>0.)
++      coupled_capacity=buried_capacity*weight
++      ratio=coupled_capacity/(dzsnso(buried_layer)*hcpct(buried_layer))
++      tbur_begin=buried_temperature
+       call hstep (parameters,nsnow     ,nsoil     ,isnow     ,dt        , &
+                   ai        ,bi        ,ci        ,rhsts     , &
+-                  stc       ) 
++                  stc,ratio,buried_layer,buried_temperature)
++      buried_temperature=tbur_begin+weight*(stc(buried_layer)-tbur_begin)
+ 
+ ! update ground heat flux just for energy check, but not for final output
+ ! otherwise, it would break the surface energy balance
+@@ -6521,7 +6656,7 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+ !! calculate/update the soil temperature fields.
+   subroutine hstep (parameters,nsnow     ,nsoil     ,isnow     ,dt        ,  &
+                     ai        ,bi        ,ci        ,rhsts     ,  &
+-                    stc       )  
++                    stc,buried_ratio,buried_layer,buried_temperature)
+ ! ----------------------------------------------------------------------
+ ! calculate/update the soil temperature field.
+ ! ----------------------------------------------------------------------
+@@ -6542,6 +6677,8 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+     real (kind=kind_phys), dimension(-nsnow+1:nsoil), intent(inout) :: ci
+     real (kind=kind_phys), dimension(-nsnow+1:nsoil), intent(inout) :: stc
+ 
++    real(kind=kind_phys), intent(in), optional :: buried_ratio,buried_temperature
++    integer, intent(in), optional :: buried_layer
+ ! local
+     integer                                        :: k
+     real (kind=kind_phys), dimension(-nsnow+1:nsoil)                :: rhstsin
+@@ -6555,6 +6692,10 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+        ci(k)    =      ci(k) * dt
+     end do
+ 
++    if(present(buried_ratio)) then
++      bi(buried_layer)=bi(buried_layer)+buried_ratio
++      rhsts(buried_layer)=rhsts(buried_layer)+buried_ratio*(buried_temperature-stc(buried_layer))
++    endif
+ ! copy values for input variables before call to rosr12
+ 
+     do k = isnow+1,nsoil
+@@ -6704,6 +6845,8 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+   real (kind=kind_phys)                            :: propor
+   real (kind=kind_phys)                            :: smp       !frozen water potential (mm)
+   real (kind=kind_phys)                            :: xmf       !total latent heat of phase change
++  real (kind=kind_phys) :: capacity_delta, icevol0, liqvol0, icevol1, liqvol1, thin_ice_entry
++  logical, dimension(-nsnow+1:nsoil) :: received_heat
+ 
+ ! ----------------------------------------------------------------------
+ ! initialization
+@@ -6711,9 +6854,12 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+     qmelt   = 0.
+     ponding = 0.
+     xmf     = 0.
++    thin_ice_entry=0.
++    if(isnow==0) thin_ice_entry=sneqv
+ 
+     do j = -nsnow+1, nsoil
+          supercool(j) = 0.0
++         received_heat(j) = .false.
+     end do
+ 
+     do j = isnow+1,0       ! all layers
+@@ -6815,7 +6961,7 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+ ! the rate of melting and freezing for snow and soil
+ 
+     do j = isnow+1,nsoil
+-      if (imelt(j) > 0 .and. abs(hm(j)) > 0.) then
++      if ((imelt(j) > 0 .or. received_heat(j)) .and. abs(hm(j)) > 0.) then
+ 
+          heatr = 0.
+          if (xm(j) > 0.) then                            
+@@ -6838,12 +6984,33 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+          mliq(j) = max(0.,wmass0(j)-mice(j))
+ 
+          if (abs(heatr) > 0.) then
+-            stc(j) = stc(j) + fact(j)*heatr
++            if (j <= 0) then
++               icevol0 = min(1.0_kind_phys,wice0(j)/(dzsnso(j)*denice))
++               liqvol0 = min(1.0_kind_phys-icevol0,wliq0(j)/(dzsnso(j)*denh2o))
++               icevol1 = min(1.0_kind_phys,mice(j)/(dzsnso(j)*denice))
++               liqvol1 = min(1.0_kind_phys-icevol1,mliq(j)/(dzsnso(j)*denh2o))
++               capacity_delta = (cice*(icevol1-icevol0)+cwat*(liqvol1-liqvol0))*dzsnso(j)
++            else
++               capacity_delta = (mliq(j)-wliq0(j))*(cwat-soil_cice)/denh2o
++               if(j==1 .and. isnow==0) capacity_delta=capacity_delta-(cice/denice)*(thin_ice_entry-sneqv)
++            endif
++            ! Residual sensible heat uses the final phase composition.
++            stc(j) = stc(j) + (fact(j)/(1.0_kind_phys+fact(j)*capacity_delta/dt))*heatr
+             if (j <= 0) then                             ! snow
+                if (mliq(j)*mice(j)>0.) stc(j) = tfrz
+                if (mice(j) == 0.) then         ! barlage
+                   stc(j) = tfrz                ! barlage
++                  ! Admit sensible heat even when the receiver had no initial phase change.
++                  if (imelt(j+1) == 0) then
++                     hm(j+1) = (stc(j+1)-tfrz)/fact(j+1)
++                     stc(j+1) = tfrz
++                  endif
+                   hm(j+1) = hm(j+1) + heatr    ! barlage
++                  received_heat(j+1) = .true.
++                  if (imelt(j+1) == 0) then
++                     if (hm(j+1)>0. .and. wice0(j+1)>0.) imelt(j+1) = 1
++                     if (hm(j+1)<0. .and. wliq0(j+1)>supercool(j+1)) imelt(j+1) = 2
++                  endif
+                   xm(j+1) = hm(j+1)*dt/hfus    ! barlage
+                endif 
+             end if
+@@ -6863,8 +7030,16 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+     end do
+ 
+     do j = 1, nsoil              ! soil
+-       sh2o(j) =  mliq(j)            / (1000. * dzsnso(j))
+-       smc(j)  = (mliq(j) + mice(j)) / (1000. * dzsnso(j))
++       if(mliq(j)/=sh2o(j)*dzsnso(j)*1000..or. &
++          mice(j)/=(smc(j)-sh2o(j))*dzsnso(j)*1000.) then
++          if(mice(j)==0.) then
++             sh2o(j)=smc(j)
++          elseif(mliq(j)==0.) then
++             sh2o(j)=0.
++          else
++             sh2o(j)=mliq(j)/(1000.*dzsnso(j))
++          endif
++       endif
+     end do
+    
+   end subroutine phasechange
+@@ -7034,14 +7209,14 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+                     esai   ,sfctmp ,qvap   ,qdew   ,zsoil  ,btrani , & !in
+                     ficeold,ponding,tg     ,ist    ,fveg   ,iloc   ,jloc ,smceq , & !in
+                     bdfall ,fp     ,rain   ,snow,                    & !in  mb/an: v3.7
+-                    qsnow  ,qrain  ,snowhin,latheav,latheag,frozen_canopy,frozen_ground,    & !in  mb
++                    qsnow  ,qrain  ,snowhin,latheav,latheag,frozen_canopy,frozen_ground,rain_temperature,    & !in  mb
+                     isnow  ,canliq ,canice ,tv     ,snowh  ,sneqv  , & !inout
+                     snice  ,snliq  ,stc    ,zsnso  ,sh2o   ,smc    , & !inout
+                     sice   ,zwt    ,wa     ,wt     ,dzsnso ,wslake , & !inout
+                     smcwtd ,deeprech,rech                          , & !inout
+                     cmc    ,ecan   ,etran  ,fwet   ,runsrf ,runsub , & !out
+                     qin    ,qdis   ,ponding1       ,ponding2,        &
+-                    qsnbot ,esnow) 
++                    qsnbot ,esnow, fgev_ground, ground_vapor_heat,taq,liquid_latent_return,slc_roundoff,entry_water,entry_liquid)
+ ! ----------------------------------------------------------------------  
+ ! code history:
+ ! initial code: guo-yue niu, oct. 2007
+@@ -7074,6 +7249,7 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+   real (kind=kind_phys), dimension(-nsnow+1:    0), intent(in)    :: ficeold !< ice fraction at last timestep
+ !  real (kind=kind_phys)                           , intent(in)    :: ponding !< [mm]
+   real (kind=kind_phys)                           , intent(in)    :: tg      !< ground temperature (k)
++  real(kind=kind_phys), intent(in) :: rain_temperature
+   real (kind=kind_phys)                           , intent(in)    :: fveg    !< greeness vegetation fraction (-)
+   real (kind=kind_phys)                           , intent(in)    :: bdfall  !< bulk density of snowfall (kg/m3) ! mb/an: v3.7
+   real (kind=kind_phys)                           , intent(in)    :: fp      !< fraction of the gridcell that receives precipitation ! mb/an: v3.7
+@@ -7131,6 +7307,18 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+ ! local
+   integer                                        :: iz
+   real (kind=kind_phys)                                           :: qinsur  !water input on soil surface [m/s]
++  real(kind=kind_phys) :: qinsur_heat,qrain_soil,qsnbot_heat,soil_heat_capacity,root_sensible_heat
++  real(kind=kind_phys) :: liquid_roundoff(nsoil)
++  real(kind=kind_phys), intent(inout), optional :: slc_roundoff(nsoil)
++  real(kind=kind_phys), intent(in), optional :: entry_water(nsoil),entry_liquid(nsoil)
++  real(kind=kind_phys) :: phase_water(nsoil),phase_liquid(nsoil)
++  real(kind=kind_phys), intent(inout) :: fgev_ground
++  real(kind=kind_phys), intent(out) :: ground_vapor_heat
++  real(kind=kind_phys), intent(out) :: liquid_latent_return
++  real(kind=kind_phys), intent(inout) :: taq
++  real(kind=kind_phys) :: snow_donor,snow_heat,frozen_soil_heat,soil_evaporation_heat,dew_heat
++  real(kind=kind_phys) :: ice_evaporation,liquid_evaporation,ice_heat,liquid_heat
++  real(kind=kind_phys) :: ice_fusion_heat
+   real (kind=kind_phys)                                           :: qseva   !soil surface evap rate [mm/s]
+   real (kind=kind_phys)                                           :: qsdew   !soil surface dew rate [mm/s]
+   real (kind=kind_phys)                                           :: qsnfro  !snow surface frost rate[mm/s]
+@@ -7151,16 +7339,23 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+    snoflow         = 0.
+    runsub          = 0.
+    qinsur          = 0.
++   liquid_roundoff=0.
++   phase_water=smc
++   phase_liquid=sh2o
++   if(present(slc_roundoff)) liquid_roundoff=slc_roundoff
++   if(present(entry_water).and.present(entry_liquid)) then
++     where(phase_water/=entry_water.or.sh2o/=entry_liquid) liquid_roundoff=0.
++   endif
+ 
+ ! canopy-intercepted snowfall/rainfall, drips, and throughfall
+ 
+-   call canwater (parameters,vegtyp ,dt     , & !in
+-                  fcev   ,fctr   ,elai   , & !in
+-                  esai   ,tg     ,fveg   ,iloc   , jloc, & !in
+-                  bdfall ,frozen_canopy  , & !in     
+-                  canliq ,canice ,tv     ,                 & !inout
+-                  cmc    ,ecan   ,etran  , & !out
+-                  fwet      )                           !out
++! Retain entry-state transpiration, then resolve canopy phase after actual root heat arrives.
++   etran=max(fctr/hvap,0.)
++   if(frozen_canopy) etran=max(fctr/hsub,0.)
++   root_sensible_heat=0.
++   soil_evaporation_heat=0.
++   frozen_soil_heat=0.
++   liquid_latent_return=0.
+ 
+ ! sublimation, frost, evaporation, and dew
+ 
+@@ -7177,14 +7372,25 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+      endif
+      qsdew = qdew - qsnfro
+ 
++     soil_heat_capacity=((1.-parameters%smcmax(1))*parameters%csoil+sh2o(1)*cwat &
++         +(smc(1)-sh2o(1))*soil_cice+(parameters%smcmax(1)-smc(1))*cpair)*dzsnso(1)
++     snow_donor=stc(isnow+1)
++     snow_heat=qsnsub*((cice/denice)*(snow_donor-tfrz)-hfus)
++     snow_heat=snow_heat-qsnfro*((cice/denice)*(tg-tfrz)-hfus)
+      call snowwater (parameters,nsnow  ,nsoil  ,imelt  ,dt     ,zsoil  , & !in
+           &          sfctmp ,snowhin,qsnow  ,qsnfro ,qsnsub , & !in
+-          &          qrain  ,ficeold,iloc   ,jloc   ,         & !in
++          &          qrain  ,ficeold,iloc   ,jloc   ,rain_temperature,tg,soil_heat_capacity, & !in
+           &          isnow  ,snowh  ,sneqv  ,snice  ,snliq  , & !inout
+           &          sh2o   ,sice   ,stc    ,zsnso  ,dzsnso , & !inout
+-          &          qsnbot ,snoflow,ponding1       ,ponding2)  !out
++          &          qsnbot ,snoflow,ponding1       ,ponding2,qrain_soil,qsnbot_heat)  !out
+ 
+    if(frozen_ground) then
++      ice_evaporation=min(qseva,sice(1)*max(dzsnso(1),1.e-30_kind_phys)*1000./dt+qsdew)
++      liquid_evaporation=qseva-ice_evaporation
++      liquid_latent_return=liquid_evaporation*hfus
++      ice_heat=(soil_cice/denh2o)*(stc(1)-tfrz)-hfus
++      liquid_heat=(cwat/denh2o)*(stc(1)-tfrz)
++      frozen_soil_heat=(ice_evaporation-qsdew)*ice_heat+liquid_evaporation*liquid_heat
+       sice(1) =  sice(1) + (qsdew-qseva)*dt/(dzsnso(1)*1000.)
+       qsdew = 0.0
+       qseva = 0.0
+@@ -7201,12 +7407,17 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+ !    qinsur = ponding/dt * 0.001
+ 
+     if(isnow == 0) then
+-       qinsur = qinsur+(qsnbot + qsdew + qrain) * 0.001
++       qinsur = qinsur+(qsnbot + qsdew + qrain_soil) * 0.001
+     else
+        qinsur = qinsur+(qsnbot + qsdew) * 0.001
+     endif
+ 
+-    qseva  = qseva * 0.001 
++    dew_heat=-qsdew*(cwat/denh2o)*(tg-tfrz)
++    qinsur_heat=(qsnbot_heat+qsdew*(tg-tfrz))
++    if(isnow == 0) qinsur_heat=qinsur_heat+qrain_soil*(rain_temperature-tfrz)
++    qinsur_heat=qinsur_heat*0.001
++    qseva  = qseva * 0.001
++
+ 
+     do iz = 1, parameters%nroot
+        etrani(iz) = etran * btrani(iz) * 0.001
+@@ -7224,14 +7435,22 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+                             qinsur ,qseva  ,etrani ,sice   ,iloc   , jloc , & !in
+                             sh2o   ,smc    ,zwt    ,vegtyp , & !inout
+                            smcwtd, deeprech                       , & !inout
+-                            runsrf ,qdrain ,runsub ,wcnd   ,fcrmax )   !out
++                            runsrf ,qdrain ,runsub ,wcnd   ,fcrmax,stc,qinsur_heat, &
++                            merge(sneqv*(cice/denice),0._kind_phys,isnow==0),tv,root_sensible_heat,soil_evaporation_heat, &
++                            liquid_roundoff,liquid_latent_return, &
++                            merge(0._kind_phys,liquid_roundoff, &
++                            sh2o/=phase_liquid),ice_fusion_heat)
++! the fusion heat drawn for top-layer ice that supplied thawed-ground soil evaporation: the energy solve used
++! hvap, so the ground latent and heat fluxes carry it, as the frozen-ground return with the opposite sign
++       liquid_latent_return=liquid_latent_return-ice_fusion_heat/dt
+  
+        if(opt_run == 1) then 
+           call groundwater (parameters,nsnow  ,nsoil  ,dt     ,sice   ,zsoil  , & !in
+                             stc    ,wcnd   ,fcrmax ,iloc   ,jloc   , & !in
+                             sh2o   ,zwt    ,wa     ,wt     ,         & !inout
+-                            qin    ,qdis   )                           !out
++                            qin    ,qdis,taq,merge(sneqv*(cice/denice),0._kind_phys,isnow==0),liquid_roundoff)
+           runsub       = qdis          !mm/s
++          if(present(slc_roundoff)) slc_roundoff=liquid_roundoff
+        end if
+ 
+        if(opt_run == 3 .or. opt_run == 4) then 
+@@ -7255,6 +7474,10 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+     endif
+ 
+     runsub       = runsub + snoflow         !mm/s
++    call canwater(parameters,vegtyp,dt,fcev,fctr,elai,esai,tg,fveg,iloc,jloc, &
++      bdfall,frozen_canopy,canliq,canice,tv,cmc,ecan,etran,fwet,root_sensible_heat)
++    fgev_ground=fgev_ground-liquid_latent_return
++    ground_vapor_heat=((fgev_ground+snow_heat)+frozen_soil_heat)+(soil_evaporation_heat/dt+dew_heat)
+ 
+   end subroutine water
+ 
+@@ -7268,7 +7491,7 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+                        bdfall ,frozen_canopy  ,  & !in      
+                        canliq ,canice ,tv     ,                 & !inout
+                        cmc    ,ecan   ,etran  , & !out
+-                       fwet      )                           !out
++                       fwet,root_sensible_heat )
+ 
+ ! ------------------------ code history ------------------------------
+ ! canopy hydrology
+@@ -7289,6 +7512,7 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+   real (kind=kind_phys),   intent(in)  :: fveg    !< greeness vegetation fraction (-)
+   logical              ,   intent(in)  :: frozen_canopy !< used to define latent heat pathway
+   real (kind=kind_phys),   intent(in)  :: bdfall   !< bulk density of snowfall (kg/m3) ! mb/an: v3.7
++  real(kind=kind_phys), optional, intent(in) :: root_sensible_heat
+ 
+ ! input & output
+   real (kind=kind_phys), intent(inout) :: canliq  !< intercepted liquid water (mm)
+@@ -7312,6 +7536,9 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+   real (kind=kind_phys)                :: qmeltc  !melting rate of canopy snow (mm/s)
+   real (kind=kind_phys)                :: qfrzc   !refreezing rate of canopy liquid water (mm/s)
+   real (kind=kind_phys)                :: canmas  !total canopy mass (kg/m2)
++  real (kind=kind_phys) :: biomass_capacity,capacity,sensible_heat,final_capacity,safe_capacity
++  real (kind=kind_phys) :: melt_mass,freeze_mass,phase_mass,remaining_heat
++  logical :: melts,freezes,receives_root_heat
+ ! --------------------------------------------------------------------
+ ! initialization
+ 
+@@ -7343,7 +7570,6 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+ 
+        qevac = min(canliq/dt,qevac)
+        canliq=max(0.,canliq+(qdewc-qevac)*dt)
+-       if(canliq <= 1.e-06) canliq = 0.0
+ 
+ ! --------------------------- canopy ice ------------------------------
+ ! for canopy ice
+@@ -7352,7 +7578,6 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+ 
+       qsubc = min(canice/dt,qsubc) 
+       canice= max(0.,canice + (qfroc-qsubc)*dt)
+-      if(canice.le.1.e-6) canice = 0.
+      
+ ! wetted fraction of canopy
+ 
+@@ -7365,22 +7590,32 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+ 
+ ! phase change
+ 
+-      qmeltc = 0.
+-      qfrzc = 0.
+-
+-      if(canice.gt.1.e-6.and.tv.gt.tfrz) then
+-         qmeltc = min(canice/dt,(tv-tfrz)*cice*canice/denice/(dt*hfus))
+-         canice = max(0.,canice - qmeltc*dt)
+-         canliq = max(0.,canliq + qmeltc*dt)
+-         tv     = fwet*tfrz + (1.-fwet)*tv
++      biomass_capacity = fveg*parameters%cbiom*min(elai+esai,6.)*cbiom_capacity
++      capacity = biomass_capacity + canliq*cwat/denh2o + canice*cice/denice
++      sensible_heat = capacity*(tv-tfrz)
++      melts = canice.gt.1.e-6.and.tv.gt.tfrz
++      freezes = canliq.gt.1.e-6.and.tv.lt.tfrz
++      receives_root_heat=.false.
++      if(present(root_sensible_heat)) then
++        if(capacity.le.0..and.root_sensible_heat.ne.0.) error stop 'root heat requires finite canopy storage'
++        sensible_heat=sensible_heat+root_sensible_heat
++        melts=canice.gt.1.e-6.and.sensible_heat.gt.0.
++        freezes=canliq.gt.1.e-6.and.sensible_heat.lt.0.
++        receives_root_heat=root_sensible_heat.ne.0.
+       endif
+ 
+-      if(canliq.gt.1.e-6.and.tv.lt.tfrz) then
+-         qfrzc  = min(canliq/dt,(tfrz-tv)*cwat*canliq/denh2o/(dt*hfus))
+-         canliq = max(0.,canliq - qfrzc*dt)
+-         canice = max(0.,canice + qfrzc*dt)
+-         tv     = fwet*tfrz + (1.-fwet)*tv
+-      endif
++      melt_mass = 0.
++      freeze_mass = 0.
++      if(melts) melt_mass = min(canice,max(sensible_heat,0.)/hfus)
++      if(freezes) freeze_mass = min(canliq,max(-sensible_heat,0.)/hfus)
++      phase_mass = melt_mass - freeze_mass
++      canice = max(0.,canice-phase_mass)
++      canliq = max(0.,canliq+phase_mass)
++      remaining_heat = sensible_heat - hfus*phase_mass
++      final_capacity = biomass_capacity + canliq*cwat/denh2o + canice*cice/denice
++      safe_capacity = 1.
++      if(final_capacity.gt.0.) safe_capacity = final_capacity
++      if(melts.or.freezes.or.receives_root_heat) tv = tfrz + remaining_heat/safe_capacity
+ 
+ ! total canopy water
+ 
+@@ -7398,10 +7633,10 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+ !!
+   subroutine snowwater (parameters,nsnow  ,nsoil  ,imelt  ,dt     ,zsoil  , & !in
+                         sfctmp ,snowhin,qsnow  ,qsnfro ,qsnsub , & !in
+-                        qrain  ,ficeold,iloc   ,jloc   ,         & !in
++                        qrain  ,ficeold,iloc   ,jloc   ,rain_temperature,frost_temperature,soil_heat_capacity, & !in
+                         isnow  ,snowh  ,sneqv  ,snice  ,snliq  , & !inout
+                         sh2o   ,sice   ,stc    ,zsnso  ,dzsnso , & !inout
+-                        qsnbot ,snoflow,ponding1       ,ponding2)  !out
++                        qsnbot ,snoflow,ponding1       ,ponding2,qrain_soil,qsnbot_heat)  !out
+ ! ----------------------------------------------------------------------
+   implicit none
+ ! ----------------------------------------------------------------------
+@@ -7420,6 +7655,7 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+   real (kind=kind_phys),                            intent(in)    :: qsnfro !< snow surface frost rate[mm/s]
+   real (kind=kind_phys),                            intent(in)    :: qsnsub !< snow surface sublimation rate[mm/s]
+   real (kind=kind_phys),                            intent(in)    :: qrain  !< snow surface rain rate[mm/s]
++  real(kind=kind_phys), intent(in) :: rain_temperature,frost_temperature,soil_heat_capacity
+   real (kind=kind_phys), dimension(-nsnow+1:0)    , intent(in)    :: ficeold!< ice fraction at last timestep
+ 
+ ! input & output
+@@ -7439,19 +7675,23 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+   real (kind=kind_phys),                              intent(out) :: snoflow!< glacier flow [mm]
+   real (kind=kind_phys),                              intent(out) :: ponding1 !<
+   real (kind=kind_phys),                              intent(out) :: ponding2 !<
++  real(kind=kind_phys), intent(out) :: qrain_soil,qsnbot_heat
+ 
+ ! local
+   integer :: iz,i
+   real (kind=kind_phys)    :: bdsnow  !bulk density of snow (kg/m3)
++  real(kind=kind_phys) :: thin_drain,thin_drain_heat,ponding_heat,sublimation_temperature
+ ! ----------------------------------------------------------------------
+    snoflow = 0.0
+    ponding1 = 0.0
+    ponding2 = 0.0
+ 
++   sublimation_temperature=stc(isnow+1)
++   ponding_heat=0.
+    call snowfall (parameters,nsoil  ,nsnow  ,dt     ,qsnow  ,snowhin, & !in
+-                  sfctmp ,iloc   ,jloc   ,                 & !in
++                  sfctmp ,iloc   ,jloc   ,rain_temperature,soil_heat_capacity, & !in
+                   isnow  ,snowh  ,dzsnso ,stc    ,snice  , & !inout
+-                  snliq  ,sneqv  )                           !inout
++                  snliq  ,sneqv,thin_drain,thin_drain_heat)     !inout
+ 
+ ! mb: do each if block separately
+ 
+@@ -7461,20 +7701,20 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+                   isnow  ,dzsnso ,zsnso  )                   !inout
+ 
+    if(isnow < 0) &        !when multi-layer
+-   call  combine (parameters,nsnow  ,nsoil  ,iloc   ,jloc   ,         & !in
+-                  isnow  ,sh2o   ,stc    ,snice  ,snliq  , & !inout
+-                  dzsnso ,sice   ,snowh  ,sneqv  ,         & !inout
+-                  ponding1       ,ponding2)                  !out
++   call combine_land_snow_heat(parameters,nsnow,nsoil,iloc,jloc,soil_heat_capacity, &
++                  isnow,sh2o,stc,snice,snliq,dzsnso,sice,snowh,sneqv, &
++                  ponding1,ponding2,ponding_heat)
+ 
+    if(isnow < 0) &        !when multi-layer
+    call   divide (parameters,nsnow  ,nsoil  ,                         & !in
+                   isnow  ,stc    ,snice  ,snliq  ,dzsnso )   !inout
+ 
+    call  snowh2o (parameters,nsnow  ,nsoil  ,dt     ,qsnfro ,qsnsub , & !in 
+-                  qrain  ,iloc   ,jloc   ,                 & !in
++                  qrain  ,iloc   ,jloc   ,rain_temperature,frost_temperature, &
++                  soil_heat_capacity,sublimation_temperature,thin_drain,thin_drain_heat,ponding_heat, &
+                   isnow  ,dzsnso ,snowh  ,sneqv  ,snice  , & !inout
+                   snliq  ,sh2o   ,sice   ,stc    ,         & !inout
+-                  qsnbot ,ponding1       ,ponding2)           !out
++                  qsnbot ,ponding1       ,ponding2,qrain_soil,qsnbot_heat) !out
+ 
+ !set empty snow layers to zero
+ 
+@@ -7529,15 +7769,77 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+ 
+   end subroutine snowwater
+ 
++  subroutine thin_snow_phase_heat(soil_capacity,ice,temperature,supplied_heat,liquid)
++    implicit none
++    real(kind=kind_phys),intent(in) :: soil_capacity,supplied_heat
++    real(kind=kind_phys),intent(inout) :: ice,temperature
++    real(kind=kind_phys),intent(out) :: liquid
++    real(kind=kind_phys) :: sensible,capacity,ci,cw
++    ci=cice/denice
++    cw=cwat/denh2o
++    sensible=(soil_capacity+ci*ice)*(temperature-tfrz)+supplied_heat
++    liquid=min(max(sensible/hfus,0._kind_phys),ice)
++    ice=ice-liquid
++    capacity=soil_capacity+ci*ice+cw*liquid
++    temperature=tfrz+(sensible-hfus*liquid)/capacity
++  end subroutine thin_snow_phase_heat
++
++  subroutine combine_land_snow_heat(parameters,nsnow,nsoil,iloc,jloc,soil_capacity, &
++      isnow,sh2o,stc,snice,snliq,dzsnso,sice,snowh,sneqv,ponding1,ponding2,ponding_heat)
++    implicit none
++    type(noahmp_parameters),intent(in) :: parameters
++    integer,intent(in) :: nsnow,nsoil,iloc,jloc
++    real(kind=kind_phys),intent(in) :: soil_capacity
++    integer,intent(inout) :: isnow
++    real(kind=kind_phys),intent(inout) :: sh2o(nsoil),sice(nsoil),stc(-nsnow+1:nsoil)
++    real(kind=kind_phys),intent(inout) :: snice(-nsnow+1:0),snliq(-nsnow+1:0),dzsnso(-nsnow+1:nsoil)
++    real(kind=kind_phys),intent(inout) :: snowh,sneqv,ponding1,ponding2
++    real(kind=kind_phys),intent(out) :: ponding_heat
++    real(kind=kind_phys) :: snow_heat,sensible,capacity,temperature,ponded
++    integer :: j,original_levels
++    original_levels=isnow
++    snow_heat=0.
++    do j=isnow+1,0
++      sensible=((cice/denice)*snice(j)+(cwat/denh2o)*snliq(j))*(stc(j)-tfrz)
++      snow_heat=snow_heat+sensible
++    enddo
++    call combine(parameters,nsnow,nsoil,iloc,jloc,isnow,sh2o,stc,snice,snliq, &
++        dzsnso,sice,snowh,sneqv,ponding1,ponding2)
++    ponding_heat=0.
++    if(original_levels<0 .and. isnow==0) then
++      ponded=ponding1+ponding2
++      capacity=soil_capacity+(cice/denice)*sneqv+(cwat/denh2o)*ponded
++      temperature=tfrz+(soil_capacity*(stc(1)-tfrz)+snow_heat)/capacity
++      stc(1)=temperature
++      ponding_heat=ponded*(temperature-tfrz)
++    endif
++  end subroutine combine_land_snow_heat
++
++  subroutine snow_node_phase_heat(ice,liquid,temperature,supplied_heat)
++    implicit none
++    real(kind=kind_phys),intent(inout) :: ice,liquid,temperature
++    real(kind=kind_phys),intent(in) :: supplied_heat
++    real(kind=kind_phys) :: capacity,sensible,phase_mass,remaining_heat
++    capacity=ice*(cice/denice)+liquid*(cwat/denh2o)
++    sensible=capacity*(temperature-tfrz)+supplied_heat
++    phase_mass=min(max(sensible/hfus,-liquid),ice)
++    ice=ice-phase_mass
++    liquid=liquid+phase_mass
++    remaining_heat=sensible-hfus*phase_mass
++    capacity=ice*(cice/denice)+liquid*(cwat/denh2o)
++    if(capacity<=0.) capacity=1.
++    temperature=tfrz+remaining_heat/capacity
++  end subroutine snow_node_phase_heat
++
+ !== begin snowfall =================================================================================
+ 
+ !>\ingroup NoahMP_LSM
+ !! snow depth and density to account for the new snowfall.
+ !! new values of snow depth & density returned.
+   subroutine snowfall (parameters,nsoil  ,nsnow  ,dt     ,qsnow  ,snowhin , & !in
+-                       sfctmp ,iloc   ,jloc   ,                  & !in
++                       sfctmp ,iloc   ,jloc   ,rain_temperature,soil_capacity, & !in
+                        isnow  ,snowh  ,dzsnso ,stc    ,snice   , & !inout
+-                       snliq  ,sneqv  )                            !inout
++                       snliq  ,sneqv,thin_drain,thin_drain_heat)      !inout
+ ! ----------------------------------------------------------------------
+ ! snow depth and density to account for the new snowfall.
+ ! new values of snow depth & density returned.
+@@ -7555,6 +7857,8 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+   real (kind=kind_phys),                               intent(in) :: qsnow  !< snow at ground srf (mm/s) [+]
+   real (kind=kind_phys),                               intent(in) :: snowhin!< snow depth increasing rate (m/s)
+   real (kind=kind_phys),                               intent(in) :: sfctmp !< surface air temperature [k]
++  real(kind=kind_phys),intent(in) :: rain_temperature,soil_capacity
++  real(kind=kind_phys),intent(out) :: thin_drain,thin_drain_heat
+ 
+ ! input and output
+ 
+@@ -7569,14 +7873,23 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+ ! local
+ 
+   integer :: newnode            ! 0-no new layers, 1-creating new layers
++  real(kind=kind_phys) :: transfer_heat,total_mass,liquid
+ ! ----------------------------------------------------------------------
+     newnode  = 0
++    thin_drain=0.
++    thin_drain_heat=0.
+ 
+ ! shallow snow / no layer
+ 
+     if(isnow == 0 .and. qsnow > 0.)  then
+-      snowh = snowh + snowhin * dt
+-      sneqv = sneqv + qsnow * dt
++      total_mass=sneqv+qsnow*dt
++      transfer_heat=(cice/denice)*qsnow*dt*(rain_temperature-stc(1))
++      sneqv=total_mass
++      call thin_snow_phase_heat(soil_capacity,sneqv,stc(1),transfer_heat,liquid)
++      thin_drain=liquid/dt
++      thin_drain_heat=thin_drain*(stc(1)-tfrz)
++      snowh=snowh+snowhin*dt
++      snowh=snowh*(sneqv/total_mass)
+     end if
+ 
+ ! creating a new layer
+@@ -7587,7 +7900,7 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+       newnode  =  1
+       dzsnso(0)= snowh
+       snowh    = 0.
+-      stc(0)   = min(273.16, sfctmp)   ! temporary setup
++      stc(0)   = stc(1)
+       snice(0) = sneqv
+       snliq(0) = 0.
+     end if
+@@ -7596,6 +7909,8 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+ 
+     if(isnow <  0 .and. newnode == 0 .and. qsnow > 0.) then
+          snice(isnow+1)  = snice(isnow+1)   + qsnow   * dt
++         transfer_heat=(cice/denice)*(qsnow*dt)*(rain_temperature-stc(isnow+1))
++         call snow_node_phase_heat(snice(isnow+1),snliq(isnow+1),stc(isnow+1),transfer_heat)
+          dzsnso(isnow+1) = dzsnso(isnow+1)  + snowhin * dt
+     endif
+ 
+@@ -7654,14 +7969,12 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+        do j = isnow_old+1,0
+           if (snice(j) <= .1) then
+              if(j /= 0) then
+-                snliq(j+1) = snliq(j+1) + snliq(j)
+-                snice(j+1) = snice(j+1) + snice(j)
+-                dzsnso(j+1) = dzsnso(j+1) + dzsnso(j)
++                call combo(parameters,dzsnso(j+1),snliq(j+1),snice(j+1), &
++                     stc(j+1),dzsnso(j),snliq(j),snice(j),stc(j))
+              else
+                if (isnow_old < -1) then    ! mb/km: change to isnow
+-                snliq(j-1) = snliq(j-1) + snliq(j)
+-                snice(j-1) = snice(j-1) + snice(j)
+-                dzsnso(j-1) = dzsnso(j-1) + dzsnso(j)
++                call combo(parameters,dzsnso(j-1),snliq(j-1),snice(j-1), &
++                     stc(j-1),dzsnso(j),snliq(j),snice(j),stc(j))
+                else
+                  if(snice(j) >= 0.) then
+                   ponding1 = snliq(j)    ! isnow will get set to zero below; ponding1 will get 
+@@ -7959,16 +8272,15 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+     dzc = dz+dz2
+     wicec = (wice+wice2)
+     wliqc = (wliq+wliq2)
+-    h = (cice*wice+cwat*wliq) * (t-tfrz)+hfus*wliq
+-    h2= (cice*wice2+cwat*wliq2) * (t2-tfrz)+hfus*wliq2
++    ! Phase masses are conserved; their latent references cancel.
++    h = (cice/denice*wice+cwat/denh2o*wliq) * (t-tfrz)
++    h2= (cice/denice*wice2+cwat/denh2o*wliq2) * (t2-tfrz)
+ 
+     hc = h + h2
+-    if(hc < 0.)then
+-       tc = tfrz + hc/(cice*wicec + cwat*wliqc)
+-    else if (hc.le.hfus*wliqc) then
+-       tc = tfrz
++    if(wicec+wliqc > 0.)then
++       tc = tfrz + hc/(cice/denice*wicec + cwat/denh2o*wliqc)
+     else
+-       tc = tfrz + (hc - hfus*wliqc) / (cice*wicec + cwat*wliqc)
++       tc = tfrz
+     end if
+ 
+     dz = dzc
+@@ -8092,10 +8404,11 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+ !! renew the mass of ice lens (snice) and liquid (snliq) of the 
+ !! surface snow layer resulting from sublimation (frost) / evaporation (dew)
+   subroutine snowh2o (parameters,nsnow  ,nsoil  ,dt     ,qsnfro ,qsnsub , & !in 
+-                      qrain  ,iloc   ,jloc   ,                 & !in
++                      qrain  ,iloc   ,jloc   ,rain_temperature,frost_temperature, &
++                      soil_capacity,sublimation_temperature,thin_drain_in,thin_heat_in,ponding_heat, &
+                       isnow  ,dzsnso ,snowh  ,sneqv  ,snice  , & !inout
+                       snliq  ,sh2o   ,sice   ,stc    ,         & !inout
+-                      qsnbot ,ponding1       ,ponding2)          !out
++                      qsnbot ,ponding1       ,ponding2,qrain_soil,qsnbot_heat) !out
+ ! ----------------------------------------------------------------------
+ ! renew the mass of ice lens (snice) and liquid (snliq) of the
+ ! surface snow layer resulting from sublimation (frost) / evaporation (dew)
+@@ -8113,10 +8426,13 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+    real (kind=kind_phys),                            intent(in)    :: qsnfro !< snow surface frost rate[mm/s]
+    real (kind=kind_phys),                            intent(in)    :: qsnsub !< snow surface sublimation rate[mm/s]
+    real (kind=kind_phys),                            intent(in)    :: qrain  !< snow surface rain rate[mm/s]
++   real(kind=kind_phys), intent(in) :: rain_temperature,frost_temperature
++   real(kind=kind_phys), intent(in) :: soil_capacity,sublimation_temperature,thin_drain_in,thin_heat_in,ponding_heat
+ 
+ ! output
+ 
+    real (kind=kind_phys),                            intent(out)   :: qsnbot !< melting water out of snow bottom [mm/s]
++   real(kind=kind_phys), intent(out) :: qrain_soil,qsnbot_heat
+ 
+ ! input and output
+ 
+@@ -8135,7 +8451,10 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+    integer                     :: j         !do loop/array indices
+    real (kind=kind_phys)                        :: qin       !water flow into the element (mm/s)
+    real (kind=kind_phys)                        :: qout      !water flow out of the element (mm/s)
++   real(kind=kind_phys) :: liquid_donor_temperature
+    real (kind=kind_phys)                        :: wgdif     !ice mass after minus sublimation
++   real(kind=kind_phys) :: transfer_heat,thin_drain,thin_heat,liquid,original_mass,ponding_heat_after
++   logical :: nonnegative_thin
+    real (kind=kind_phys), dimension(-nsnow+1:0) :: vol_liq   !partial volume of liquid water in layer
+    real (kind=kind_phys), dimension(-nsnow+1:0) :: vol_ice   !partial volume of ice lens in layer
+    real (kind=kind_phys), dimension(-nsnow+1:0) :: epore     !effective porosity = porosity - vol_ice
+@@ -8146,6 +8465,9 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+ 
+ !for the case when sneqv becomes '0' after 'combine'
+ 
++   thin_drain=thin_drain_in
++   thin_heat=thin_heat_in
++   ponding_heat_after=0.
+    if(sneqv == 0.) then
+       sice(1) =  sice(1) + (qsnfro-qsnsub)*dt/(dzsnso(1)*1000.)  ! barlage: sh2o->sice v3.6
+       if(sice(1) < 0.) then
+@@ -8166,54 +8488,80 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+       snowh  = max(0.,propor * snowh)
+       snowh  = min(max(snowh,sneqv/500.0),sneqv/50.0)  ! limit adjustment to a reasonable density
+ 
++      nonnegative_thin=sneqv>=0.
+       if(sneqv < 0.) then
+          sice(1) = sice(1) + sneqv/(dzsnso(1)*1000.)
+          sneqv   = 0.
+          snowh   = 0.
+       end if
++      if(nonnegative_thin .and. (qsnfro>0. .or. qsnsub>0.)) then
++         transfer_heat=(cice/denice)*qsnfro*dt*(frost_temperature-stc(1))
++         transfer_heat=transfer_heat+(cice/denice)*qsnsub*dt*(stc(1)-sublimation_temperature)
++         original_mass=sneqv
++         call thin_snow_phase_heat(soil_capacity,sneqv,stc(1),transfer_heat,liquid)
++         if(original_mass>0.) then
++            snowh=snowh*(sneqv/original_mass)
++         else
++            snowh=0.
++         endif
++         thin_drain=thin_drain+liquid/dt
++         thin_heat=thin_heat+liquid/dt*(stc(1)-tfrz)
++      endif
+       if(sice(1) < 0.) then
+          sh2o(1) = sh2o(1) + sice(1)
+          sice(1) = 0.
+       end if
+    end if
+ 
+-   if(snowh <= 1.e-6 .or. sneqv <= 1.e-3) then
++   if(sneqv <= 0.) then
+      snowh = 0.0
+      sneqv = 0.0
+    end if
+ 
+ ! for deep snow
+ 
++   qrain_soil=qrain
+    if ( isnow < 0 ) then !kwm added this if statement to prevent out-of-bounds array references
+ 
+       wgdif = snice(isnow+1) - qsnsub*dt + qsnfro*dt
+       snice(isnow+1) = wgdif
+-      if (wgdif < 1.e-6 .and. isnow <0) then
+-         call  combine (parameters,nsnow  ,nsoil  ,iloc, jloc   , & !in
+-              isnow  ,sh2o   ,stc    ,snice  ,snliq  , & !inout
+-              dzsnso ,sice   ,snowh  ,sneqv  ,         & !inout
+-              ponding1, ponding2 )                       !out
++      if(qsnfro>0. .or. qsnsub>0.) then
++         transfer_heat=(cice/denice)*(qsnfro*dt)*(frost_temperature-stc(isnow+1))
++         transfer_heat=transfer_heat+(cice/denice)*(qsnsub*dt)*(stc(isnow+1)-sublimation_temperature)
++         call snow_node_phase_heat(snice(isnow+1),snliq(isnow+1),stc(isnow+1),transfer_heat)
++      endif
++      if (snice(isnow+1) < 1.e-6 .and. isnow <0) then
++         call combine_land_snow_heat(parameters,nsnow,nsoil,iloc,jloc,soil_capacity, &
++              isnow,sh2o,stc,snice,snliq,dzsnso,sice,snowh,sneqv, &
++              ponding1,ponding2,ponding_heat_after)
+       endif
+       !kwm:  subroutine combine can change isnow to make it 0 again?
+       if ( isnow < 0 ) then !kwm added this if statement to prevent out-of-bounds array references
++         qrain_soil=0.
+          snliq(isnow+1) = snliq(isnow+1) + qrain * dt
+          snliq(isnow+1) = max(0., snliq(isnow+1))
++         if(qrain>0.) then
++            transfer_heat=(cwat/denh2o)*(qrain*dt)*(rain_temperature-stc(isnow+1))
++            call snow_node_phase_heat(snice(isnow+1),snliq(isnow+1),stc(isnow+1),transfer_heat)
++         endif
+       endif
+       
+    endif !kwm  -- can the endif be moved toward the end of the subroutine (just set qsnbot=0)?
+ 
+ ! porosity and partial volume
+ 
+-   do j = isnow+1, 0
+-     vol_ice(j)      = min(1., snice(j)/(dzsnso(j)*denice))
+-     epore(j)        = 1. - vol_ice(j)
+-   end do
+-
+    qin = 0.
+    qout = 0.
++   liquid_donor_temperature = 0.
+ 
+    do j = isnow+1, 0
+      snliq(j) = snliq(j) + qin
++     if(qin > 0.) then
++       transfer_heat=(cwat/denh2o)*qin*(liquid_donor_temperature-stc(j))
++       call snow_node_phase_heat(snice(j),snliq(j),stc(j),transfer_heat)
++     endif
++     vol_ice(j) = min(1.,snice(j)/(dzsnso(j)*denice))
++     epore(j) = 1.-vol_ice(j)
+      vol_liq(j) = snliq(j)/(dzsnso(j)*denh2o)
+      qout = max(0.,(vol_liq(j)-parameters%ssi*epore(j))*dzsnso(j))
+      if(j == 0) then
+@@ -8226,6 +8574,7 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+        snliq(j) = max_liq_mass_fraction/(1.0 - max_liq_mass_fraction)*snice(j)
+      endif
+      qin = qout
++     liquid_donor_temperature = stc(j)
+    end do
+ 
+    do j = isnow+1, 0
+@@ -8235,6 +8584,20 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+ ! liquid water from snow bottom to soil
+ 
+    qsnbot = qout / dt           ! mm/s
++   qsnbot_heat=qsnbot*(stc(0)-tfrz)
++   qsnbot=qsnbot+thin_drain
++   qsnbot_heat=qsnbot_heat+thin_heat+(ponding_heat+ponding_heat_after)/dt
++   if(isnow<0) then
++      do j=1,nsnow
++         if(isnow>=0) exit
++         if(snice(isnow+1)+snliq(isnow+1)>0.) exit
++         isnow=isnow+1
++      enddo
++      if(isnow==0) then
++         sneqv=0.
++         snowh=0.
++      endif
++   endif
+ 
+   end subroutine snowh2o
+ 
+@@ -8246,7 +8609,8 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+                         qinsur ,qseva  ,etrani ,sice   ,iloc   , jloc, & !in
+                         sh2o   ,smc    ,zwt    ,vegtyp ,& !inout
+                         smcwtd, deeprech                       ,& !inout
+-                        runsrf ,qdrain ,runsub ,wcnd   ,fcrmax )   !out
++                        runsrf ,qdrain ,runsub ,wcnd   ,fcrmax,stc,qinsur_heat,thin_snow_capacity,root_receiver_temperature,root_sensible_heat,soil_evaporation_heat,liquid_roundoff_out,surface_phase_heat,liquid_roundoff_initial, &
++                        ice_fusion_heat )
+ 
+ ! ----------------------------------------------------------------------
+ ! calculate surface runoff and soil moisture.
+@@ -8262,15 +8626,30 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+   integer,                     intent(in) :: nsnow  !< maximum no. of snow layers
+   real (kind=kind_phys),                        intent(in) :: dt     !< time step (sec)
+   real (kind=kind_phys), intent(in)                        :: qinsur !< water input on soil surface [mm/s]
++  real(kind=kind_phys), intent(in) :: qinsur_heat,thin_snow_capacity
++  real(kind=kind_phys), intent(in) :: root_receiver_temperature
++  real(kind=kind_phys), intent(out) :: root_sensible_heat,soil_evaporation_heat
++  real(kind=kind_phys), intent(out), optional :: liquid_roundoff_out(nsoil)
++  real(kind=kind_phys), intent(in), optional :: liquid_roundoff_initial(nsoil)
++  real(kind=kind_phys), intent(in), optional :: surface_phase_heat
++  real(kind=kind_phys) :: phase_heat
++  real(kind=kind_phys), intent(out), optional :: ice_fusion_heat
++  real(kind=kind_phys) :: evap_fine,ice_depth,demand,from_ice,fusion,step_phase_heat,ice_fusion_total
++  real(kind=kind_phys) :: layer_capacity(nsoil),layer_request(nsoil),melt_reserved,melt,melt_solid
++  real(kind=kind_phys) :: melt_before,melt_after,melt_liquid,melt_ice,melt_delta
++  logical :: short
++  real(kind=kind_phys) :: root_heat,actual_etrani(nsoil),liquid_roundoff(nsoil)
++  real(kind=kind_phys) :: temperature_roundoff(nsoil)
+   real (kind=kind_phys), intent(in)                        :: qseva  !< evap from soil surface [mm/s]
+   real (kind=kind_phys), dimension(1:nsoil),    intent(in) :: zsoil  !< depth of soil layer-bottom [m]
+   real (kind=kind_phys), dimension(1:nsoil),    intent(in) :: etrani !< evapotranspiration from soil layers [mm/s]
+   real (kind=kind_phys), dimension(-nsnow+1:nsoil), intent(in) :: dzsnso !< snow/soil layer depth [m]
+-  real (kind=kind_phys), dimension(1:nsoil), intent(in)   :: sice   !< soil ice content [m3/m3]
++  real (kind=kind_phys), dimension(1:nsoil), intent(inout) :: sice   !< soil ice content [m3/m3]
+ 
+   integer,                     intent(in) :: vegtyp
+ 
+ ! input & output
++  real (kind=kind_phys), dimension(-nsnow+1:nsoil), intent(inout) :: stc
+   real (kind=kind_phys), dimension(1:nsoil), intent(inout) :: sh2o   !< soil liquid water content [m3/m3]
+   real (kind=kind_phys), dimension(1:nsoil), intent(inout) :: smc    !< total soil water content [m3/m3]
+   real (kind=kind_phys), intent(inout)                     :: zwt    !< water table depth [m]
+@@ -8296,6 +8675,7 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+   real (kind=kind_phys)                                    :: fff    !runoff decay factor (m-1)
+   real (kind=kind_phys)                                    :: rsbmx  !baseflow coefficient [mm/s]
+   real (kind=kind_phys)                                    :: pddum  !infiltration rate at surface (m/s)
++  real(kind=kind_phys) :: pddum_heat
+   real (kind=kind_phys)                                    :: fice   !ice fraction in frozen soil
+   real (kind=kind_phys)                                    :: wplus  !saturation excess of the total soil [m]
+   real (kind=kind_phys)                                    :: rsat   !accumulation of wplus (saturation excess) [m]
+@@ -8323,8 +8703,14 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+ 
+ ! for the case when snowmelt water is too large
+ 
++    liquid_roundoff=0.
++    if(present(liquid_roundoff_initial)) then
++      if(.not.all(abs(liquid_roundoff_initial)<=epsilon(sh2o)*abs(sh2o))) error stop 'invalid soil liquid roundoff'
++      liquid_roundoff=liquid_roundoff_initial
++    endif
+     do k = 1,nsoil
+        epore   = max ( 1.e-4 , ( parameters%smcmax(k) - sice(k) ) )
++       if(sh2o(k)>epore) liquid_roundoff=0.
+        rsat    = rsat + max(0.,sh2o(k)-epore)*dzsnso(k)  
+        sh2o(k) = min(epore,sh2o(k))             
+     end do
+@@ -8365,11 +8751,13 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+     if(opt_run == 1) then
+ !       fff = 6.0
+        fff   = parameters%bexp(1) / 3.0    ! calibratable, c.he changed based on gy niu's update
++       pddum_heat = 0.0
+ !       fsat   = parameters%fsatmx*exp(-0.5*fff*(zwt-2.0))
+        fsat   = parameters%fsatmx*exp(-0.5*fff*zwt)  ! c.he changed based on gy niu's update
+        if(qinsur > 0.) then
+          runsrf = qinsur * ( (1.0-fcr(1))*fsat + fcr(1) )
+          pddum  = qinsur - runsrf                          ! m/s 
++         pddum_heat=qinsur_heat-qinsur_heat*((1.0-fcr(1))*fsat+fcr(1))
+        end if
+     end if
+ 
+@@ -8430,7 +8818,13 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+ ! solve soil moisture
+ 
+     qdrain_save = 0.0
++    root_sensible_heat=0.
++    soil_evaporation_heat=0.
+     runsrf_save = 0.0
++    phase_heat=0.
++    if(present(surface_phase_heat)) phase_heat=surface_phase_heat
++    temperature_roundoff=0.
++    ice_fusion_total=0.
+     do iter = 1, niter
+        if(qinsur > 0. .and. opt_run == 3) then
+           call infil (parameters,nsoil  ,dtfine     ,zsoil  ,sh2o   ,sice   , & !in
+@@ -8438,8 +8832,84 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+                       pddum  ,runsrf )                           !out
+        end if
+ 
+-       call srt   (parameters,nsoil  ,zsoil  ,dtfine ,pddum  ,etrani , & !in
+-                   qseva  ,sh2o   ,smc    ,zwt    ,fcr    , & !in
++! where the top layer's liquid and infiltration cannot supply this fine step's soil evaporation (the limiter's
++! own top-layer budget is negative), that layer's ice supplies all of it (at most all the ice); its fusion heat
++! is drawn from the soil through this step's heat solve, and the vapour leaves with the ice's enthalpy
++       evap_fine=qseva
++       from_ice=0.
++       step_phase_heat=phase_heat
++       short=sh2o(1)*dzsnso(1)+dtfine*(pddum-evap_fine) < 0.
++       if(short) then
++          ice_depth=sice(1)*dzsnso(1)
++          demand=evap_fine*dtfine
++          if(ice_depth > demand) then
++             from_ice=demand
++             evap_fine=0.
++             sice(1)=sice(1)-demand/dzsnso(1)
++          else
++             from_ice=ice_depth
++             evap_fine=evap_fine-ice_depth/dtfine
++             sice(1)=0.
++          end if
++          smc(1)=sh2o(1)+sice(1)
++          fusion=from_ice*denh2o*hfus
++          ice_fusion_total=ice_fusion_total+fusion
++          step_phase_heat=phase_heat+(-(fusion/dtfine))
++       end if
++
++! where the column's rooted liquid cannot fund this fine step's transpiration, each rooted layer that cannot
++! fund its own request melts ice in place, up to its request for the whole step, at constant enthalpy
++       do k=1,nsoil
++          melt_reserved=0.
++          if(k==1) melt_reserved=evap_fine*dtfine
++          layer_capacity(k)=0.
++          if(etrani(k) > 0.) layer_capacity(k)=max(sh2o(k)*dzsnso(k)-melt_reserved,0._kind_phys)
++          layer_request(k)=etrani(k)*dtfine
++       enddo
++       if(((layer_request(1)+layer_request(2))+layer_request(3))+layer_request(4) > &
++          ((layer_capacity(1)+layer_capacity(2))+layer_capacity(3))+layer_capacity(4)) then
++          do k=1,nsoil
++             melt=0.
++             if(layer_request(k) > layer_capacity(k)) melt=min(etrani(k)*dt,sice(k)*dzsnso(k))
++             if(melt > 0.) then
++                melt_solid=parameters%csoil
++                if(k==1) melt_solid=parameters%csoil+thin_snow_capacity/((1.-parameters%smcmax(1))*dzsnso(1))
++                melt_before=(sh2o(k)*cwat+sice(k)*soil_cice+(1.0-parameters%smcmax(k))*melt_solid &
++                  +(parameters%smcmax(k)-sh2o(k)-sice(k))*cpair)*dzsnso(k)
++! the ice falls by at least one representable step, and the liquid gains exactly what the ice lost
++                if(melt >= sice(k)*dzsnso(k)) then
++                   melt_ice=0.
++                else
++                   melt_ice=sice(k)-max(melt/dzsnso(k),2.*epsilon(sice(k))*sice(k))
++                end if
++                melt_delta=sice(k)-melt_ice
++                melt_liquid=sh2o(k)+melt_delta
++                melt_after=(melt_liquid*cwat+melt_ice*soil_cice+(1.0-parameters%smcmax(k))*melt_solid &
++                  +(parameters%smcmax(k)-melt_liquid-melt_ice)*cpair)*dzsnso(k)
++                stc(k)=tfrz+(melt_before*(stc(k)-tfrz)-denh2o*hfus*(melt_delta*dzsnso(k)))/melt_after
++                sh2o(k)=melt_liquid
++                sice(k)=melt_ice
++                smc(k)=melt_liquid+melt_ice
++             end if
++          enddo
++       end if
++
++       actual_etrani=etrani
++       if(opt_run==1) call soilwater_fund_root_withdrawal(nsoil,sh2o,dzsnso(1:nsoil), &
++         etrani,evap_fine,dtfine,actual_etrani)
++       root_heat=0.
++       do k=1,nsoil
++         root_heat=root_heat+actual_etrani(k)*(stc(k)-root_receiver_temperature)
++       enddo
++       root_sensible_heat=root_sensible_heat+cwat*root_heat*dtfine
++       if(short) then
++          soil_evaporation_heat=soil_evaporation_heat+(evap_fine*cwat*(stc(1)-tfrz)*dtfine &
++            +from_ice*(soil_cice*(stc(1)-tfrz)-denh2o*hfus))
++       else
++          soil_evaporation_heat=soil_evaporation_heat+qseva*cwat*(stc(1)-tfrz)*dtfine
++       end if
++       call srt   (parameters,nsoil  ,zsoil  ,dtfine ,pddum  ,actual_etrani , & !in
++                   evap_fine,sh2o   ,smc    ,zwt    ,fcr    , & !in
+                    sicemax,fcrmax ,iloc   ,jloc   ,smcwtd ,         & !in
+                    rhstt  ,ai     ,bi     ,ci     ,qdrain , & !out
+                    wcnd   )                                   !out
+@@ -8448,7 +8918,8 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+                    sice   ,iloc   ,jloc   ,zwt            ,                 & !in
+                    sh2o   ,smc    ,ai     ,bi     ,ci     , & !inout
+                    rhstt  ,smcwtd ,qdrain ,deeprech,                                 & !inout
+-                   wplus)                                     !out
++                   wplus,stc,wcnd,pddum,pddum_heat,thin_snow_capacity,evap_fine,actual_etrani, &
++                   liquid_roundoff,step_phase_heat,temperature_roundoff) !out
+        rsat =  rsat + wplus
+        qdrain_save = qdrain_save + qdrain
+        runsrf_save = runsrf_save + runsrf
+@@ -8456,6 +8927,7 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+ 
+     qdrain = qdrain_save/niter
+     runsrf = runsrf_save/niter
++    if(present(ice_fusion_heat)) ice_fusion_heat=ice_fusion_total
+ 
+     runsrf = runsrf * 1000. + rsat * 1000./dt  ! m/s -> mm/s
+     qdrain = qdrain * 1000.
+@@ -8511,6 +8983,7 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+       end do
+    end if
+ 
++  if(present(liquid_roundoff_out)) liquid_roundoff_out=liquid_roundoff
+   end subroutine soilwater
+ 
+ !== begin zwteq ====================================================================================
+@@ -8818,7 +9291,7 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+                     sice   ,iloc   ,jloc   ,zwt            ,                 & !in
+                     sh2o   ,smc    ,ai     ,bi     ,ci     , & !inout
+                     rhstt  ,smcwtd ,qdrain ,deeprech,                                 & !inout
+-                    wplus  )                                   !out
++                    wplus,stc,wcnd,pddum,pddum_heat,thin_snow_capacity,qseva,etrani,liquid_roundoff,surface_phase_heat,temperature_roundoff) !out
+ 
+ ! ----------------------------------------------------------------------
+ ! calculate/update soil moisture content values 
+@@ -8828,6 +9301,7 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+ !input
+ 
+   type (noahmp_parameters), intent(in) :: parameters
++    real(kind=kind_phys),intent(in) :: thin_snow_capacity
+     integer,                         intent(in) :: iloc   !grid index
+     integer,                         intent(in) :: jloc   !grid index
+     integer,                         intent(in) :: nsoil  !
+@@ -8838,6 +9312,15 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+     real (kind=kind_phys), dimension(       1:nsoil), intent(in) :: sice
+     real (kind=kind_phys), dimension(-nsnow+1:nsoil), intent(in) :: dzsnso ! snow/soil layer thickness [m]
+ 
++    real(kind=kind_phys), intent(in) :: wcnd(nsoil)
++    real(kind=kind_phys), intent(in) :: pddum,pddum_heat,qseva,etrani(nsoil)
++    real(kind=kind_phys), intent(inout) :: stc(-nsnow+1:nsoil)
++    real(kind=kind_phys), intent(inout), optional :: liquid_roundoff(nsoil)
++    real(kind=kind_phys), intent(in), optional :: surface_phase_heat
++    real(kind=kind_phys), intent(inout), optional :: temperature_roundoff(nsoil)
++    real(kind=kind_phys) :: advected_temperature(nsoil)
++    real(kind=kind_phys) :: surface_heat
++
+ !input and output
+     real (kind=kind_phys), dimension(1:nsoil), intent(inout) :: sh2o
+     real (kind=kind_phys), dimension(1:nsoil), intent(inout) :: smc
+@@ -8860,7 +9343,12 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+     real (kind=kind_phys)                                    :: epore
+     real (kind=kind_phys)                                    :: wminus
+ ! ----------------------------------------------------------------------
++    real(kind=kind_phys) :: face_factor(nsoil-1),faces(nsoil-1),heat_capacity(nsoil),initial_liquid(nsoil)
++    real(kind=kind_phys) :: increment(nsoil),next_roundoff(nsoil)
++    logical :: projected
+     wplus = 0.0
++    initial_liquid=sh2o
++    if(opt_run == 1) face_factor = -ci(1:nsoil-1)*dzsnso(1:nsoil-1)
+ 
+     do k = 1,nsoil
+        rhstt (k) =   rhstt(k) * dt
+@@ -8880,9 +9368,28 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+ 
+     call rosr12 (ci,ai,bi,ciin,rhsttin,rhstt,1,nsoil,0)
+ 
++    if(opt_run == 1) then
++      faces = face_factor*(smc(1:nsoil-1)-smc(2:nsoil)+ci(1:nsoil-1)-ci(2:nsoil))+wcnd(1:nsoil-1)
++    endif
++    increment=ci
++    if(present(liquid_roundoff).and.opt_run==1) increment=ci-liquid_roundoff
+     do k = 1,nsoil
+-        sh2o(k) = sh2o(k) + ci(k)
++        sh2o(k) = sh2o(k) + increment(k)
+     enddo
++    next_roundoff=(sh2o-initial_liquid)-increment
++    projected=any(sh2o<0.)
++    if(opt_run == 1) call soilwater_limit_liquid_faces(nsoil,dt,dzsnso(1:nsoil), &
++      initial_liquid,sh2o,faces,pddum,qseva,etrani)
++    projected=projected.or.any(sh2o>max(parameters%smcmax-sice,1.e-4_kind_phys))
++    if(present(liquid_roundoff)) then
++      liquid_roundoff=merge(0._kind_phys,next_roundoff,projected)
++    endif
++    surface_heat=cwat*(pddum_heat-pddum*(stc(1)-tfrz))
++    if(present(surface_phase_heat)) surface_heat=surface_heat+surface_phase_heat
++    if(opt_run == 1) call soilwater_advect_heat(nsoil,dt,dzsnso(1:nsoil),sh2o,sice, &
++      parameters%smcmax,parameters%csoil,faces,stc(1:nsoil),heat_capacity, &
++      surface_heat,thin_snow_capacity,temperature_roundoff)
++    advected_temperature=stc(1:nsoil)
+ 
+ !  excessive water above saturation in a layer is moved to
+ !  its unsaturated layer like in a bucket
+@@ -8913,6 +9420,10 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+     do k = nsoil,2,-1
+       epore        = max ( 1.e-4 , ( parameters%smcmax(k) - sice(k) ) )
+       wplus        = max((sh2o(k)-epore), 0.0) * dzsnso(k)
++      if(opt_run == 1) then
++        heat_capacity(k) = heat_capacity(k)-(cwat-cpair)*wplus
++        call soilwater_receive_heat(stc(k-1),heat_capacity(k-1),wplus,stc(k))
++      endif
+       sh2o(k)      = min(epore,sh2o(k))
+       sh2o(k-1)    = sh2o(k-1) + wplus/dzsnso(k-1)
+     end do
+@@ -8922,10 +9433,15 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+     sh2o(1)      = min(epore,sh2o(1))
+ 
+    if(wplus > 0.0) then
++    if(opt_run == 1) call soilwater_receive_heat(stc(2),heat_capacity(2),wplus,stc(1))
+     sh2o(2)      = sh2o(2) + wplus/dzsnso(2)
+     do k = 2,nsoil-1
+       epore        = max ( 1.e-4 , ( parameters%smcmax(k) - sice(k) ) )
+       wplus        = max((sh2o(k)-epore), 0.0) * dzsnso(k)
++      if(opt_run == 1) then
++        heat_capacity(k) = heat_capacity(k)-(cwat-cpair)*wplus
++        call soilwater_receive_heat(stc(k+1),heat_capacity(k+1),wplus,stc(k))
++      endif
+       sh2o(k)      = min(epore,sh2o(k))
+       sh2o(k+1)    = sh2o(k+1) + wplus/dzsnso(k+1)
+     end do
+@@ -8936,9 +9452,132 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+    end if
+    
+     smc = sh2o + sice
++    if(present(temperature_roundoff)) then
++      where(stc(1:nsoil)/=advected_temperature) temperature_roundoff=0.
++    endif
+ 
+   end subroutine sstep
+ 
++  subroutine soilwater_fund_root_withdrawal(nsoil,liquid,depth,roots,evaporation,dt,actual)
++    integer,intent(in)::nsoil
++    real(kind=kind_phys),intent(in)::liquid(nsoil),depth(nsoil),roots(nsoil),evaporation,dt
++    real(kind=kind_phys),intent(out)::actual(nsoil)
++    real(kind=kind_phys)::reserved(nsoil),capacity(nsoil),requested(nsoil),funded(nsoil),missing(nsoil)
++    real(kind=kind_phys)::remaining,extra
++    integer::k
++    reserved=0.;reserved(1)=evaporation*dt
++    capacity=merge(max(liquid*depth-reserved,0.),0._kind_phys,roots>0.)
++    requested=roots*dt
++    funded=min(requested,capacity)
++    missing=requested-funded
++    remaining=missing(1)
++    do k=2,nsoil
++      remaining=remaining+missing(k)
++    enddo
++    do k=1,nsoil
++      extra=min(remaining,capacity(k)-funded(k))
++      actual(k)=funded(k)+extra
++      remaining=remaining-extra
++    enddo
++    if(.not.(remaining==0.)) error stop 'transpiration exceeds rooted liquid water'
++    if(any(requested>capacity)) then
++      actual=actual/dt
++    else
++      actual=roots
++    endif
++  end subroutine soilwater_fund_root_withdrawal
++
++  subroutine soilwater_limit_liquid_faces(nsoil,dt,depth,initial,liquid,faces,pddum,qseva,etrani)
++    integer,intent(in)::nsoil
++    real(kind=kind_phys),intent(in)::dt,depth(nsoil),initial(nsoil),pddum,qseva,etrani(nsoil)
++    real(kind=kind_phys),intent(inout)::liquid(nsoil),faces(nsoil-1)
++    real(kind=kind_phys)::down(nsoil),up(nsoil),actual_down(nsoil),actual_up(nsoil)
++    real(kind=kind_phys)::base(nsoil),external(nsoil),remaining(nsoil),budget(nsoil)
++    real(kind=kind_phys)::total(nsoil),supply(nsoil),take_down(nsoil),take_up(nsoil),safe_total(nsoil)
++    real(kind=kind_phys)::incoming_down(nsoil),incoming_up(nsoil)
++    logical::resolved(nsoil),ready(nsoil),above(nsoil),below(nsoil)
++    integer::iteration
++    if(any(liquid<0.)) then
++      down=[max(faces,0.)*dt,0._kind_phys]
++      up=[0._kind_phys,-min(faces,0.)*dt]
++      external=-etrani
++      external(1)=external(1)+(pddum-qseva)
++      base=initial*depth+dt*external
++      actual_down=0.;actual_up=0.;remaining=0.;resolved=.false.
++      incoming_down=[0._kind_phys,down(1:nsoil-1)]
++      incoming_up=[up(2:nsoil),0._kind_phys]
++      do iteration=1,nsoil
++        above=[.true.,resolved(1:nsoil-1)]
++        below=[resolved(2:nsoil),.true.]
++        ready=.not.resolved.and.(incoming_down==0..or.above).and.(incoming_up==0..or.below)
++        budget=base+[0._kind_phys,actual_down(1:nsoil-1)]+[actual_up(2:nsoil),0._kind_phys]
++        if(any(ready.and.budget<0.)) error stop 'unfunded soil-water surface or root sink'
++        total=down+up
++        supply=min(total,max(budget,0.))
++        safe_total=merge(total,1._kind_phys,total>0.)
++        take_down=min(down,supply*(down/safe_total))
++        take_up=min(up,supply-take_down)
++        where(ready)
++          actual_down=take_down
++          actual_up=take_up
++          remaining=(budget-take_down)-take_up
++        endwhere
++        resolved=resolved.or.ready
++      enddo
++      liquid=remaining/depth
++      faces=(actual_down(1:nsoil-1)-actual_up(2:nsoil))/dt
++    endif
++  end subroutine soilwater_limit_liquid_faces
++
++  subroutine soilwater_advect_heat(nsoil,dt,depth,liquid,ice,porosity,csoil,faces,stc,capacity,surface_heat,thin_snow_capacity,temperature_roundoff)
++    implicit none
++    integer, intent(in) :: nsoil
++    real(kind=kind_phys), intent(in) :: dt,depth(nsoil),liquid(nsoil),ice(nsoil),porosity(nsoil),csoil
++    real(kind=kind_phys), intent(in) :: faces(nsoil-1),surface_heat,thin_snow_capacity
++    real(kind=kind_phys), intent(inout) :: stc(nsoil)
++    real(kind=kind_phys), intent(out) :: capacity(nsoil)
++    real(kind=kind_phys), intent(inout), optional :: temperature_roundoff(nsoil)
++    real(kind=kind_phys) :: previous_temperature(nsoil)
++    real(kind=kind_phys) :: down(nsoil-1),up(nsoil-1),difference(nsoil-1),heat
++    real(kind=kind_phys) :: a(nsoil),b(nsoil),c(nsoil),rhs(nsoil),increment(nsoil),work(nsoil)
++    integer :: k
++    real(kind=kind_phys) :: solid_capacity(nsoil),extra
++    ! Thin snow shares the soil node without a separate thermal solve.
++    extra=thin_snow_capacity/((1.-porosity(1))*depth(1))
++    solid_capacity=csoil
++    solid_capacity(1)=csoil+extra
++    capacity = (liquid*cwat+ice*soil_cice+(1.0-porosity)*solid_capacity+(porosity-liquid-ice)*cpair)*depth
++    heat = (cwat-cpair)*dt
++    down = max(faces,0.0_kind_phys)*heat
++    up = -min(faces,0.0_kind_phys)*heat
++    difference = stc(2:nsoil)-stc(1:nsoil-1)
++    a(1)=0.0; a(2:nsoil)=-down
++    c(1:nsoil-1)=-up; c(nsoil)=0.0
++    b(1)=capacity(1)+down(1)
++    rhs(1)=up(1)*difference(1)+dt*surface_heat
++    do k=2,nsoil-1
++      b(k)=capacity(k)+(up(k-1)+down(k))
++      rhs(k)=-down(k-1)*difference(k-1)+up(k)*difference(k)
++    enddo
++    b(nsoil)=capacity(nsoil)+up(nsoil-1)
++    rhs(nsoil)=-down(nsoil-1)*difference(nsoil-1)
++    call rosr12(increment,a,b,c,rhs,work,1,nsoil,0)
++    if(present(temperature_roundoff)) increment=increment-temperature_roundoff
++    previous_temperature=stc
++    stc=stc+increment
++    if(present(temperature_roundoff)) temperature_roundoff=(stc-previous_temperature)-increment
++  end subroutine soilwater_advect_heat
++
++  subroutine soilwater_receive_heat(temperature,capacity,volume,donor_temperature)
++    implicit none
++    real(kind=kind_phys), intent(inout) :: temperature,capacity
++    real(kind=kind_phys), intent(in) :: volume,donor_temperature
++    real(kind=kind_phys) :: transferred_capacity
++    transferred_capacity=(cwat-cpair)*volume
++    capacity=capacity+transferred_capacity
++    temperature=temperature+transferred_capacity*(donor_temperature-temperature)/capacity
++  end subroutine soilwater_receive_heat
++
+ !== begin wdfcnd1 ==================================================================================
+ 
+ !>\ingroup NoahMP_LSM
+@@ -9033,7 +9672,7 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+   subroutine groundwater(parameters,nsnow  ,nsoil  ,dt     ,sice   ,zsoil  , & !in
+                          stc    ,wcnd   ,fcrmax ,iloc   ,jloc   , & !in
+                          sh2o   ,zwt    ,wa     ,wt     ,         & !inout
+-                         qin    ,qdis   )                           !out
++                         qin    ,qdis,taq,thin_snow_capacity,liquid_roundoff)
+ ! ----------------------------------------------------------------------
+   implicit none
+ ! ----------------------------------------------------------------------
+@@ -9048,7 +9687,10 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+   real (kind=kind_phys), dimension(       1:nsoil), intent(in) :: sice  !soil ice content [m3/m3]
+   real (kind=kind_phys), dimension(       1:nsoil), intent(in) :: zsoil !depth of soil layer-bottom [m]
+   real (kind=kind_phys), dimension(       1:nsoil), intent(in) :: wcnd  !hydraulic conductivity (m/s)
+-  real (kind=kind_phys), dimension(-nsnow+1:nsoil), intent(in) :: stc   !snow/soil temperature (k)
++  real (kind=kind_phys), dimension(-nsnow+1:nsoil), intent(inout) :: stc
++  real (kind=kind_phys), intent(inout) :: taq
++  real (kind=kind_phys), intent(in) :: thin_snow_capacity
++  real (kind=kind_phys), intent(inout),optional :: liquid_roundoff(nsoil)
+ 
+ ! input and output
+   real (kind=kind_phys), dimension(    1:nsoil), intent(inout) :: sh2o  !liquid soil water [m3/m3]
+@@ -9081,6 +9723,12 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+   real (kind=kind_phys)                                        :: wtsub !sum of hk*dzmm
+   real (kind=kind_phys)                                        :: watmin!minimum soil vol soil moisture [m3/m3]
+   real (kind=kind_phys)                                        :: xs    !excessive water above saturation [mm]
++  real(kind=kind_phys) :: downward(nsoil),upward(nsoil),discharge(nsoil+1),overflow,removal,water_change
++  real(kind=kind_phys) :: capacity(nsoil),effective_csoil(nsoil)
++  real(kind=kind_phys) :: requested_recharge,recharge,available,requested_discharge,deep_discharge,shallow_discharge
++  logical :: limited_shallow
++  real(kind=kind_phys) :: initial_liquid
++  logical :: projected
+   real (kind=kind_phys), parameter                             :: rous = 0.2    !specific yield [-]
+ !  real (kind=kind_phys), parameter                             :: cmic = 0.20   !microprore content (0.0-1.0)
+                                                                !0.0-close to free drainage
+@@ -9088,6 +9736,9 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+ ! -------------------------------------------------------------
+       qdis      = 0.0
+       qin       = 0.0
++      downward=0._kind_phys
++      upward=0._kind_phys
++      discharge=0._kind_phys
+ 
+ ! derive layer-bottom depth in [mm]
+ !kwm:  derive layer thickness in mm
+@@ -9150,17 +9801,47 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+       qin     = - ka * (wh_zwt-wh)  /((zwt-znode(iwt))*1.e3)
+       qin     = max(-10.0/dt,min(10./dt,qin))
+      
++! Limit finite transfers at their donors; do not create water in an empty aquifer.
++      if(wa<0..or.any(sh2o<0.)) error stop 'invalid groundwater donor water'
++      requested_recharge=qin*dt
++      recharge=min(max(requested_recharge,0._kind_phys),max(mliq(nsoil)-.01_kind_phys,0._kind_phys)) &
++        -min(max(-requested_recharge,0._kind_phys),wa)
++      if(iwt==nsoil.and.recharge/=requested_recharge) qin=recharge/dt
++      available=wa+recharge
++      requested_discharge=qdis*dt
++      deep_discharge=min(requested_discharge,available)
++      wtsub=0.
++      do iz=1,nsoil
++        wtsub=wtsub+hk(iz)*dzmm(iz)
++      enddo
++      limited_shallow=.false.
++      shallow_discharge=0.
++      do iz=1,nsoil
++        removal=0.
++        if(wtsub>0.) removal=qdis*dt*hk(iz)*dzmm(iz)/wtsub
++        discharge(iz)=min(removal,mliq(iz))
++        if(discharge(iz)/=removal) limited_shallow=.true.
++        shallow_discharge=shallow_discharge+discharge(iz)
++      enddo
++      if(iwt==nsoil.and.deep_discharge/=requested_discharge) qdis=deep_discharge/dt
++      if(iwt/=nsoil.and.limited_shallow) qdis=shallow_discharge/dt
++
+ ! water storage in the aquifer + saturated soil
+ 
+       wt  = wt + (qin - qdis) * dt     !(mm)
+ 
+       if(iwt.eq.nsoil) then
+-         wa          = wa + (qin - qdis) * dt     !(mm)
++         wa          = available-deep_discharge
+          wt          = wa
+          zwt         = (-zsoil(nsoil) + 25.) - wa/1000./rous      !(m)
+-         mliq(nsoil) = mliq(nsoil) - qin * dt        ! [mm]
+-
+-         mliq(nsoil) = mliq(nsoil) + max(0.,(wa - 5000.))
++         mliq(nsoil) = mliq(nsoil) - recharge
++
++         overflow=max(0.,(wa - 5000.))
++         mliq(nsoil) = mliq(nsoil) + overflow
++         downward(nsoil)=max(recharge,0._kind_phys)
++         upward(nsoil)=max(-recharge,0._kind_phys)+overflow
++         discharge(1:nsoil)=0.
++         discharge(nsoil+1)=deep_discharge
+          wa          = min(wa, 5000.)
+       else
+          
+@@ -9176,13 +9857,8 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+                   - (wt-rous*1000.*25.-ws) /(epore(iwt+1))/1000.
+          endif
+ 
+-         wtsub = 0.
+-         do iz = 1, nsoil
+-           wtsub = wtsub + hk(iz)*dzmm(iz)
+-         end do
+-
+          do iz = 1, nsoil           ! removing subsurface runoff
+-         mliq(iz) = mliq(iz) - qdis*dt*hk(iz)*dzmm(iz)/wtsub
++         mliq(iz) = mliq(iz) - discharge(iz)
+          end do
+       end if
+ 
+@@ -9201,6 +9877,7 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+           end if
+           mliq(iz  ) = mliq(iz  ) + xs
+           mliq(iz+1) = mliq(iz+1) - xs
++          upward(iz)=xs
+       end do
+ 
+         iz = nsoil
+@@ -9209,16 +9886,89 @@ zolmax = xkrefsqr / sqrt(xkzo)   ! maximum z/L
+         else
+            xs = 0.
+         end if
++        xs=min(xs,wa)
+         mliq(iz) = mliq(iz) + xs
+         wa       = wa - xs
+         wt       = wt - xs
++        upward(nsoil)=upward(nsoil)+xs
+ 
+       do iz = 1, nsoil
+-        sh2o(iz)     = mliq(iz) / dzmm(iz)
++        water_change=(upward(iz)-downward(iz))-discharge(iz)
++        if(iz>1) water_change=water_change-upward(iz-1)
++        water_change=water_change/dzmm(iz)
++        initial_liquid=sh2o(iz)
++        projected=sh2o(iz)+water_change==0.
++        if(present(liquid_roundoff)) then
++          projected=projected.or.(sh2o(iz)+water_change)-liquid_roundoff(iz)<0.
++          if(.not.projected) water_change=water_change-liquid_roundoff(iz)
++        endif
++        sh2o(iz)=sh2o(iz)+water_change
++        if(present(liquid_roundoff)) then
++          liquid_roundoff(iz)=merge(0._kind_phys,(sh2o(iz)-initial_liquid)-water_change,projected)
++        endif
+       end do
++      effective_csoil=parameters%csoil
++      effective_csoil(1)=effective_csoil(1)+thin_snow_capacity &
++        /((1.-parameters%smcmax(1))*(dzmm(1)/1000.))
++      capacity=((1.-parameters%smcmax)*effective_csoil+sh2o*cwat+sice*soil_cice &
++        +(parameters%smcmax-sh2o-sice)*cpair)*(dzmm/1000.)
++      call groundwater_advect_heat(nsoil,stc(1:nsoil),taq,capacity,wa,downward,upward,discharge)
+ 
+   end subroutine groundwater
+ 
++  subroutine groundwater_advect_heat(nsoil,stc,taq,soil_capacity,wa,downward,upward,discharge)
++    implicit none
++    integer,intent(in) :: nsoil
++    real(kind=kind_phys),intent(inout) :: stc(nsoil),taq
++    real(kind=kind_phys),intent(in) :: soil_capacity(nsoil),wa,downward(nsoil),upward(nsoil),discharge(nsoil+1)
++    real(kind=kind_phys) :: nodes(nsoil+1),capacity(nsoil+1),incoming_above(nsoil+1),incoming_below(nsoil+1)
++    real(kind=kind_phys) :: outgoing(nsoil+1),lower(nsoil+1),upper(nsoil+1),diagonal(nsoil+1)
++    real(kind=kind_phys) :: rhs(nsoil+1),difference(nsoil),factors(nsoil+1),increments(nsoil+1),solved(nsoil+1)
++    real(kind=kind_phys) :: cw,pivot,value
++    integer :: k
++    cw=cwat/denh2o
++    nodes(1:nsoil)=stc-tfrz
++    nodes(nsoil+1)=taq
++    capacity(1:nsoil)=soil_capacity
++    capacity(nsoil+1)=cw*wa
++    if(any(soil_capacity<=0.).or.wa<0.) error stop 'invalid groundwater thermal storage'
++    incoming_above(1)=0.
++    incoming_above(2:nsoil+1)=downward
++    incoming_below(1:nsoil)=upward
++    incoming_below(nsoil+1)=0.
++    outgoing(1:nsoil)=downward
++    outgoing(nsoil+1)=0.
++    outgoing(1)=outgoing(1)+0.
++    outgoing(2:nsoil+1)=outgoing(2:nsoil+1)+upward
++    outgoing=outgoing+discharge
++    lower=-cw*incoming_above
++    upper=-cw*incoming_below
++    diagonal=capacity+cw*outgoing
++    difference=nodes(2:nsoil+1)-nodes(1:nsoil)
++    rhs(1:nsoil)=upward*difference
++    rhs(nsoil+1)=0.
++    rhs(2:nsoil+1)=rhs(2:nsoil+1)-downward*difference
++    rhs=cw*rhs
++    do k=1,nsoil+1
++      pivot=diagonal(k)
++      value=rhs(k)
++      if(k>1) then
++        pivot=pivot-lower(k)*factors(k-1)
++        value=value-lower(k)*increments(k-1)
++      endif
++      if(diagonal(k)<=0.) pivot=1.
++      factors(k)=upper(k)/pivot
++      increments(k)=value/pivot
++    enddo
++    solved(nsoil+1)=increments(nsoil+1)
++    do k=nsoil,1,-1
++      solved(k)=increments(k)-factors(k)*solved(k+1)
++    enddo
++    nodes=nodes+solved
++    stc=stc+(nodes(1:nsoil)-(stc-tfrz))
++    taq=nodes(nsoil+1)
++  end subroutine groundwater_advect_heat
++
+ !== begin shallowwatertable ========================================================================
+ 
+ !>\ingroup NoahMP_LSM
+@@ -11710,5 +12460,71 @@ end subroutine psn_crop
+       return
+    end function
+ !========================================================================
++
++  subroutine canopy_heat_remap(parameters,nsnow,nsoil,isnow,snowh,zsnso,stc, &
++       lai,sai,elai,esai,shdmax,canliq,canice,capacity,tv,tbur,layer,calendar)
++    type(noahmp_parameters), intent(in) :: parameters
++    integer,intent(in) :: nsnow,nsoil,isnow
++    real(kind=kind_phys),intent(in) :: snowh,zsnso(-nsnow+1:nsoil),stc(-nsnow+1:nsoil)
++    real(kind=kind_phys),intent(in) :: lai,sai,elai,esai,shdmax,canliq,canice
++    real(kind=kind_phys),intent(inout) :: capacity(2),tv,tbur
++    integer,intent(out) :: layer
++    real(kind=kind_phys),intent(out) :: calendar
++    real(kind=kind_phys) :: fraction,full_capacity,exposed,buried,old_total,next_total,scale
++    real(kind=kind_phys) :: old_exposed,old_buried,water_capacity,leaf_capacity,donor_offset
++    real(kind=kind_phys) :: bury,emerge,leaf_begin,buried_begin,plant_top,plant_bottom,centroid
++    integer :: k
++    logical :: cold
++    fraction=max(shdmax,.05_kind_phys)
++    if(lai+sai<=0..or.parameters%urban_flag) fraction=0.
++    full_capacity=fraction*parameters%cbiom*min(lai+sai,6._kind_phys)*cbiom_capacity
++    exposed=fraction*parameters%cbiom*min(elai+esai,6._kind_phys)*cbiom_capacity
++    buried=full_capacity-exposed
++    plant_top=parameters%hvt
++    plant_bottom=parameters%hvb
++    if(parameters%hvt>0..and.parameters%hvt<=1.) then
++      plant_top=parameters%hvt*exp(-snowh/.2_kind_phys)
++      plant_bottom=0.
++    endif
++    centroid=snowh-.5_kind_phys*(plant_bottom+min(plant_top,snowh))
++    layer=1
++    do k=isnow+1,1
++      if(-zsnso(k)>=centroid) then
++        layer=k
++        exit
++      endif
++    enddo
++    cold=all(capacity==-1.)
++    if(cold) then
++      capacity=[exposed,buried]
++      tbur=stc(layer)
++    else if(.not.all(capacity>=0.).or..not.all(abs(capacity)<=huge(capacity))) then
++      error stop 'invalid canopy biomass heat capacity'
++    endif
++    if(.not.(tbur>0..and.tbur<=huge(tbur))) error stop 'invalid buried biomass temperature'
++    old_total=capacity(1)+capacity(2)
++    next_total=exposed+buried
++    scale=next_total/merge(old_total,1._kind_phys,old_total>0.)
++    old_exposed=exposed
++    old_buried=buried
++    if(old_total>0.) then
++      old_exposed=capacity(1)*scale
++      old_buried=capacity(2)*scale
++    endif
++    donor_offset=capacity(1)/merge(old_total,1._kind_phys,old_total>0.)*(tv-tfrz) &
++       +capacity(2)/merge(old_total,1._kind_phys,old_total>0.)*(tbur-tfrz)
++    calendar=exposed*(tv-tfrz)+buried*(tbur-tfrz)
++    if(old_total>0.) calendar=(next_total-old_total)*donor_offset
++    bury=max(old_exposed-exposed,0._kind_phys)
++    emerge=max(exposed-old_exposed,0._kind_phys)
++    water_capacity=canliq*(cwat/denh2o)+canice*(cice/denice)
++    leaf_capacity=exposed+water_capacity
++    leaf_begin=tv
++    buried_begin=tbur
++    tv=leaf_begin+emerge/merge(leaf_capacity,1._kind_phys,leaf_capacity>0.)*(buried_begin-leaf_begin)
++    tbur=buried_begin+bury/merge(buried,1._kind_phys,buried>0.)*(leaf_begin-buried_begin)
++    capacity=[exposed,buried]
++  end subroutine canopy_heat_remap
++
+ end module module_sf_noahmplsm
+ 
+diff --git a/physics/SFC_Models/Land/Noahmp/noahmpdrv.F90 b/physics/SFC_Models/Land/Noahmp/noahmpdrv.F90
+index 212bfec..de4f983 100644
+--- a/physics/SFC_Models/Land/Noahmp/noahmpdrv.F90
++++ b/physics/SFC_Models/Land/Noahmp/noahmpdrv.F90
+@@ -14,6 +14,7 @@
+       module noahmpdrv
+ 
+       use module_sf_noahmplsm
++      use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
+ 
+ ! These hold and apply Land IAU increments for soil temperature 
+ ! (possibly will extend to soil moisture increments)
+@@ -28,9 +29,25 @@
+ 
+       public :: noahmpdrv_init, noahmpdrv_run, &
+                 noahmpdrv_timestep_init, noahmpdrv_final 
++      public :: noahmpdrv_register
+ 
+       contains
+ 
++!! \section arg_table_noahmpdrv_register Argument Table
++!! \htmlinclude noahmpdrv_register.html
++      subroutine noahmpdrv_register(ncols,canopy_exchange_extent,errmsg,errflg)
++        integer, intent(in) :: ncols
++        integer, intent(out) :: canopy_exchange_extent,errflg
++        character(len=*), intent(out) :: errmsg
++        errmsg=''
++        errflg=0
++        canopy_exchange_extent=ncols
++        if(ncols<1) then
++          errmsg='Canopy exchange requires a positive horizontal dimension'
++          errflg=1
++        endif
++      end subroutine noahmpdrv_register
++
+ !> \ingroup NoahMP_LSM
+ !! \brief This subroutine is called during the CCPP initialization phase and calls set_soilveg() to 
+ !! initialize soil and vegetation parameters for the chosen soil and vegetation data sources.
+@@ -145,7 +162,8 @@ subroutine noahmpdrv_timestep_init (itime, fhour, delt, km,  ncols,         &
+                                     isot, ivegsrc, soiltyp, vegtype, weasd, &
+                                     land_iau_control, land_iau_data, land_iau_state, &
+                                     stc, slc, smc, errmsg, errflg,   &      
+-                                    con_g, con_t0c, con_hfus)  
++                                    con_g, con_t0c, con_hfus, &
++                                    land_vapor_heat_flux, land_vapor_flux)
+    
+   use machine,                 only: kind_phys  
+   use namelist_soilveg
+@@ -177,6 +195,7 @@ subroutine noahmpdrv_timestep_init (itime, fhour, delt, km,  ncols,         &
+   real(kind=kind_phys), intent(in)                       :: con_g       ! grav
+   real(kind=kind_phys), intent(in)                       :: con_t0c     ! tfreez
+   real(kind=kind_phys), intent(in)                       :: con_hfus    ! hfus
++  real(kind=kind_phys), intent(out) :: land_vapor_heat_flux(:), land_vapor_flux(:)
+ 
+   ! IAU update  
+   real(kind=kind_phys),allocatable, dimension(:,:)       :: stc_inc_flat, slc_inc_flat
+@@ -202,6 +221,8 @@ subroutine noahmpdrv_timestep_init (itime, fhour, delt, km,  ncols,         &
+   !  --- Initialize CCPP error handling variables
+   errmsg = ''
+   errflg = 0
++  land_vapor_heat_flux=0._kind_phys
++  land_vapor_flux=0._kind_phys
+  
+   if (.not. Land_IAU_Control%do_land_iau) return
+ 
+@@ -401,7 +422,8 @@ end subroutine noahmpdrv_timestep_init
+ 
+       snowxy, tvxy, tgxy, canicexy, canliqxy, eahxy, tahxy, cmxy,&
+       chxy, fwetxy, sneqvoxy, alboldxy, qsnowxy, wslakexy, zwtxy,&
+-      waxy, wtxy, tsnoxy, zsnsoxy, snicexy, snliqxy, lfmassxy,   &
++      waxy, wtxy, taqxy, slc_roundoffxy, canopy_heat_capacityxy, tburxy, &
++      tsnoxy, zsnsoxy, snicexy, snliqxy, lfmassxy, &
+       rtmassxy, stmassxy, woodxy, stblcpxy, fastcpxy, xlaixy,    &
+       xsaixy, taussxy, smoiseq, smcwtdxy, deeprechxy, rechxy,    &
+       albdvis, albdnir,  albivis,  albinir,emiss,                &
+@@ -411,6 +433,8 @@ end subroutine noahmpdrv_timestep_init
+       cmm, chh, evbs, evcw, sbsno, pah, ecan, etran, edir, snowc,&
+       stm, snohf,smcwlt2, smcref2, wet1, t2mmp, q2mp,zvfun,      &
+       ztmax, rca, errmsg, errflg,                                &
++      land_vapor_heat_flux, land_vapor_flux,precipheatprv,    &
++      tsflw, lwup, lwdn, lwjup, lwjdn, frac_grid, landfrac, land_net_lw, land_lw_down, &
+       canopy_heat_storage_ccpp,                                  &
+       rainfall_ccpp,                                             &
+       sw_absorbed_total_ccpp,                                    &
+@@ -603,6 +627,15 @@ end subroutine noahmpdrv_timestep_init
+   real(kind=kind_phys), dimension(:)     , intent(inout) :: wslakexy   ! lake water storage [mm]
+   real(kind=kind_phys), dimension(:)     , intent(inout) :: zwtxy      ! water table depth [m]
+   real(kind=kind_phys), dimension(:)     , intent(inout) :: waxy       ! water in the "aquifer" [mm]
++  real(kind=kind_phys), intent(inout) :: taqxy(:) ! aquifer temperature minus tfrz [K]
++  real(kind=kind_phys), intent(inout) :: slc_roundoffxy(:,:) ! liquid addition error [m3/m3]
++  real(kind=kind_phys), intent(inout) :: canopy_heat_capacityxy(:,:),tburxy(:)
++  real(kind=kind_phys), intent(in) :: tsflw(:),lwup(:,:),lwdn(:,:),lwjup(:,:),lwjdn(:,:),landfrac(:)
++  logical, intent(in) :: frac_grid
++  real(kind=kind_phys), intent(inout) :: land_net_lw(:),land_lw_down(:)
++  real(kind=kind_phys) :: lw_down_iter,lw_reflect,lw_scale,lw_air,lw_emitted,lw_denominator,lw_bound
++  real(kind=kind_phys) :: initial_taq,initial_tbur,initial_capacity(2),initial_roundoff(km)
++  integer :: lw_iteration
+   real(kind=kind_phys), dimension(:)     , intent(inout) :: wtxy       ! groundwater storage [mm]
+   real(kind=kind_phys), dimension(:,lsnowl:), intent(inout) :: tsnoxy  ! snow temperature [K]
+   real(kind=kind_phys), dimension(:,lsnowl:), intent(inout) :: zsnsoxy ! snow/soil layer depth [m]
+@@ -657,6 +690,9 @@ end subroutine noahmpdrv_timestep_init
+ 
+   character(len=*)    ,                    intent(out)   :: errmsg
+   integer             ,                    intent(out)   :: errflg
++  real(kind=kind_phys), intent(inout) :: land_vapor_heat_flux(:), land_vapor_flux(:)
++  real(kind=kind_phys), intent(in) :: precipheatprv(:)
++  real(kind=kind_phys) :: land_vapor_heat_local
+ 
+   real(kind=kind_phys), dimension(:)  , intent(out), optional :: canopy_heat_storage_ccpp ! within-canopy heat [W/m2]
+   real(kind=kind_phys), dimension(:)  , intent(out), optional :: rainfall_ccpp
+@@ -948,9 +984,16 @@ end subroutine noahmpdrv_timestep_init
+ !
+   if (cpllnd .and. cpllnd2atm) return
+ 
++  if(size(land_vapor_heat_flux)/=im.or.size(land_vapor_flux)/=im) then
++    errmsg='Canopy exchange requires the complete rank-local column batch'
++    errflg=1
++    return
++  endif
+   do i = 1, im
+ 
+     if (flag_iter(i) .and. dry(i)) then
++      land_vapor_heat_flux(i)=0._kind_phys
++      land_vapor_flux(i)=0._kind_phys
+ 
+ !
+ !  --- variable checks and derived fields
+@@ -962,6 +1005,39 @@ end subroutine noahmpdrv_timestep_init
+         end if
+       end if                                       
+ 
++      if (frac_grid .and. landfrac(i) /= 1._kind_phys) then
++        errmsg='Shared Noah-MP LW solve requires nonfractional land columns'
++        errflg=1
++        return
++      endif
++      if(.not.ieee_is_finite(lwjup(i,1)).or..not.ieee_is_finite(tsflw(i)) &
++          .or.lwjup(i,1)<=0._kind_phys.or.tsflw(i)<=0._kind_phys) then
++        errmsg='Invalid held LW surface response'
++        errflg=1
++        return
++      endif
++      lw_reflect=lwjdn(i,1)/lwjup(i,1)
++      if(.not.ieee_is_finite(lw_reflect).or.lw_reflect<0._kind_phys.or.lw_reflect>=1._kind_phys) then
++        errmsg='Invalid held LW surface response'
++        errflg=1
++        return
++      endif
++      lw_scale=t1(i)/tsflw(i)
++      lw_scale=lw_scale*lw_scale
++      lw_scale=lw_scale*lw_scale
++      lw_air=lw_scale*(lwdn(i,1)-lw_reflect*lwup(i,1))
++      lw_down_iter=dlwflx(i)
++      initial_taq=taqxy(i)
++      initial_tbur=tburxy(i)
++      initial_capacity=canopy_heat_capacityxy(i,:)
++      initial_roundoff=slc_roundoffxy(i,:)
++      ! One Noah-MP pass on the held longwave.
++      lw_root: do lw_iteration=8,8
++      taqxy(i)=initial_taq
++      tburxy(i)=initial_tbur
++      canopy_heat_capacityxy(i,:)=initial_capacity
++      slc_roundoffxy(i,:)=initial_roundoff
++
+ !
+ !  --- noah-mp input variables (except snow_ice_frac_old done later)
+ !
+@@ -1010,7 +1086,7 @@ end subroutine noahmpdrv_timestep_init
+ 
+       cloud_water_forcing   = -9999.0
+       sw_radiation_forcing  = dswsfc(i)
+-      radiation_lw_forcing  = dlwflx(i)
++      radiation_lw_forcing  = lw_down_iter
+       precipitation_forcing = 1000.0 * tprcp(i) / delt 
+       precip_convective     = rainc_mp(i)
+       precip_non_convective = rainn_mp(i)
+@@ -1117,6 +1193,7 @@ end subroutine noahmpdrv_timestep_init
+ 
+       if ( vegetation_category == isice_table )  then
+ 
++        precipitation_forcing=precip_convective+precip_non_convective
+         if (precipitation_forcing > 0.0) then
+           if (srflag(i) > 0.0) then
+             snowfall = srflag(i) * precipitation_forcing ! need snowfall for glacier snow age
+@@ -1151,7 +1228,10 @@ end subroutine noahmpdrv_timestep_init
+           z0h_total                                                                              , &
+           emissivity_total     ,precip_frozen_frac   ,ch_bare_ground_2m    ,snow_sublimation     , &
+ #ifdef CCPP
+-          albedo_direct        ,albedo_diffuse,       errmsg               ,errflg )
++          albedo_direct        ,albedo_diffuse,       errmsg               ,errflg, &
++          precipitation_heat_flux=precipheatprv(i),                        &
++          precipitation_frozen=snow_mp(i)+graupel_mp(i)+ice_mp(i),     &
++          land_vapor_heat_flux=land_vapor_heat_local)
+ #else
+           albedo_direct        ,albedo_diffuse)
+ #endif
+@@ -1160,6 +1240,11 @@ end subroutine noahmpdrv_timestep_init
+         if (errflg /= 0) return
+ #endif
+ 
++        land_vapor_heat_flux(i)=land_vapor_heat_local
++        land_vapor_flux(i)=evaporation_soil
++        call update_land_lw_root()
++        if(errflg/=0) return
++        if(lw_iteration<8) cycle lw_root
+ !
+ ! set some non-glacier fields over the glacier
+ !
+@@ -1277,16 +1362,27 @@ end subroutine noahmpdrv_timestep_init
+           lai_sunlit            ,lai_shaded            ,leaf_air_resistance   , &
+ #ifdef CCPP
+           spec_humid_sfc_veg    ,spec_humid_sfc_bare   ,                        &
+-          errmsg                ,errflg                )
++          land_vapor_heat_local,taqxy(i), &
++          errmsg,errflg,slc_roundoff=slc_roundoffxy(i,:), &
++          canopy_capacity=canopy_heat_capacityxy(i,:),tbur=tburxy(i), &
++          precipitation_heat_flux=precipheatprv(i))
+ #else
+-          spec_humid_sfc_veg    ,spec_humid_sfc_bare   )
++          spec_humid_sfc_veg,spec_humid_sfc_bare,land_vapor_heat_flux=land_vapor_heat_local, &
++          taq=taqxy(i),slc_roundoff=slc_roundoffxy(i,:), &
++          canopy_capacity=canopy_heat_capacityxy(i,:),tbur=tburxy(i), &
++          precipitation_heat_flux=precipheatprv(i))
+ #endif
+         
+ #ifdef CCPP
+         if (errflg /= 0) return
+ #endif
+ 
++        call update_land_lw_root()
++        if(errflg/=0) return
++        if(lw_iteration<8) cycle lw_root
+         latent_heat_total  = latent_heat_canopy + latent_heat_ground + transpiration_heat
++        land_vapor_heat_flux(i)=land_vapor_heat_local
++        land_vapor_flux(i)=(evaporation_canopy+transpiration)+evaporation_soil
+ 
+         t2mmp(i)  = temperature_veg_2m   * vegetation_fraction + &
+                    temperature_bare_2m   * (1-vegetation_fraction) 
+@@ -1297,6 +1393,11 @@ end subroutine noahmpdrv_timestep_init
+          tflux                  = surface_temperature
+ 
+       endif          ! glacial split ends
++      if(vegetation_category==isice_table) slc_roundoffxy(i,:)=0.
++      if(vegetation_category==isice_table) then
++        canopy_heat_capacityxy(i,:)=0.
++        tburxy(i)=surface_temperature
++      endif
+ 
+ !
+ !  --- noah-mp inout and out variables
+@@ -1560,12 +1661,28 @@ end subroutine noahmpdrv_timestep_init
+ 
+       ep(i) = potential_evaporation
+ 
++      enddo lw_root
+     end if ! flag_iter(i) .and. dry(i)
+ 
+   end do ! im loop
+ 
+       return
+ 
++      contains
++      subroutine update_land_lw_root()
++        use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
++        land_net_lw(i)=lw_absorbed_total
++        land_lw_down(i)=radiation_lw_forcing
++        lw_emitted=lw_absorbed_total+emissivity_total*radiation_lw_forcing
++        lw_denominator=1._kind_phys-(1._kind_phys-emissivity_total)*lw_reflect
++        if(lw_denominator<=0._kind_phys.or.emissivity_total<=0._kind_phys.or.emissivity_total>1._kind_phys &
++            .or..not.ieee_is_finite(lw_emitted).or.lw_emitted<0._kind_phys) then
++          errmsg='Invalid held LW surface response'
++          errflg=1
++          return
++        endif
++        lw_down_iter=(lw_air+lw_reflect*lw_emitted)/lw_denominator
++      end subroutine update_land_lw_root
+       end subroutine noahmpdrv_run
+ !> @}
+ !-----------------------------------
+diff --git a/physics/SFC_Models/Land/Noahmp/noahmpdrv.meta b/physics/SFC_Models/Land/Noahmp/noahmpdrv.meta
+index b9b456f..9a951c9 100644
+--- a/physics/SFC_Models/Land/Noahmp/noahmpdrv.meta
++++ b/physics/SFC_Models/Land/Noahmp/noahmpdrv.meta
+@@ -6,6 +6,38 @@
+   dependencies = ../Noah/set_soilveg.f
+ 
+ ########################################################################
++[ccpp-arg-table]
++  name = noahmpdrv_register
++  type = scheme
++[ncols]
++  standard_name = horizontal_dimension
++  long_name = number of horizontal columns
++  units = count
++  dimensions = ()
++  type = integer
++  intent = in
++[canopy_exchange_extent]
++  standard_name = land_vapor_exchange_dimension
++  long_name = registered horizontal size of canopy exchange storage
++  units = count
++  dimensions = ()
++  type = integer
++  intent = out
++[errmsg]
++  standard_name = ccpp_error_message
++  long_name = CCPP error message
++  units = none
++  dimensions = ()
++  type = character
++  kind = len=*
++  intent = out
++[errflg]
++  standard_name = ccpp_error_code
++  long_name = CCPP error code
++  units = 1
++  dimensions = ()
++  type = integer
++  intent = out
+ [ccpp-arg-table]
+   name = noahmpdrv_init
+   type = scheme
+@@ -125,6 +157,22 @@
+ [ccpp-arg-table]
+   name = noahmpdrv_timestep_init
+   type = scheme
++[land_vapor_heat_flux]
++  standard_name = land_vapor_boundary_heat_flux
++  long_name = heat exported with canopy evaporation and transpiration
++  units = W m-2
++  dimensions = (land_vapor_exchange_dimension)
++  type = real
++  kind = kind_phys
++  intent = out
++[land_vapor_flux]
++  standard_name = land_vapor_boundary_mass_flux
++  long_name = water exported with canopy evaporation and transpiration
++  units = kg m-2 s-1
++  dimensions = (land_vapor_exchange_dimension)
++  type = real
++  kind = kind_phys
++  intent = out
+ [itime]
+   standard_name = index_of_timestep
+   long_name = current forecast iteration
+@@ -328,6 +376,101 @@
+ [ccpp-arg-table]
+   name = noahmpdrv_run
+   type = scheme
++[precipheatprv]
++  standard_name = precipitation_enthalpy_flux_on_previous_timestep
++  long_name = paired liquid and solid precipitation enthalpy flux
++  units = W m-2
++  dimensions = (horizontal_loop_extent)
++  type = real
++  kind = kind_phys
++  intent = in
++[land_vapor_heat_flux]
++  standard_name = land_vapor_boundary_heat_flux
++  long_name = heat exported with canopy evaporation and transpiration
++  units = W m-2
++  dimensions = (land_vapor_exchange_dimension)
++  type = real
++  kind = kind_phys
++  intent = inout
++[land_vapor_flux]
++  standard_name = land_vapor_boundary_mass_flux
++  long_name = water exported with canopy evaporation and transpiration
++  units = kg m-2 s-1
++  dimensions = (land_vapor_exchange_dimension)
++  type = real
++  kind = kind_phys
++  intent = inout
++[land_net_lw]
++  standard_name = land_surface_net_upward_longwave_flux
++  long_name = actual net LW used by Noah-MP
++  units = W m-2
++  dimensions = (horizontal_loop_extent)
++  type = real
++  kind = kind_phys
++  intent = inout
++[land_lw_down]
++  standard_name = land_surface_consumed_downward_longwave_flux
++  long_name = downward LW used by Noah-MP
++  units = W m-2
++  dimensions = (horizontal_loop_extent)
++  type = real
++  kind = kind_phys
++  intent = inout
++[tsflw]
++  standard_name = air_temperature_at_surface_adjacent_layer_on_radiation_timestep
++  long_name = reference surface adjacent air temperature
++  units = K
++  dimensions = (horizontal_loop_extent)
++  type = real
++  kind = kind_phys
++  intent = in
++[lwup]
++  standard_name = RRTMGP_lw_flux_profile_upward_allsky_on_radiation_timestep
++  long_name = reference upward LW profile
++  units = W m-2
++  dimensions = (horizontal_loop_extent,vertical_interface_dimension)
++  type = real
++  kind = kind_phys
++  intent = in
++[lwdn]
++  standard_name = RRTMGP_lw_flux_profile_downward_allsky_on_radiation_timestep
++  long_name = reference downward LW profile
++  units = W m-2
++  dimensions = (horizontal_loop_extent,vertical_interface_dimension)
++  type = real
++  kind = kind_phys
++  intent = in
++[lwjup]
++  standard_name = RRTMGP_lw_surface_source_amplitude_response_upward
++  long_name = upward surface source amplitude response
++  units = W m-2
++  dimensions = (horizontal_loop_extent,vertical_interface_dimension)
++  type = real
++  kind = kind_phys
++  intent = in
++[lwjdn]
++  standard_name = RRTMGP_lw_surface_source_amplitude_response_downward
++  long_name = downward surface source amplitude response
++  units = W m-2
++  dimensions = (horizontal_loop_extent,vertical_interface_dimension)
++  type = real
++  kind = kind_phys
++  intent = in
++[frac_grid]
++  standard_name = flag_for_fractional_landmask
++  long_name = fractional surface grid
++  units = flag
++  dimensions = ()
++  type = logical
++  intent = in
++[landfrac]
++  standard_name = land_area_fraction
++  long_name = land fraction
++  units = frac
++  dimensions = (horizontal_loop_extent)
++  type = real
++  kind = kind_phys
++  intent = in
+ [im]
+   standard_name = horizontal_loop_extent
+   long_name = horizontal dimension
+@@ -1187,6 +1330,38 @@
+   type = real
+   kind = kind_phys
+   intent = inout
++[canopy_heat_capacityxy]
++  standard_name = canopy_exposed_and_buried_solid_heat_capacity
++  long_name = grid area solid biomass heat capacity exposed and buried
++  units = J m-2 K-1
++  dimensions = (horizontal_loop_extent,2)
++  type = real
++  kind = kind_phys
++  intent = inout
++[tburxy]
++  standard_name = buried_canopy_biomass_temperature
++  long_name = buried solid biomass temperature
++  units = K
++  dimensions = (horizontal_loop_extent)
++  type = real
++  kind = kind_phys
++  intent = inout
++[slc_roundoffxy]
++  standard_name = soil_liquid_water_addition_roundoff
++  long_name = carried arithmetic error of liquid soil water additions
++  units = m3 m-3
++  dimensions = (horizontal_loop_extent,vertical_dimension_of_soil)
++  type = real
++  kind = kind_phys
++  intent = inout
++[taqxy]
++  standard_name = groundwater_bucket_temperature_offset_from_freezing
++  long_name = well mixed liquid aquifer temperature minus 273.16 K
++  units = K
++  dimensions = (horizontal_loop_extent)
++  type = real
++  kind = kind_phys
++  intent = inout
+ [wtxy]
+   standard_name = water_storage_in_aquifer_and_saturated_soil
+   long_name = water storage in aquifer and saturated soil

@@ -25,13 +25,14 @@ from typing import Any
 import numpy as np
 import torch
 
+from mpas_pytorch import devices
 from mpas_pytorch.exceptions import MpasConfigError
 from mpas_pytorch.io_schema import continuation_configuration_digest, mesh_digest
 from mpas_pytorch.precision import assert_async
 
 NATIVE_STATE_KEYS = ("ru", "rw", "rho_p", "rtheta_p", "scalars")
 STEP_FORCING_KEYS = frozenset(
-    {"rt_diabatic_tend", "tend_ru_physics", "tend_rtheta_physics", "tend_rho_physics"}
+    {"rt_diabatic_tend", "tend_ru_physics", "tend_rtheta_physics", "tend_rho_physics", "tend_energy_physics"}
 )
 
 
@@ -155,6 +156,7 @@ _UFS_COMMIT_ENTRY = "_ufs_physics_commit_entry"
 _UFS_COMMIT_FIELDS = (
     "tend_ru_physics",
     "tend_rtheta_physics",
+    "tend_energy_physics",
     "rt_diabatic_tend",
     "scalars",
     "theta_m",
@@ -501,7 +503,7 @@ def _boundary_state_snapshot(
     snapshot: _NumericalSnapshot = {}
     copies: dict[tuple[Any, ...], tuple[str, tuple[int, ...], bytes]] = {}
     pending: dict[tuple[Any, ...], tuple[torch.Tensor, list[str]]] = {}
-    streams: dict[torch.device, torch.cuda.Stream] = {}
+    streams: dict[torch.device, Any] = {}
     pending_bytes = 0
 
     def flush() -> None:
@@ -548,14 +550,14 @@ def _boundary_state_snapshot(
             if identity in pending:
                 pending[identity][1].append(key)
                 continue
-            if value.device.type == "cuda" and not (value.is_conj() or value.is_neg()):
+            if devices.is_accelerator(value.device) and not (value.is_conj() or value.is_neg()):
                 size = value.numel() * value.element_size()
                 if pending and pending_bytes + size > _BOUNDARY_TRANSFER_BATCH_BYTES:
                     flush()
                 buffer = torch.empty(
                     value.shape, dtype=value.dtype, device="cpu", pin_memory=True
                 )
-                stream = torch.cuda.current_stream(value.device)
+                stream = devices.current_stream(value.device)
                 buffer.copy_(value.detach(), non_blocking=True)
                 pending[identity] = (buffer, [key])
                 del buffer

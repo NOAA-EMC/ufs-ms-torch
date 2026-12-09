@@ -11,6 +11,7 @@ from pathlib import Path
 
 import torch
 from mpas_pytorch import _torch_compat as torch_compat
+from ufs_physics_common.precision import wide_dtype
 
 
 CZLIMT = 0.0001
@@ -107,14 +108,18 @@ def _solar_state(
     *,
     con_pi: float,
     device: torch.device | str | None = None,
+    dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Source solar-update date arithmetic on the numerical device."""
+    """Source solar-update date arithmetic on the numerical device, in its wide dtype (float64; float32 on MPS)."""
     if not isinstance(jdate, torch.Tensor):
         jdate = torch.tensor(jdate, dtype=torch.int32, device=device)
     if jdate.numel() != 8 or jdate.dtype not in (torch.int32, torch.int64):
         raise ValueError("jdate must contain eight NCEP date integers")
     if device is not None and jdate.device != torch.device(device):
         raise ValueError("solar date and numerical state must share a device")
+    dtype = wide_dtype(jdate) if dtype is None else dtype
+    if dtype not in (torch.float32, torch.float64):
+        raise ValueError("solar date requires float32 or float64 fractions")
     vals = jdate.reshape(8).to(torch.int64)
     iyear, imon, iday, ihr, imin, isec = (vals[i] for i in (0, 1, 2, 4, 5, 6))
     torch_compat.assert_async(
@@ -137,17 +142,23 @@ def _solar_state(
     secday = 1.0 / 86400.0
     jd1 = _iw3jdn(iyear, imon, iday)
     morning = ihr < 12
-    hour = ihr.to(torch.float64)
-    minute = imin.to(torch.float64)
-    second = isec.to(torch.float64)
-    fjd1 = torch.where(
+    wide = dtype
+    hour = ihr.to(wide)
+    minute = imin.to(wide)
+    second = isec.to(wide)
+    fraction = torch.where(
         morning,
         0.5 + hour * hrday + minute * minday + second * secday,
         (hour - 12.0) * hrday + minute * minday + second * secday,
     )
-    fjd1 = fjd1 + (jd1 - morning.to(torch.int64)).to(torch.float64)
-    jd = torch.trunc(fjd1).to(torch.int64)
-    return _solar_orbit(jd, fjd1 - jd.to(torch.float64), con_pi=con_pi)
+    # The source's fjd1 = fraction + jd and jd = trunc(fjd1), fjd = fjd1 - jd: the fraction (below 1) rounded to
+    # the float64 spacing at jd, 2**-31 day below jd 2**22 (year 6771), 2**-30 above, with the same ties to even;
+    # here formed from the integer day, so that float32 (MPS), whose spacing at jd is a quarter day, keeps the
+    # fraction to that spacing as well.
+    jd = jd1 - morning.to(torch.int64)
+    spacing = torch.where(jd >= 2**22, torch.full((), 2.0**-30, dtype=wide, device=jd.device),
+                          torch.full((), 2.0**-31, dtype=wide, device=jd.device))
+    return _solar_orbit(jd, torch.round(fraction / spacing) * spacing, con_pi=con_pi)
 
 
 def _solar_orbit(
@@ -158,31 +169,42 @@ def _solar_orbit(
         jd.numel() != 1
         or jd.dtype not in (torch.int32, torch.int64)
         or fjd.numel() != 1
-        or fjd.dtype != torch.float64
+        or fjd.dtype != wide_dtype(fjd)
         or jd.device != fjd.device
     ):
-        raise ValueError("solar orbit requires scalar integer day/float64 fraction")
+        raise ValueError("solar orbit requires scalar integer day/fraction in the wide dtype")
     torch_compat.assert_async(torch.isfinite(fjd).all(), "nonfinite solar day fraction")
     jd, fjd = jd.reshape(()), fjd.reshape(())
 
-    cyear = 365.25
-    ccr = 1.3e-6
-    tpp = 1.55
-    svt6 = 78.035
+    def real(value):
+        # Scalar duals otherwise promote Python coefficients through the global default dtype.
+        return fjd.new_full((), value) if fjd.dtype == torch.float32 else value
+
+    cyear = real(365.25)
+    ccr = real(1.3e-6)
+    tpp = real(1.55)
+    svt6 = real(78.035)
     jdor = 2415020
-    tpi = 2.0 * con_pi
-    degrad = 180.0 / con_pi
-    t1 = (jd - jdor).to(torch.float64) / 36525.0
-    year = 0.25964134 + 0.304e-5 * t1
-    tyear = 0.24219879e0 - 0.614e-5 * t1
-    ec = 0.01675104e0 - (0.418e-4 + 0.126e-6 * t1) * t1
-    angin = 23.452294e0 - (0.0130125e0 + 0.164e-5 * t1) * t1
-    jdoe = torch.trunc(jdor + torch.div(svt6 * cyear, year - tyear)).to(torch.int64)
-    deleqn = (jdoe - jd).to(torch.float64) * (year - tyear) / cyear
-    year = year + 365.0
+    tpi = real(2.0 * con_pi)
+    degrad = real(180.0 / con_pi)
+    t1 = (jd - jdor).to(fjd.dtype) / real(36525.0)
+    year = real(0.25964134) + real(0.304e-5) * t1
+    tyear = real(0.24219879e0) - real(0.614e-5) * t1
+    ec = real(0.01675104e0) - (real(0.418e-4) + real(0.126e-6) * t1) * t1
+    angin = real(23.452294e0) - (real(0.0130125e0) + real(0.164e-5) * t1) * t1
+    if fjd.dtype == torch.float32:
+        quotient = torch.div(svt6 * cyear, year - tyear)
+        # Cancel the large quotient analytically before multiplying its fraction.
+        deleqn = ((jdor - jd).to(fjd.dtype) * (year - tyear) / cyear + svt6
+            - (quotient - torch.floor(quotient)) * (year - tyear) / cyear)
+    else:
+        jdoe = torch.trunc(jdor + torch.div(svt6 * cyear, year - tyear)).to(torch.int64)
+        deleqn = (jdoe - jd).to(fjd.dtype) * (year - tyear) / cyear
+    year_fraction = year
+    year = year + real(365.0)
     sni = torch.sin(angin / degrad)
-    tini = torch.div(1.0, torch.tan(angin / degrad))
-    er = torch.sqrt((1.0 + ec) / (1.0 - ec))
+    tini = torch.div(real(1.0), torch.tan(angin / degrad))
+    er = torch.sqrt((real(1.0) + ec) / (real(1.0) - ec))
     qq = deleqn * tpi / year
 
     def eccentric_anomaly(mean: torch.Tensor) -> torch.Tensor:
@@ -190,29 +212,39 @@ def _solar_orbit(
         delta = torch.ones_like(mean)
         for _ in range(11):
             active = delta > ccr
-            ep = e1 - (e1 - ec * torch.sin(e1) - mean) / (1.0 - ec * torch.cos(e1))
+            ep = e1 - (e1 - ec * torch.sin(e1) - mean) / (real(1.0) - ec * torch.cos(e1))
             delta = torch.where(active, torch.abs(e1 - ep), delta)
             e1 = torch.where(active, ep, e1)
         return e1
 
-    dat = (jd - jdor).to(torch.float64) - tpp + fjd
+    if fjd.dtype == torch.float32:
+        offset = jd - jdor
+        cycles = torch.trunc(offset.to(fjd.dtype) / year).to(torch.int64)
+        # Keep the small fractional-year coefficient before adding 365.
+        dat = (offset - 365 * cycles).to(fjd.dtype) - cycles.to(fjd.dtype) * year_fraction - tpp + fjd
+    else:
+        dat = (jd - jdor).to(fjd.dtype) - tpp + fjd
     date = _fortran_mod(dat, year)
     em = tpi * date / year
     # Both Newton solves (qq, then em) run element by element in one loop: the same arithmetic.
     anomaly = eccentric_anomaly(torch.stack((qq, em)))
-    eq = 2.0 * torch.atan(er * torch.tan(0.5 * anomaly[0]))
+    eq = real(2.0) * torch.atan(er * torch.tan(real(0.5) * anomaly[0]))
     e1 = anomaly[1]
-    w1 = 2.0 * torch.atan(er * torch.tan(0.5 * e1))
-    r1 = 1.0 - ec * torch.cos(e1)
+    w1 = real(2.0) * torch.atan(er * torch.tan(real(0.5) * e1))
+    r1 = real(1.0) - ec * torch.cos(e1)
     sindec = sni * torch.sin(w1 - eq)
-    cosdec = torch.sqrt(1.0 - sindec * sindec)
+    cosdec = torch.sqrt(real(1.0) - sindec * sindec)
     dlt = torch.asin(sindec)
-    alp = torch.asin(torch.tan(dlt) * tini)
-    alp = torch.where(torch.cos(w1 - eq) < 0.0, con_pi - alp, alp)
+    if fjd.dtype == torch.float32:
+        # asin loses right-ascension accuracy at the solstices; atan2 keeps both components.
+        alp = torch.atan2(torch.cos(angin / degrad) * torch.sin(w1 - eq), torch.cos(w1 - eq))
+    else:
+        alp = torch.asin(torch.tan(dlt) * tini)
+        alp = torch.where(torch.cos(w1 - eq) < 0.0, con_pi - alp, alp)
     alp = torch.where(alp < 0.0, alp + tpi, alp)
     sun = tpi * (date - deleqn) / year
     sun = torch.where(sun < 0.0, sun + tpi, sun)
-    sollag = sun - alp - 0.03255e0
+    sollag = sun - alp - real(0.03255e0)
     return r1, sollag, sindec, cosdec
 
 
@@ -247,4 +279,3 @@ def _coszmn(
         istsun = istsun + (coszn > CZLIMT).to(dtype=torch.int64)
     divisor = torch.clamp_min(istsun, 1).to(dtype=xlon.dtype)
     return torch.where((istsun > 0) & (coszen != 0.0), coszen / divisor, coszen)
-

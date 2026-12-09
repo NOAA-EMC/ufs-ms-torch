@@ -17,18 +17,26 @@ tensor of the whole case, including configuration tensors, is rounded to ``dtype
 is rebound to the converted tensors with its configuration digest and timestep, so the first step
 takes the same restart path as the float64 case.
 
-Float64 by design in every working dtype: the clock and calendar (``clock.py``, the cycle's ``sec``,
-solar orbit and Julian dates in ``rrtmgp_radiation_torch/setup.py``, ozone and MERRA-2 time
-interpolation). McICA uses the same integer Mersenne-Twister words in both precisions;
-FP64 uniforms divide by ``2**32 - 1``, while FP32 uses exact integer threshold predicates.
+Float64 by design in every working dtype on CPU and CUDA, float32 on MPS (no float64; the device's
+``ufs_physics_common.precision.wide_dtype``): the clock and calendar (``clock.py``, the cycle's ``sec``,
+solar orbit and Julian dates in ``rrtmgp_radiation_torch/setup.py``, ozone time interpolation), and FP32's
+wide evaluations (FP64 operations rounded once; native FP32 on MPS). Dates and radiation seeds come from
+the clock's exact integer milliseconds, identical on every device. The accuracy of the ozone and MERRA-2
+time interpolation on MPS is not yet established. McICA uses the same integer
+Mersenne-Twister words in both precisions; FP64 uniforms divide by ``2**32 - 1``, while FP32 uses exact
+integer threshold predicates; the random index of the seed permutation is the FP64 form, on MPS formed from
+the integer bits (``radiation_seeds._random_index_rows``).
 Host tables (fpvs, CO2) are built in float64 and held in the working dtype.
 
 Where float32 loses meaning (these thresholds are not tuned for float32):
-- ``eps_scaled`` guards keep the float64 count of rounding steps: ``reverse.py`` mass check (1e-10 is
-  4.5e5 ulp, 5.4e-2 relative in float32: the check no longer catches a vapour-basis error) and the
-  SAMF water/energy reconciliation (``samf_interstitials.py`` 5e-13, 2.7e-4 in float32).
+- The native commit mass check uses producer-conditioned FP32 interface/ratio roundoff.
+  Its original FP64 bound stays 1e-10. A sub-ULP thin-layer mass error cannot be resolved from stored interfaces.
+- Guards that count float64 rounding steps scale by the epsilon ratio, including the SAMF water/energy
+  reconciliation (``samf_interstitials.py`` 5e-13, 2.7e-4 in float32).
 - ``roundoff_floor``: the absolute tracer floors (``projection.py`` -1e-10, -1e-8 for ni/nr) are below
-  float32 resolution; float32 uses 64 ulp of the field maximum (ni reached -0.03 kg-1 at the first commit after the physics group).
+  float32 resolution; float32 uses 64 ulp of the field maximum (ni reached -0.03 kg-1 at the first commit after the physics group),
+  and the reverse bridge also 64 ulp of each point's value before physics (a tendency applied as old + (0 - old) / dtp * dtp
+  left nr = -3.0e-8 at a point with no rain after physics).
 - Divide guards of 1e-300 round to 0 in float32 (0/0 in masked lanes): TEMPO ``torch_native.py``
   (42 sites, e.g. 4667, 6103, 14543), Noah-MP ``land_energy.py`` 1974; ``frac > 1e-300`` in RRTMGP
   ``shortwave.py`` 568 and ``longwave_main.py`` 488 becomes ``frac > 0``.
@@ -38,8 +46,8 @@ Where float32 loses meaning (these thresholds are not tuned for float32):
   SW_MIN_K, SW_MIN_MU0); a float32 Fortran build would take epsilon(1._sp).
 - The CCPP fill value ``huge`` (9.97e36) times a squared wind overflows float32 in unused surface
   lanes (surface layer ``driver.py`` 332-334, masked afterwards).
-- Ordered column sums (``ledger._ordered_totals``: limiter ledgers, reference geometry) accumulate
-  ~n*eps relative error over 10,242 columns in float32.
+- Ordered column sums (``ledger._ordered_totals``: limiter ledgers, reservoirs, reference geometry) are
+  exact fixed-point sums rounded once in float32, on every device (float64 keeps the source-ordered CPU scan).
 - TEMPO collection and freezing tables (``real(table_dp)`` in module_mp_tempo_params.F90) and its
   ``real(dp)`` diagnostics are float32 here.
 - The dycore's compiled normal-mode AD is qualified for float64 only (``compile_utils.py``);
@@ -68,23 +76,24 @@ def working_like(value: Any, reference: torch.Tensor) -> bool:
             and (value.ndim == 0 or value.dtype == reference.dtype))
 
 
-def eps_scaled(tolerance64: float, dtype: torch.dtype) -> float:
-    """A float64 runtime tolerance scaled by the machine epsilon of ``dtype`` (``tolerance64`` itself in float64).
-
-    For checks whose float64 bound counts rounding steps; float32 meets the same number of steps.
-    """
-    return tolerance64 * (torch.finfo(dtype).eps / 2.0 ** -52)
-
-
-def roundoff_floor(floor64: float, value: torch.Tensor) -> float | torch.Tensor:
+def roundoff_floor(floor64: float, value: torch.Tensor, *, source: torch.Tensor | None = None
+                   ) -> float | torch.Tensor:
     """The negative floor of a fail-closed check on ``value``: ``floor64`` in float64.
 
     In float32 the floor is at least 64 ulp of the largest ``|value|`` below zero, the roundoff of a
     field of that size (a float64 absolute floor such as -1e-10 is below float32 resolution).
+    ``source`` is the value each point had before the update that produced ``value``. In float32 a point
+    may also reach 64 ulp of its own ``|source|`` below zero: a host applies a scheme's tendency
+    ``(new - old) / dtp`` as ``old + tendency * dtp`` (``mp_tempo.F90`` ``dnr``), which leaves +-1 ulp of
+    ``old`` where ``new`` is 0. The field maximum misses it on a rank where nothing is left after the update.
     """
     if value.dtype == torch.float64:
         return floor64
-    return torch.clamp_max(value.abs().amax() * (-64.0 * torch.finfo(value.dtype).eps), floor64)
+    eps = torch.finfo(value.dtype).eps
+    floor = torch.clamp_max(value.abs().amax() * (-64.0 * eps), floor64)
+    if source is None:
+        return floor
+    return torch.minimum(floor, source.abs() * (-64.0 * eps))
 
 
 def resolve_dtype(dtype: torch.dtype | str) -> torch.dtype:
@@ -102,8 +111,9 @@ def move_tree(tree: Any, *, dtype: torch.dtype | str | None = None,
     included. No conversion occurs inside a timestep or a compiled region.
     """
     dtype = resolve_dtype(dtype) if dtype is not None else None
-    # The device tensors report (e.g. cuda:0 for "cuda"): device metadata is compared with tensor devices.
-    device = torch.empty(0, device=device).device if device is not None else None
+    # The device tensors report (e.g. cuda:0 for "cuda"): device metadata is compared with tensor devices. The probe
+    # is an integer tensor: a float64 default dtype cannot be allocated on MPS.
+    device = torch.empty(0, dtype=torch.uint8, device=device).device if device is not None else None
     memo = {} if memo is None else memo
 
     def build(value: Any) -> Any:
@@ -159,12 +169,18 @@ def prepare_case(case: Mapping[str, Any], *, dtype: torch.dtype | str | None = N
         arguments["mesh"] = mesh
     if "config" in arguments:
         arguments["config"] = out["config"]
+    if "radiation_tables" in arguments:
+        # Conversion creates a new coefficient bundle; finish its static setup before timestepping.
+        from rrtmgp_radiation_torch.radiation_group import _table_metadata
+
+        _table_metadata(arguments["radiation_tables"])
     out["arguments"] = arguments
     if marker is not None:
         unchanged = (mesh is case["mesh"] and out["config"] is case["config"]
                      and all(v is case["native"][k] for k, v in native.items()))
         if unchanged:
             out["native"] = case["native"]
+            _prepare_table_metadata(out)
             return out
         if not has_complete_step_boundary(
                 case["native"], mesh=case["mesh"] if marker.get("mesh") is not None else None,
@@ -181,4 +197,16 @@ def prepare_case(case: Mapping[str, Any], *, dtype: torch.dtype | str | None = N
             "config": continuation_configuration_digest(out["config"])
             if marker.get("config") is not None else None,
         }
+    _prepare_table_metadata(out)
     return out
+
+
+def _prepare_table_metadata(case: Mapping[str, Any]) -> None:
+    """Read the converted radiation tables' constant metadata once, at setup (``radiation_group._table_metadata``), as
+    the case builder does for its own tables: a converted bundle is a new object, and its first radiation step would
+    otherwise make these host reads inside the step."""
+    tables = case["arguments"].get("radiation_tables")
+    if tables is not None:
+        from rrtmgp_radiation_torch.radiation_group import _table_metadata
+
+        _table_metadata(tables)

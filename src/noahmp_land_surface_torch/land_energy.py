@@ -24,7 +24,12 @@ from functools import lru_cache
 from typing import Any, Mapping
 
 import torch
-from ufs_physics_common.precision import working_power
+from mpas_pytorch import _torch_compat as torch_compat
+from mpas_pytorch import devices
+from ufs_physics_common.precision import wide_dtype, working_power
+from ufs_physics_common.thermo import (
+    CP_ICE, CP_LIQUID, FUSION_HEAT, VAPORIZATION_HEAT,
+)
 from .thermo import static_tensor
 
 from .tables import PACKAGE_TABLE_VARIANT, resolve_noahmp_table_path
@@ -34,13 +39,15 @@ NOAHMP_GRAV = 9.80616
 NOAHMP_SB = 5.67e-08
 NOAHMP_VKC = 0.40
 NOAHMP_TFRZ = 273.16
-NOAHMP_HSUB = 2.8440e06
-NOAHMP_HVAP = 2.5104e06
+NOAHMP_HSUB = VAPORIZATION_HEAT + FUSION_HEAT
+NOAHMP_HVAP = VAPORIZATION_HEAT
 NOAHMP_CPAIR = 1004.64
 NOAHMP_RAIR = 287.04
 NOAHMP_RW = 461.269
-NOAHMP_CWAT = 4.188e06
-NOAHMP_CICE = 2.094e06
+NOAHMP_CWAT = CP_LIQUID * 1000.0
+NOAHMP_CICE = CP_ICE * 917.0
+NOAHMP_SOIL_CICE = CP_ICE * 1000.0
+NOAHMP_CBIOM = 4188000.0
 NOAHMP_TKICE = 2.2
 NOAHMP_DENICE = 917.0
 NOAHMP_DENH2O = 1000.0
@@ -175,6 +182,12 @@ class SoilWaterOptRun1Result:
     zwt: torch.Tensor
     wcnd: torch.Tensor
     fcrmax: torch.Tensor
+    stc: torch.Tensor
+    root_sensible_heat: torch.Tensor
+    soil_evaporation_heat: torch.Tensor
+    aquifer_temperature_offset: torch.Tensor
+    liquid_roundoff: torch.Tensor
+    ice_fusion_heat: torch.Tensor  # J/m2 drawn from the soil for top-layer ice that supplied soil evaporation
 
 
 @dataclass(frozen=True)
@@ -407,8 +420,8 @@ def _parsed_table(table_variant: str) -> dict[str, Any]:
 def _canonical_device(device: torch.device | str) -> tuple[str, int | None]:
     dev = torch.device(device)
     index = dev.index
-    if dev.type == "cuda" and index is None and torch.cuda.is_available():
-        index = int(torch.cuda.current_device())
+    if devices.is_accelerator(dev) and index is None and devices.available(dev):
+        index = int(devices.indexed(dev).index)
     return dev.type, index
 
 
@@ -505,11 +518,12 @@ def _cached_land_energy_tables(
 def load_land_energy_tables(
     *,
     device: torch.device | str = "cpu",
-    dtype: torch.dtype = torch.float64,
+    dtype: torch.dtype | None = None,
     table_variant: str = PACKAGE_TABLE_VARIANT,
 ) -> LandEnergyTables:
-    """Load Noah-MP table fields as cached read-only tensors."""
+    """Load Noah-MP table fields as cached read-only tensors (default float64; float32 on MPS, ``wide_dtype``)."""
 
+    dtype = wide_dtype(device) if dtype is None else dtype
     return _cached_land_energy_tables(*_canonical_device(device), dtype, table_variant)
 
 
@@ -591,11 +605,10 @@ def _state_cached_tensor(state: Any, name: str, fallback: Any) -> torch.Tensor:
 
 
 def _safe_sign_floor(value: torch.Tensor, floor: float) -> torch.Tensor:
-    return torch.where(
-        torch.abs(value) < floor,
-        torch.where(value >= 0.0, floor, -floor),
-        value,
-    )
+    """The source's ``if (abs(v) < floor) v = sign(floor, v)`` in ``value``'s dtype (``sign`` takes the sign bit:
+    -0.0 gives -floor). ``torch.where`` of two Python floats makes a default-dtype (float32) tensor: 1e-6 became
+    9.999999974752427e-07, which the two-stream divisions by ``sigma`` carry into the absorbed radiation."""
+    return torch.where(torch.abs(value) < floor, torch.copysign(torch.full_like(value, floor), value), value)
 
 
 def _mask_blend(mask: torch.Tensor, true_value: torch.Tensor, false_value: torch.Tensor) -> torch.Tensor:
@@ -740,7 +753,7 @@ def _compute_energy_geometry_flat_impl(
 
     snowh = snow_depth
     sneqv = snow_water_equiv
-    snow_exists = (snowh > 1.0e-6) & (sneqv > 1.0e-3)
+    snow_exists = sneqv > 0.0
     zero = snowh * 0.0
     snowh = torch.where(snow_exists, snowh, zero)
     sneqv = torch.where(snow_exists, sneqv, zero)
@@ -1371,6 +1384,7 @@ def _thermoprop_flat_kwargs(
         "soil_moisture_vol": state.soil_moisture_vol,
         "soil_liquid_vol": state.soil_liquid_vol,
         "snowh": geometry.snowh,
+        "snow_water_equiv": state.snow_water_equiv,
         "dt_tensor": _as_vector(dt, state.temperature_forcing),
         "shdfac": shdfac,
         "smcmax_layers": _state_cached_tensor(state, "smcmax_by_column", lambda: soil_parameter_by_column(tables, "smcmax", soil_layers, state.vegtype)),
@@ -1404,6 +1418,7 @@ def _thermoprop_flat_impl(
     soil_moisture_vol: torch.Tensor,
     soil_liquid_vol: torch.Tensor,
     snowh: torch.Tensor,
+    snow_water_equiv: torch.Tensor,
     dt_tensor: torch.Tensor,
     shdfac: torch.Tensor,
     smcmax_layers: torch.Tensor,
@@ -1432,7 +1447,7 @@ def _thermoprop_flat_impl(
         soil_liquid_vol * NOAHMP_CWAT
         + (1.0 - smcmax_layers) * csoil
         + (smcmax_layers - soil_moisture_vol) * NOAHMP_CPAIR
-        + sice * NOAHMP_CICE
+        + sice * NOAHMP_SOIL_CICE
     )
     df_soil = _tdfcnd_flat(smcmax=smcmax_layers, quartz=quartz_layers, smc=soil_moisture_vol, sh2o=soil_liquid_vol)
     df_soil = (1.0 - soil_carbon_layers) * df_soil + soil_carbon_layers * 0.25
@@ -1463,7 +1478,8 @@ def _thermoprop_flat_impl(
             hcpct_snow[:, 0],
             hcpct_snow[:, 1],
             hcpct_snow[:, 2],
-            hcpct_soil[:, 0],
+            hcpct_soil[:, 0] + torch.where(snow_levels == 0,
+                snow_water_equiv * (NOAHMP_CICE / NOAHMP_DENICE) / dzsnso[:, 3], 0.),
             hcpct_soil[:, 1],
             hcpct_soil[:, 2],
             hcpct_soil[:, 3],
@@ -1484,6 +1500,41 @@ def _thermoprop_flat_impl(
     return (df, hcpct, fact, snicev, snliqv, epore)
 
 
+def remap_canopy_biomass_heat(
+    exposed_capacity: torch.Tensor,
+    buried_capacity: torch.Tensor,
+    next_exposed_capacity: torch.Tensor,
+    next_buried_capacity: torch.Tensor,
+    intercepted_capacity: torch.Tensor,
+    leaf_temperature: torch.Tensor,
+    buried_temperature: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Move solid biomass at its donor temperature; separate prescribed phenology.
+
+    Capacities are grid-area J m-2 K-1. Calendar growth/removal changes the
+    material inventory at its existing temperature before the burial exchange.
+    The returned calendar enthalpy is an open material boundary, not burial heat.
+    """
+    old_total = exposed_capacity + buried_capacity
+    next_total = next_exposed_capacity + next_buried_capacity
+    existing = old_total > 0.
+    scale = next_total / torch.where(existing, old_total, 1.)
+    exposed = torch.where(existing, exposed_capacity * scale, next_exposed_capacity)
+    donor_offset = (exposed_capacity / torch.where(existing, old_total, 1.) * (leaf_temperature - NOAHMP_TFRZ)
+        + buried_capacity / torch.where(existing, old_total, 1.) * (buried_temperature - NOAHMP_TFRZ))
+    calendar_heat = torch.where(existing, (next_total - old_total) * donor_offset,
+        next_exposed_capacity * (leaf_temperature - NOAHMP_TFRZ)
+        + next_buried_capacity * (buried_temperature - NOAHMP_TFRZ))
+    to_buried = torch.clamp(exposed - next_exposed_capacity, min=0.)
+    to_exposed = torch.clamp(next_exposed_capacity - exposed, min=0.)
+    leaf_capacity = next_exposed_capacity + intercepted_capacity
+    next_leaf = leaf_temperature + to_exposed / torch.where(leaf_capacity > 0., leaf_capacity, 1.) * (
+        buried_temperature - leaf_temperature)
+    next_buried = buried_temperature + to_buried / torch.where(
+        next_buried_capacity > 0., next_buried_capacity, 1.) * (leaf_temperature - buried_temperature)
+    return next_leaf, next_buried, calendar_heat
+
+
 def tsnosoi(
     state: Any,
     tables: LandEnergyTables,
@@ -1491,6 +1542,11 @@ def tsnosoi(
     *,
     ssoil: torch.Tensor,
     dt: torch.Tensor | float,
+    buried_capacity: torch.Tensor | None = None,
+    buried_temperature: torch.Tensor | None = None,
+    buried_layer: torch.Tensor | None = None,
+    buried_cbiom: torch.Tensor | None = None,
+    buried_out: dict[str, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Port ``tsnosoi``/``hrt``/``hstep``/``rosr12`` for ``opt_stc=3``."""
 
@@ -1506,6 +1562,11 @@ def tsnosoi(
         zbot=tables.zbot,
         ssoil=ssoil,
         dt=dt,
+        buried_capacity=buried_capacity,
+        buried_temperature=buried_temperature,
+        buried_layer=buried_layer,
+        buried_cbiom=buried_cbiom,
+        buried_out=buried_out,
     )
 
 
@@ -1522,6 +1583,11 @@ def _tsnosoi_flat_impl(
     zbot: torch.Tensor,
     ssoil: torch.Tensor,
     dt: torch.Tensor | float,
+    buried_capacity: torch.Tensor | None = None,
+    buried_temperature: torch.Tensor | None = None,
+    buried_layer: torch.Tensor | None = None,
+    buried_cbiom: torch.Tensor | None = None,
+    buried_out: dict[str, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Flat tensor/literal ``tsnosoi`` kernel."""
 
@@ -1599,6 +1665,26 @@ def _tsnosoi_flat_impl(
     bi = torch.where(active, 1.0 + bi * dt_col, bi)
     ci = torch.where(active, ci * dt_col, ci)
 
+    if buried_capacity is not None:
+        if any(value is None for value in (buried_temperature, buried_layer, buried_cbiom, buried_out)):
+            raise ValueError("buried biomass requires its temperature, layer, cbiom and output")
+        # Eliminate the biomass unknown from the same backward-Euler heat solve.
+        # A half-cell Fourier resistance uses the native conductivity and depth;
+        # the contact area is Cburied/(cbiom*CWAT), not a fitted exchange coefficient.
+        row = buried_layer[:, None]
+        conductivity = df.gather(1, row).squeeze(1)
+        upper = torch.cat((torch.zeros_like(zsnso[:, :1]), zsnso[:, :-1]), 1)
+        thickness = torch.where(top, -zsnso, upper - zsnso).gather(1, row).squeeze(1)
+        conductance_dt = dt_tensor * conductivity
+        contact_denom = buried_cbiom * NOAHMP_CBIOM * .5 * thickness + conductance_dt
+        weight = torch.where(buried_capacity > 0., conductance_dt / torch.where(
+            contact_denom > 0., contact_denom, 1.), 0.)
+        coupled_capacity = buried_capacity * weight
+        receiver = layers[None, :] == row
+        ratio = torch.where(receiver, coupled_capacity[:, None] / denom_safe, 0.)
+        bi = bi + ratio
+        rhsts = rhsts + ratio * (buried_temperature[:, None] - stc)
+
     rhstsin = rhsts
     ciin = ci
     b0_safe = torch.where(torch.abs(bi[:, 0]) > 1.0e-30, bi[:, 0], 1.0)
@@ -1665,7 +1751,7 @@ def _tsnosoi_flat_impl(
     x1 = torch.where(1 >= ntop, c1 * x2 + r1, c1)
     x0 = c0 * x1 + r0
 
-    return _columns_to_matrix(
+    result = _columns_to_matrix(
         (
             torch.where(ntop == 0, stc[:, 0] + x0, stc[:, 0]),
             torch.where(1 >= ntop, stc[:, 1] + x1, stc[:, 1]),
@@ -1676,6 +1762,12 @@ def _tsnosoi_flat_impl(
             torch.where(6 >= ntop, stc[:, 6] + x6, stc[:, 6]),
         )
     )
+    if buried_capacity is not None:
+        receiver_temperature = result.gather(1, buried_layer[:, None]).squeeze(1)
+        next_temperature = buried_temperature + weight * (receiver_temperature - buried_temperature)
+        buried_out["temperature"] = next_temperature
+        buried_out["heat_to_snow_soil"] = coupled_capacity * (buried_temperature - receiver_temperature) / dt_tensor
+    return result
 
 
 def _soilwater_srt_opt_run1_inf1(
@@ -1770,6 +1862,100 @@ def _soilwater_rosr12_four_layer(
     return _columns_to_matrix((x0, x1, x2, x3))
 
 
+def _soilwater_advect_heat(
+    temperature: torch.Tensor,
+    liquid: torch.Tensor,
+    ice: torch.Tensor,
+    porosity: torch.Tensor,
+    csoil: torch.Tensor,
+    depth: torch.Tensor,
+    faces: torch.Tensor,
+    dt: torch.Tensor,
+    surface_heat: torch.Tensor,
+    *,
+    temperature_roundoff: torch.Tensor | None = None,
+    roundoff_out: dict[str, torch.Tensor] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Implicit donor-cell heat transport on the actual continuity fluxes.
+
+    Surface heat is the supplied water enthalpy relative to local entry water.
+    Other boundary water retains the entry layer temperature in this operator.
+    The increment form preserves an isothermal column exactly.
+    """
+    capacity = (liquid * NOAHMP_CWAT + ice * NOAHMP_SOIL_CICE
+        + (1.0 - porosity) * csoil + (porosity - liquid - ice) * NOAHMP_CPAIR) * depth
+    heat = (NOAHMP_CWAT - NOAHMP_CPAIR) * dt[:, None]
+    down = torch.clamp(faces, min=0.) * heat
+    up = -torch.clamp(faces, max=0.) * heat
+    zero = dt * 0.
+    ai = _columns_to_matrix((zero, -down[:, 0], -down[:, 1], -down[:, 2]))
+    ci = _columns_to_matrix((-up[:, 0], -up[:, 1], -up[:, 2], zero))
+    bi = capacity + _columns_to_matrix((down[:, 0], up[:, 0] + down[:, 1],
+        up[:, 1] + down[:, 2], up[:, 2]))
+    difference = temperature[:, 1:] - temperature[:, :3]
+    rhstt = _columns_to_matrix((up[:, 0] * difference[:, 0] + dt * surface_heat,
+        -down[:, 0] * difference[:, 0] + up[:, 1] * difference[:, 1],
+        -down[:, 1] * difference[:, 1] + up[:, 2] * difference[:, 2],
+        -down[:, 2] * difference[:, 2]))
+    increment = _soilwater_rosr12_four_layer(ai, bi, ci, rhstt)
+    increment = increment if temperature_roundoff is None else increment - temperature_roundoff
+    updated = temperature + increment
+    if roundoff_out is not None:
+        roundoff_out["temperature"] = (updated - temperature) - increment
+    return updated, capacity
+
+
+def _soilwater_receive_heat(
+    temperature: torch.Tensor,
+    capacity: torch.Tensor,
+    volume: torch.Tensor,
+    donor_temperature: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    transferred_capacity = (NOAHMP_CWAT - NOAHMP_CPAIR) * volume
+    next_capacity = capacity + transferred_capacity
+    return temperature + transferred_capacity * (donor_temperature - temperature) / next_capacity, next_capacity
+
+
+def _soilwater_limit_liquid_faces(liquid, trial, depth, faces, dt, precipitation, evaporation, roots):
+    """Limit the implicit liquid flux at its donor, before transporting heat.
+
+    A frozen total-water gradient can empty liquid without changing soil ice.
+    The three directed faces form an acyclic graph. Four topological passes
+    propagate each donor's actual supply, including upstream incoming water.
+    External sinks stay prescribed; an unfunded sink is an error, not a clip.
+    Unlimited columns retain the original implicit result and arithmetic.
+    """
+    limited = (trial < 0.).any(1)
+    zero = torch.zeros_like(dt[:, None])
+    down = torch.cat((torch.clamp_min(faces, 0.) * dt[:, None], zero), 1)
+    up = torch.cat((zero, -torch.clamp_max(faces, 0.) * dt[:, None]), 1)
+    external = -roots + torch.cat(((precipitation - evaporation)[:, None], zero.expand(-1, 3)), 1)
+    base = liquid * depth + dt[:, None] * external
+    actual_down, actual_up = torch.zeros_like(down), torch.zeros_like(up)
+    resolved = torch.zeros_like(liquid, dtype=torch.bool)
+    remaining = torch.zeros_like(liquid)
+    for _ in range(4):
+        ready_above = torch.cat((torch.ones_like(resolved[:, :1]), resolved[:, :3]), 1)
+        ready_below = torch.cat((resolved[:, 1:], torch.ones_like(resolved[:, :1])), 1)
+        incoming_down = torch.cat((zero, down[:, :3]), 1)
+        incoming_up = torch.cat((up[:, 1:], zero), 1)
+        ready = ~resolved & ((incoming_down == 0.) | ready_above) & ((incoming_up == 0.) | ready_below)
+        budget = base + torch.cat((zero, actual_down[:, :3]), 1) + torch.cat((actual_up[:, 1:], zero), 1)
+        torch_compat.assert_async((~(ready & limited[:, None]) | (torch.isfinite(budget) & (budget >= 0.))).all(),
+            "unfunded soil-water surface or root sink")
+        total = down + up
+        supply = torch.minimum(total, torch.clamp_min(budget, 0.))
+        take_down = torch.minimum(down, supply * (down / torch.where(total > 0., total, 1.)))
+        take_up = torch.minimum(up, supply - take_down)
+        actual_down = torch.where(ready, take_down, actual_down)
+        actual_up = torch.where(ready, take_up, actual_up)
+        remaining = torch.where(ready, (budget - take_down) - take_up, remaining)
+        resolved = resolved | ready
+    bounded_faces = (actual_down[:, :3] - actual_up[:, 1:]) / dt[:, None]
+    return (torch.where(limited[:, None], remaining / depth, trial),
+        torch.where(limited[:, None], bounded_faces, faces))
+
+
 def _soilwater_sstep_opt_run1(
     *,
     sh2o: torch.Tensor,
@@ -1782,7 +1968,18 @@ def _soilwater_sstep_opt_run1(
     ci: torch.Tensor,
     rhstt: torch.Tensor,
     dtfine: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    wcnd: torch.Tensor,
+    stc: torch.Tensor,
+    csoil: torch.Tensor,
+    pddum: torch.Tensor,
+    pddum_heat: torch.Tensor,
+    qseva: torch.Tensor,
+    etrani: torch.Tensor,
+    liquid_roundoff: torch.Tensor | None = None,
+    roundoff_out: dict[str, torch.Tensor] | None = None,
+    surface_phase_heat: torch.Tensor | None = None,
+    temperature_roundoff: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Vectorized ``sstep`` for four-layer ``opt_run=1`` soil water."""
 
     rhstt_scaled = rhstt * dtfine[:, None]
@@ -1790,24 +1987,50 @@ def _soilwater_sstep_opt_run1(
     bi_scaled = 1.0 + bi * dtfine[:, None]
     ci_scaled = ci * dtfine[:, None]
     delta = _soilwater_rosr12_four_layer(ai_scaled, bi_scaled, ci_scaled, rhstt_scaled)
-    sh2o_trial = sh2o + delta
+    # Retain low bits between this interval's substeps, not a budget residual.
+    increment = delta if liquid_roundoff is None else delta - liquid_roundoff
+    sh2o_trial = sh2o + increment
+    next_roundoff = (sh2o_trial - sh2o) - increment
+    projected = (sh2o_trial < 0.).any(1)
+    faces = (-ci[:, :3] * dzsnso_soil[:, :3]) * (
+        smc[:, :3] - smc[:, 1:] + delta[:, :3] - delta[:, 1:]) + wcnd[:, :3]
+    sh2o_trial, faces = _soilwater_limit_liquid_faces(sh2o, sh2o_trial, dzsnso_soil,
+        faces, dtfine, pddum, qseva, etrani)
+    # Water displaces air at local entry temperature; the donor difference uses CWAT.
+    surface_heat = NOAHMP_CWAT * (pddum_heat - pddum * (stc[:, 0] - NOAHMP_TFRZ))
+    if surface_phase_heat is not None:
+        surface_heat = surface_heat + surface_phase_heat
+    thermal_roundoff = {}
+    temperature, capacity = _soilwater_advect_heat(stc, sh2o_trial, sice, smcmax, csoil,
+        dzsnso_soil, faces, dtfine, surface_heat,
+        temperature_roundoff=temperature_roundoff, roundoff_out=thermal_roundoff)
+    t0, t1, t2, t3 = temperature.unbind(1)
+    c0, c1, c2, c3 = capacity.unbind(1)
+    water_capacity = NOAHMP_CWAT - NOAHMP_CPAIR
     h0, h1, h2, h3 = sh2o_trial[:, 0], sh2o_trial[:, 1], sh2o_trial[:, 2], sh2o_trial[:, 3]
+    projected = projected | (sh2o_trial > torch.clamp(smcmax - sice, min=1.e-4)).any(1)
 
     col3 = h3
     epore = torch.clamp(smcmax[:, 3] - sice[:, 3], min=1.0e-4)
     wplus = torch.clamp(col3 - epore, min=0.0) * dzsnso_soil[:, 3]
+    c3 = c3 - water_capacity * wplus
+    t2, c2 = _soilwater_receive_heat(t2, c2, wplus, t3)
     h3 = torch.minimum(epore, col3)
     h2 = h2 + wplus / dzsnso_soil[:, 2]
 
     col2 = h2
     epore = torch.clamp(smcmax[:, 2] - sice[:, 2], min=1.0e-4)
     wplus = torch.clamp(col2 - epore, min=0.0) * dzsnso_soil[:, 2]
+    c2 = c2 - water_capacity * wplus
+    t1, c1 = _soilwater_receive_heat(t1, c1, wplus, t2)
     h2 = torch.minimum(epore, col2)
     h1 = h1 + wplus / dzsnso_soil[:, 1]
 
     col1 = h1
     epore = torch.clamp(smcmax[:, 1] - sice[:, 1], min=1.0e-4)
     wplus = torch.clamp(col1 - epore, min=0.0) * dzsnso_soil[:, 1]
+    c1 = c1 - water_capacity * wplus
+    t0, c0 = _soilwater_receive_heat(t0, c0, wplus, t1)
     h1 = torch.minimum(epore, col1)
     h0 = h0 + wplus / dzsnso_soil[:, 0]
 
@@ -1817,6 +2040,9 @@ def _soilwater_sstep_opt_run1(
     h0 = torch.minimum(epore_top, col0)
 
     top_excess = wplus_top > 0.0
+    td1, cd1 = _soilwater_receive_heat(t1, c1, wplus_top, t0)
+    td2, cd2 = t2, c2
+    td3, cd3 = t3, c3
     d0 = h0
     d1 = h1 + wplus_top / dzsnso_soil[:, 1]
     d2 = h2
@@ -1825,12 +2051,14 @@ def _soilwater_sstep_opt_run1(
     col1_down = d1
     epore = torch.clamp(smcmax[:, 1] - sice[:, 1], min=1.0e-4)
     wplus_down = torch.clamp(col1_down - epore, min=0.0) * dzsnso_soil[:, 1]
+    td2, cd2 = _soilwater_receive_heat(td2, cd2, wplus_down, td1)
     d1 = torch.minimum(epore, col1_down)
     d2 = d2 + wplus_down / dzsnso_soil[:, 2]
 
     col2_down = d2
     epore = torch.clamp(smcmax[:, 2] - sice[:, 2], min=1.0e-4)
     wplus_down = torch.clamp(col2_down - epore, min=0.0) * dzsnso_soil[:, 2]
+    td3, cd3 = _soilwater_receive_heat(td3, cd3, wplus_down, td2)
     d2 = torch.minimum(epore, col2_down)
     d3 = d3 + wplus_down / dzsnso_soil[:, 3]
 
@@ -1844,8 +2072,52 @@ def _soilwater_sstep_opt_run1(
     sh2o_next = torch.where(top_excess[:, None], sh2o_down, sh2o_next)
     wplus = torch.where(top_excess, wplus_bottom, wplus_top)
     smc_next = sh2o_next + sice
-    _ = smc
-    return sh2o_next, smc_next, wplus
+    stc_up = _columns_to_matrix((t0, t1, t2, t3))
+    stc_down = _columns_to_matrix((t0, td1, td2, td3))
+    stc_next = torch.where(top_excess[:, None], stc_down, stc_up)
+    if roundoff_out is not None:
+        # Donor/saturation projections start a new accumulation at their bounded state.
+        roundoff_out["liquid"] = torch.where(projected[:, None], 0., next_roundoff)
+        roundoff_out["temperature"] = torch.where(stc_next == temperature,
+            thermal_roundoff["temperature"], 0.)
+    return sh2o_next, smc_next, wplus, stc_next
+
+
+def _groundwater_advect_heat(temperature, aquifer_temperature_offset, soil_capacity,
+                            aquifer_water, downward, upward, discharge):
+    """Implicit upwind heat on four soil nodes and one well-mixed water bucket.
+
+    All transfers are finite water masses, not rates. Pore air enters/leaves at
+    each soil node's entry temperature. Empty, isolated buckets keep their label.
+    The carried aquifer offset from freezing preserves small FP32 heat changes.
+    No rock storage, geothermal conduction or aquifer phase change is implied.
+    """
+    cw = NOAHMP_CWAT / NOAHMP_DENH2O
+    zero = torch.zeros_like(aquifer_water[:, None])
+    nodes = torch.cat((temperature - NOAHMP_TFRZ, aquifer_temperature_offset[:, None]), dim=1)
+    capacity = torch.cat((soil_capacity, (cw * aquifer_water)[:, None]), dim=1)
+    torch_compat.assert_async((torch.isfinite(capacity).all(1)
+        & (soil_capacity > 0.).all(1) & (aquifer_water >= 0.)).all(),
+        "invalid groundwater thermal storage")
+    incoming_above, incoming_below = torch.cat((zero, downward), 1), torch.cat((upward, zero), 1)
+    outgoing = torch.cat((downward, zero), 1) + torch.cat((zero, upward), 1) + discharge
+    lower, upper = -cw * incoming_above, -cw * incoming_below
+    diagonal = capacity + cw * outgoing
+    differences = nodes[:, 1:] - nodes[:, :-1]
+    rhs = cw * (torch.cat((upward * differences, zero), 1)
+        - torch.cat((zero, downward * differences), 1))
+    upper_factors, increments = [], []
+    for k in range(5):
+        pivot = diagonal[:, k] if k == 0 else diagonal[:, k] - lower[:, k] * upper_factors[-1]
+        pivot = torch.where(diagonal[:, k] > 0., pivot, 1.)
+        value = rhs[:, k] if k == 0 else rhs[:, k] - lower[:, k] * increments[-1]
+        upper_factors.append(upper[:, k] / pivot)
+        increments.append(value / pivot)
+    solved = [increments[-1]]
+    for k in range(3, -1, -1):
+        solved.append(increments[k] - upper_factors[k] * solved[-1])
+    updated = nodes + torch.column_stack(tuple(reversed(solved)))
+    return temperature + (updated[:, :4] - nodes[:, :4]), updated[:, 4]
 
 
 def _groundwater_opt_run1(
@@ -1863,7 +2135,12 @@ def _groundwater_opt_run1(
     zwt_initial: torch.Tensor,
     wa_initial: torch.Tensor,
     wt_initial: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    stc: torch.Tensor,
+    csoil: torch.Tensor,
+    aquifer_temperature_offset: torch.Tensor,
+    liquid_roundoff: torch.Tensor | None = None,
+    roundoff_out: dict[str, torch.Tensor] | None = None,
+) -> tuple[torch.Tensor, ...]:
     """Vectorized ``groundwater`` for ``opt_run=1``."""
 
     device = sh2o.device
@@ -1904,14 +2181,18 @@ def _groundwater_opt_run1(
     recharge_limit = torch.full_like(dt, 10.0) / dt
     qin = torch.clamp(qin, min=-recharge_limit, max=recharge_limit)
 
-    wt = wt_initial + (qin - qdis) * dt
     aquifer = iwt == 3
-    wa_deep = wa_initial + (qin - qdis) * dt
-    zwt_deep = (-ZSOIL_4L[3] + 25.0) - wa_deep / 1000.0 / 0.2
-    deep_bottom = mliq[:, 3] - qin * dt + torch.clamp(wa_deep - 5000.0, min=0.0)
-    wt = torch.where(aquifer, wa_deep, wt)
-    wa = torch.where(aquifer, torch.clamp(wa_deep, max=5000.0), wa_initial)
-
+    torch_compat.assert_async((torch.isfinite(wa_initial) & (wa_initial >= 0.)
+        & torch.isfinite(sh2o).all(1) & (sh2o >= 0.).all(1)).all(),
+        "invalid groundwater donor water")
+    # Limit actual donor transfers before either the water or heat update.
+    requested_recharge = qin * dt
+    recharge = torch.minimum(torch.clamp_min(requested_recharge, 0.), torch.clamp_min(mliq[:, 3] - .01, 0.))
+    recharge = recharge - torch.minimum(torch.clamp_min(-requested_recharge, 0.), wa_initial)
+    qin = torch.where(aquifer & (recharge != requested_recharge), recharge / dt, qin)
+    available = wa_initial + recharge
+    requested_discharge = qdis * dt
+    deep_discharge = torch.minimum(requested_discharge, available)
     next_layer = torch.clamp(iwt + 1, max=3)
     storage_below = torch.zeros_like(dt)
     wtsub = torch.zeros_like(dt)
@@ -1920,15 +2201,32 @@ def _groundwater_opt_run1(
             layer > iwt + 1, epore[:, layer] * dzmm[layer], 0.0,
         )
         wtsub = wtsub + hk[:, layer] * dzmm[layer]
-    storage_change = wt - 0.2 * 1000.0 * 25.0
-    storage_change = torch.where(iwt == 2, storage_change, storage_change - storage_below)
     next_depth = static_tensor(tuple(-z for z in ZSOIL_4L), device=device, dtype=dtype)[next_layer]
     next_porosity = torch.gather(epore, 1, next_layer[:, None]).squeeze(1)
+    if device.type == "mps":
+        active = (~aquifer & (wtsub > 0.))[:, None]
+        weights = torch.where(active, hk * dzmm, torch.zeros_like(hk)) / torch.where(
+            active, wtsub[:, None], torch.ones_like(wtsub[:, None]))
+        removal = torch.where(active, qdis[:, None] * dt[:, None], torch.zeros_like(weights)) * weights
+    else:
+        # Preserve the source's widened quotient and one rounding on CPU/CUDA.
+        removal = ((qdis[:, None] * dt[:, None] * hk * dzmm).double() / torch.clamp(wtsub[:, None], min=1.0e-300 if wtsub.dtype == torch.float64 else float(torch.finfo(wtsub.dtype).tiny)).double()).to(wtsub.dtype)
+    requested_removal = removal
+    removal = torch.minimum(removal, mliq)
+    shallow_discharge = ((removal[:, 0] + removal[:, 1]) + removal[:, 2]) + removal[:, 3]
+    qdis = torch.where(aquifer & (deep_discharge != requested_discharge), deep_discharge / dt, qdis)
+    qdis = torch.where(~aquifer & (removal != requested_removal).any(1), shallow_discharge / dt, qdis)
+    wt = wt_initial + (qin - qdis) * dt
+    wa_deep = available - deep_discharge
+    zwt_deep = (-ZSOIL_4L[3] + 25.0) - wa_deep / 1000.0 / 0.2
+    overflow = torch.clamp(wa_deep - 5000.0, min=0.0)
+    deep_bottom = mliq[:, 3] - recharge + overflow
+    wt = torch.where(aquifer, wa_deep, wt)
+    wa = torch.where(aquifer, torch.clamp(wa_deep, max=5000.0), wa_initial)
+    storage_change = wt - 0.2 * 1000.0 * 25.0
+    storage_change = torch.where(iwt == 2, storage_change, storage_change - storage_below)
     zwt_shallow = next_depth - storage_change / next_porosity / 1000.0
     zwt = torch.where(aquifer, zwt_deep, zwt_shallow)
-
-    # Float64 quotient rounded once (no-op in float64): float32 a/b**2 underflows at the floor in backward.
-    removal = ((qdis[:, None] * dt[:, None] * hk * dzmm).double() / torch.clamp(wtsub[:, None], min=1.0e-300 if wtsub.dtype == torch.float64 else float(torch.finfo(wtsub.dtype).tiny)).double()).to(wtsub.dtype)
     deep_mliq = torch.cat((mliq[:, :3], deep_bottom[:, None]), dim=1)
     mliq = torch.where(aquifer[:, None], deep_mliq, mliq - removal)
     zwt = torch.clamp(zwt, min=1.5)
@@ -1936,22 +2234,134 @@ def _groundwater_opt_run1(
     watmin = wa * 0.0 + 0.01
     mliq0, mliq1, mliq2, mliq3 = mliq[:, 0], mliq[:, 1], mliq[:, 2], mliq[:, 3]
     xs = torch.where(mliq0 < 0.0, watmin - mliq0, 0.0)
+    borrow0 = xs
     mliq0 = mliq0 + xs
     mliq1 = mliq1 - xs
     xs = torch.where(mliq1 < 0.0, watmin - mliq1, 0.0)
+    borrow1 = xs
     mliq1 = mliq1 + xs
     mliq2 = mliq2 - xs
     xs = torch.where(mliq2 < 0.0, watmin - mliq2, 0.0)
+    borrow2 = xs
     mliq2 = mliq2 + xs
     mliq3 = mliq3 - xs
     xs = torch.where(mliq3 < watmin, watmin - mliq3, 0.0)
+    xs = torch.minimum(xs, wa)
     mliq3 = mliq3 + xs
     wa = wa - xs
     wt = wt - xs
 
-    mliq = _columns_to_matrix((mliq0, mliq1, mliq2, mliq3))
-    sh2o_next = mliq / dzmm
-    return sh2o_next, qin, qdis, wa, wt, zwt, hk
+    zero = torch.zeros_like(dt)
+    downward = _columns_to_matrix((zero, zero, zero, torch.where(aquifer, torch.clamp_min(recharge, 0.), 0.)))
+    upward = _columns_to_matrix((borrow0, borrow1, borrow2,
+        torch.where(aquifer, torch.clamp_min(-recharge, 0.) + overflow, 0.) + xs))
+    discharge = torch.cat((torch.where(aquifer[:, None], 0., removal),
+        torch.where(aquifer, deep_discharge, 0.)[:, None]), 1)
+    # Update the original volume fraction; a mass round trip changes even zero-flow columns in FP32.
+    change = (upward - downward) - discharge[:, :4]
+    change = change - torch.cat((zero[:, None], upward[:, :3]), 1)
+    increment = change / dzmm
+    exhausted = (sh2o + increment) == 0.
+    if liquid_roundoff is not None:
+        # A donor projection ends the old accumulation; compensation cannot make water negative.
+        projected = exhausted | ((sh2o + increment) - liquid_roundoff < 0.)
+        increment = increment - torch.where(projected, 0., liquid_roundoff)
+    else:
+        projected = exhausted
+    sh2o_next = sh2o + increment
+    if roundoff_out is not None:
+        roundoff_out["liquid"] = torch.where(projected, 0., (sh2o_next - sh2o) - increment)
+    capacity = ((1.-smcmax)*csoil + sh2o_next*NOAHMP_CWAT + sice*NOAHMP_SOIL_CICE
+        + (smcmax-sh2o_next-sice)*NOAHMP_CPAIR) * (dzmm/1000.)
+    stc, aquifer_temperature_offset = _groundwater_advect_heat(
+        stc, aquifer_temperature_offset, capacity, wa, downward, upward, discharge)
+    return sh2o_next, qin, qdis, wa, wt, zwt, hk, stc, aquifer_temperature_offset
+
+
+def _soilwater_fund_root_withdrawal(liquid, depth, roots, evaporation, dt):
+    """Route prescribed transpiration through funded, rooted liquid donors.
+
+    Keep the stress-weighted allocation unless a donor empties. Root order
+    assigns only its unfunded part to other funded roots. Do not change total
+    transpiration or borrow soil ice; an unfunded column demand is an error.
+    """
+    zero = torch.zeros_like(dt[:, None])
+    reserved = torch.cat((evaporation[:, None] * dt[:, None], zero.expand(-1, 3)), 1)
+    capacity = torch.where(roots > 0., torch.clamp_min(liquid * depth - reserved, 0.), 0.)
+    requested = roots * dt[:, None]
+    funded = torch.minimum(requested, capacity)
+    missing = requested - funded
+    remaining = ((missing[:, 0] + missing[:, 1]) + missing[:, 2]) + missing[:, 3]
+    assigned = []
+    for k in range(4):
+        extra = torch.minimum(remaining, capacity[:, k] - funded[:, k])
+        assigned.append(funded[:, k] + extra)
+        remaining = remaining - extra
+    torch_compat.assert_async((torch.isfinite(remaining) & (remaining == 0.)).all(),
+        "transpiration exceeds rooted liquid water")
+    limited = (requested > capacity).any(1)
+    actual = _columns_to_matrix(tuple(assigned)) / dt[:, None]
+    return torch.where(limited[:, None], actual, roots)
+
+
+def _soilwater_top_ice_supply(sh2o, smc, sice, depth, infiltration, evaporation, qseva, dt, temperature,
+                              surface_phase_heat):
+    """Top-layer ice supplies the soil evaporation of a fine step that the layer's liquid cannot.
+
+    Where the top layer's liquid and infiltration cannot supply this fine step's soil evaporation (the liquid
+    limiter's own top-layer budget is negative), that layer's ice supplies all of it, at most all the ice: the
+    evaporation leaves no liquid to round below zero. The fusion heat is drawn from the soil through this step's
+    heat solve, and the vapour leaves with the ice's enthalpy. Other columns keep their arithmetic. Returns the
+    liquid evaporation, smc, sice, the drawn fusion heat (J/m2), the step's surface phase heat and its
+    evaporation heat (J/m2).
+    """
+    short = (sh2o[:, 0] * depth[:, 0] + dt * (infiltration - evaporation)) < 0.
+    ice_depth = sice[:, 0] * depth[:, 0]
+    demand = evaporation * dt
+    covers = ice_depth > demand
+    from_ice = torch.where(short, torch.where(covers, demand, ice_depth), 0.)
+    liquid = torch.where(short, torch.where(covers, 0., evaporation - ice_depth / dt), evaporation)
+    top_ice = torch.where(short, torch.where(covers, sice[:, 0] - demand / depth[:, 0], 0.), sice[:, 0])
+    smc = _columns_to_matrix((torch.where(short, sh2o[:, 0] + top_ice, smc[:, 0]), smc[:, 1], smc[:, 2], smc[:, 3]))
+    sice = _columns_to_matrix((top_ice, sice[:, 1], sice[:, 2], sice[:, 3]))
+    fusion = from_ice * NOAHMP_DENH2O * FUSION_HEAT
+    phase_heat = torch.where(short, -(fusion / dt), 0.)
+    step_phase_heat = phase_heat if surface_phase_heat is None else surface_phase_heat + phase_heat
+    heat = torch.where(short, liquid, qseva) * NOAHMP_CWAT * (temperature - NOAHMP_TFRZ) * dt
+    ice_heat = from_ice * (NOAHMP_SOIL_CICE * (temperature - NOAHMP_TFRZ) - NOAHMP_DENH2O * FUSION_HEAT)
+    return liquid, smc, sice, fusion, step_phase_heat, torch.where(short, heat + ice_heat, heat)
+
+
+def _soilwater_root_ice_melt(sh2o, smc, sice, stc, depth, roots, evaporation, dt, step, porosity, csoil):
+    """Rooted ice melts in place where the column's rooted liquid cannot fund this fine step's transpiration.
+
+    The root request comes from the canopy energy solve; Noah-MP's minimum root weight asks it of frozen layers
+    too. Where the rooted liquid of a column cannot fund its fine-step request, each rooted layer that cannot
+    fund its own request melts ice in place, up to its request for the whole step (a margin no rounding of the
+    fine step can undo), and at least one representable step of its ice (the liquid gains what the ice lost). The fusion heat comes from the layer's own enthalpy, at constant enthalpy: no flux or
+    ledger changes, and the roots then take liquid as usual. Other columns keep their arithmetic.
+    """
+    zero = torch.zeros_like(dt[:, None])
+    reserved = torch.cat((evaporation[:, None] * dt[:, None], zero.expand(-1, 3)), 1)
+    capacity = torch.where(roots > 0., torch.clamp_min(sh2o * depth - reserved, 0.), 0.)
+    requested = roots * dt[:, None]
+    total_capacity = ((capacity[:, 0] + capacity[:, 1]) + capacity[:, 2]) + capacity[:, 3]
+    total_request = ((requested[:, 0] + requested[:, 1]) + requested[:, 2]) + requested[:, 3]
+    short = (total_request > total_capacity)[:, None] & (requested > capacity)
+    ice_depth = sice * depth
+    melt = torch.where(short, torch.minimum(roots * step[:, None], ice_depth), 0.)
+    melted = melt > 0.
+    # The ice falls by at least one representable step, and the liquid gains exactly what the ice lost.
+    ice = torch.where(melted, torch.where(melt >= ice_depth, 0.,
+        sice - torch.maximum(melt / depth, 2.0 * torch.finfo(sice.dtype).eps * sice)), sice)
+    delta = sice - ice
+    liquid = torch.where(melted, sh2o + delta, sh2o)
+    before = (sh2o * NOAHMP_CWAT + sice * NOAHMP_SOIL_CICE + (1.0 - porosity) * csoil
+              + (porosity - sh2o - sice) * NOAHMP_CPAIR) * depth
+    after = (liquid * NOAHMP_CWAT + ice * NOAHMP_SOIL_CICE + (1.0 - porosity) * csoil
+             + (porosity - liquid - ice) * NOAHMP_CPAIR) * depth
+    temperature = NOAHMP_TFRZ + (before * (stc - NOAHMP_TFRZ) - NOAHMP_DENH2O * FUSION_HEAT * (delta * depth)) / after
+    return (liquid, torch.where(melted, liquid + ice, smc), ice, torch.where(melted, temperature, stc))
 
 
 def _soilwater_opt_run1_inf1_flat_impl(
@@ -1969,14 +2379,22 @@ def _soilwater_opt_run1_inf1_flat_impl(
     smc: torch.Tensor,
     sh2o: torch.Tensor,
     qinsur: torch.Tensor,
+    qinsur_heat: torch.Tensor,
     qseva: torch.Tensor,
     etrani: torch.Tensor,
     dt: torch.Tensor,
+    stc: torch.Tensor,
+    csoil: torch.Tensor,
+    root_receiver_temperature: torch.Tensor,
     zwt: torch.Tensor,
     wa: torch.Tensor,
     wt: torch.Tensor,
+    aquifer_temperature_offset: torch.Tensor,
     iteration_count: int = 6,
     sice_initial: torch.Tensor | None = None,
+    surface_phase_heat: torch.Tensor | None = None,
+    liquid_roundoff_initial: torch.Tensor | None = None,
+    roundoff_out: dict[str, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, ...]:
     """Port ``soilwater`` + ``groundwater`` for four soil layers, ``opt_inf=1`` and ``opt_run=1``.
 
@@ -1984,12 +2402,17 @@ def _soilwater_opt_run1_inf1_flat_impl(
     """
 
     dt_tensor = dt
+    if liquid_roundoff_initial is not None:
+        torch_compat.assert_async((torch.isfinite(liquid_roundoff_initial)
+            & (liquid_roundoff_initial.abs() <= torch.finfo(sh2o.dtype).eps * sh2o.abs())).all(),
+            "invalid soil liquid roundoff")
     sice = _positive_soil_ice(smc - sh2o) if sice_initial is None else sice_initial
     epore = torch.clamp(smcmax - sice, min=1.0e-4)
     # soilwater accumulates rsat layer by layer (k = 1..nsoil). torch.sum adds in another,
     # vector-width dependent order on CPU, and a compiled sum adds in this order.
     excess = torch.clamp(sh2o - epore, min=0.0) * dzsnso_soil
     rsat = ((excess[:, 0] + excess[:, 1]) + excess[:, 2]) + excess[:, 3]
+    projected_initial = (sh2o > epore).any(1)
     sh2o = torch.minimum(epore, sh2o)
 
     fice = torch.clamp(sice / smcmax, max=1.0)
@@ -2004,14 +2427,37 @@ def _soilwater_opt_run1_inf1_flat_impl(
     positive_input = qinsur > 0.0
     runsrf = torch.where(positive_input, qinsur * ((1.0 - fcr[:, 0]) * fsat + fcr[:, 0]), 0.0)
     pddum = torch.where(positive_input, qinsur - runsrf, 0.0)
-    niter = torch.where(pddum * dt_tensor > dzsnso_soil[:, 0] * smcmax[:, 0], 6.0, 3.0)
+    pddum_heat = torch.where(positive_input,
+        qinsur_heat - qinsur_heat * ((1.0 - fcr[:, 0]) * fsat + fcr[:, 0]), 0.0)
+    niter = torch.where(pddum * dt_tensor > dzsnso_soil[:, 0] * smcmax[:, 0],
+        torch.full_like(dt_tensor, 6.), torch.full_like(dt_tensor, 3.))
     dtfine = dt_tensor / niter
 
     qdrain_save = dt_tensor * 0.0
     runsrf_save = dt_tensor * 0.0
     wcnd_last = smc * 0.0
+    root_sensible_heat = dt_tensor * 0.
+    soil_evaporation_heat = dt_tensor * 0.
+    liquid_roundoff = (torch.zeros_like(sh2o) if liquid_roundoff_initial is None else
+        torch.where(projected_initial[:, None], 0., liquid_roundoff_initial))
+    # Do not discard sub-ULP Kelvin increments at every hydrological fine step.
+    temperature_roundoff = torch.zeros_like(stc)
+    ice_fusion_heat = dt_tensor * 0.
     for iteration in range(iteration_count):
         active = iteration < niter
+        active_evaporation = torch.where(active, qseva, 0.)
+        active_evaporation, smc, sice, fusion, step_phase_heat, evaporation_heat = _soilwater_top_ice_supply(
+            sh2o, smc, sice, dzsnso_soil, pddum, active_evaporation, qseva, dtfine, stc[:, 0], surface_phase_heat)
+        ice_fusion_heat = ice_fusion_heat + fusion
+        sh2o, smc, sice, stc = _soilwater_root_ice_melt(sh2o, smc, sice, stc, dzsnso_soil,
+            torch.where(active[:, None], etrani, 0.), active_evaporation, dtfine, dt_tensor, smcmax, csoil)
+        active_roots = _soilwater_fund_root_withdrawal(sh2o, dzsnso_soil,
+            torch.where(active[:, None], etrani, 0.), active_evaporation, dtfine)
+        soil_evaporation_heat = soil_evaporation_heat + torch.where(active, evaporation_heat, 0.)
+        root_heat = active_roots * (stc - root_receiver_temperature[:, None])
+        root_heat = NOAHMP_CWAT * (((root_heat[:, 0] + root_heat[:, 1])
+            + root_heat[:, 2]) + root_heat[:, 3]) * dtfine
+        root_sensible_heat = root_sensible_heat + torch.where(active, root_heat, 0.)
         rhstt, ai, bi, ci, qdrain, wcnd = _soilwater_srt_opt_run1_inf1(
             sh2o=sh2o,
             smc=smc,
@@ -2022,10 +2468,11 @@ def _soilwater_opt_run1_inf1_flat_impl(
             dwsat=dwsat,
             fcr=fcr,
             pddum=pddum,
-            qseva=qseva,
-            etrani=etrani,
+            qseva=active_evaporation,
+            etrani=active_roots,
         )
-        sh2o_next, smc_next, wplus = _soilwater_sstep_opt_run1(
+        substep_roundoff = {}
+        sh2o_next, smc_next, wplus, stc_next = _soilwater_sstep_opt_run1(
             sh2o=sh2o,
             smc=smc,
             sice=sice,
@@ -2036,9 +2483,23 @@ def _soilwater_opt_run1_inf1_flat_impl(
             ci=ci,
             rhstt=rhstt,
             dtfine=dtfine,
+            wcnd=wcnd,
+            stc=stc,
+            csoil=csoil,
+            pddum=pddum,
+            pddum_heat=pddum_heat,
+            qseva=active_evaporation,
+            etrani=active_roots,
+            liquid_roundoff=liquid_roundoff,
+            roundoff_out=substep_roundoff,
+            surface_phase_heat=step_phase_heat,
+            temperature_roundoff=temperature_roundoff,
         )
+        liquid_roundoff = torch.where(active[:, None], substep_roundoff["liquid"], liquid_roundoff)
+        temperature_roundoff = torch.where(active[:, None], substep_roundoff["temperature"], temperature_roundoff)
         sh2o = torch.where(active[:, None], sh2o_next, sh2o)
         smc = torch.where(active[:, None], smc_next, smc)
+        stc = torch.where(active[:, None], stc_next, stc)
         wcnd_last = torch.where(active[:, None], wcnd, wcnd_last)
         rsat = rsat + torch.where(active, wplus, 0.0)
         qdrain_save = qdrain_save + torch.where(active, qdrain, 0.0)
@@ -2047,7 +2508,7 @@ def _soilwater_opt_run1_inf1_flat_impl(
     qdrain = qdrain_save / niter
     runsrf_mm = runsrf_save / niter * 1000.0 + rsat * 1000.0 / dt_tensor
     _ = qdrain * 1000.0
-    sh2o, qin, qdis, wa, wt, zwt, _hk = _groundwater_opt_run1(
+    sh2o, qin, qdis, wa, wt, zwt, _hk, stc, aquifer_temperature_offset = _groundwater_opt_run1(
         sh2o=sh2o,
         sice=sice,
         smcmax=smcmax,
@@ -2061,6 +2522,11 @@ def _soilwater_opt_run1_inf1_flat_impl(
         zwt_initial=zwt,
         wa_initial=wa,
         wt_initial=wt,
+        stc=stc,
+        csoil=csoil,
+        aquifer_temperature_offset=aquifer_temperature_offset,
+        liquid_roundoff=liquid_roundoff,
+        roundoff_out=roundoff_out,
     )
     smc = sh2o + sice
     return (
@@ -2075,6 +2541,11 @@ def _soilwater_opt_run1_inf1_flat_impl(
         zwt,
         wcnd_last,
         fcrmax,
+        stc,
+        root_sensible_heat,
+        soil_evaporation_heat,
+        aquifer_temperature_offset,
+        ice_fusion_heat,
     )
 
 
@@ -2083,9 +2554,14 @@ def soilwater_opt_run1_inf1(
     tables: LandEnergyTables,
     *,
     qinsur: torch.Tensor,
+    qinsur_heat: torch.Tensor,
     qseva: torch.Tensor,
     etrani: torch.Tensor,
     dt: torch.Tensor | float,
+    stc_initial: torch.Tensor,
+    root_receiver_temperature: torch.Tensor,
+    thin_snow_water_equiv: torch.Tensor,
+    aquifer_temperature_offset: torch.Tensor,
     zwt_initial: torch.Tensor | float = 2.0,
     wa_initial: torch.Tensor | float = 4900.0,
     wt_initial: torch.Tensor | float = 500.0,
@@ -2094,6 +2570,8 @@ def soilwater_opt_run1_inf1(
     dzsnso_soil_initial: torch.Tensor | None = None,
     iteration_count: int = 6,
     sice_initial: torch.Tensor | None = None,
+    surface_phase_heat: torch.Tensor | None = None,
+    liquid_roundoff_initial: torch.Tensor | None = None,
 ) -> SoilWaterOptRun1Result:
     """Port ``soilwater`` + ``groundwater`` for ``opt_run=1``."""
 
@@ -2105,7 +2583,13 @@ def soilwater_opt_run1_inf1(
     dzsnso_soil = torch.abs(state.dzsnso[:, 3:7]) if dzsnso_soil_initial is None else torch.abs(dzsnso_soil_initial)
     smc = state.soil_moisture_vol if smc_initial is None else smc_initial
     sh2o = state.soil_liquid_vol if sh2o_initial is None else sh2o_initial
-    result = _soilwater_opt_run1_inf1_flat_impl(vegtype=state.vegtype, smcmax=_state_cached_tensor(state, "smcmax_by_column", lambda: soil_parameter_by_column(tables, "smcmax", soil_layers, state.vegtype)), psisat=_state_cached_tensor(state, "psisat_by_column", lambda: tables.psisat[soil_layers]), bexp=_state_cached_tensor(state, "bexp_by_column", lambda: tables.bexp[soil_layers]), dksat=_state_cached_tensor(state, "dksat_by_column", lambda: tables.dksat[soil_layers]), dwsat=_state_cached_tensor(state, "dwsat_by_column", lambda: tables.dwsat[soil_layers]), fsatmx=tables.fsatmx, isurban=tables.isurban, timean=tables.timean, dzsnso_soil=dzsnso_soil, smc=smc, sh2o=sh2o, qinsur=qinsur, qseva=qseva, etrani=etrani, dt=dt_tensor, zwt=zwt, wa=wa, wt=wt, iteration_count=int(iteration_count), sice_initial=sice_initial)
+    csoil = _state_cached_tensor(state, "csoil_by_column", lambda: soil_parameter_by_column(tables, "csoil", None, state.vegtype)[:, None])
+    porosity = _state_cached_tensor(state, "smcmax_by_column", lambda: soil_parameter_by_column(tables, "smcmax", soil_layers, state.vegtype))
+    # Express the shared node's fixed snow capacity in the existing solid-capacity input.
+    extra = thin_snow_water_equiv * (NOAHMP_CICE / NOAHMP_DENICE) / ((1. - porosity[:, 0]) * dzsnso_soil[:, 0])
+    csoil = csoil + torch.column_stack((extra, extra * 0., extra * 0., extra * 0.))
+    roundoff_out = {}
+    result = _soilwater_opt_run1_inf1_flat_impl(vegtype=state.vegtype, smcmax=_state_cached_tensor(state, "smcmax_by_column", lambda: soil_parameter_by_column(tables, "smcmax", soil_layers, state.vegtype)), psisat=_state_cached_tensor(state, "psisat_by_column", lambda: tables.psisat[soil_layers]), bexp=_state_cached_tensor(state, "bexp_by_column", lambda: tables.bexp[soil_layers]), dksat=_state_cached_tensor(state, "dksat_by_column", lambda: tables.dksat[soil_layers]), dwsat=_state_cached_tensor(state, "dwsat_by_column", lambda: tables.dwsat[soil_layers]), fsatmx=tables.fsatmx, isurban=tables.isurban, timean=tables.timean, dzsnso_soil=dzsnso_soil, smc=smc, sh2o=sh2o, qinsur=qinsur, qinsur_heat=qinsur_heat, qseva=qseva, etrani=etrani, dt=dt_tensor, stc=stc_initial, csoil=csoil, root_receiver_temperature=root_receiver_temperature, zwt=zwt, wa=wa, wt=wt, aquifer_temperature_offset=aquifer_temperature_offset, iteration_count=int(iteration_count), sice_initial=sice_initial, surface_phase_heat=surface_phase_heat, liquid_roundoff_initial=liquid_roundoff_initial, roundoff_out=roundoff_out)
     return SoilWaterOptRun1Result(
         sh2o=result[0],
         smc=result[1],
@@ -2118,6 +2602,12 @@ def soilwater_opt_run1_inf1(
         zwt=result[8],
         wcnd=result[9],
         fcrmax=result[10],
+        stc=result[11],
+        root_sensible_heat=result[12],
+        soil_evaporation_heat=result[13],
+        aquifer_temperature_offset=result[14],
+        liquid_roundoff=roundoff_out["liquid"],
+        ice_fusion_heat=result[15],
     )
 
 
@@ -2349,6 +2839,65 @@ def _vege_flux_update_state(**kwargs: torch.Tensor) -> tuple[torch.Tensor, ...]:
     return _vege_flux_update_state_impl(**kwargs)
 
 
+def _canopy_latent_heat_solve(
+    heat, heat_slope, estv, destv, caw, cew, ctw, cgw, eair, estg, scale, cap,
+):
+    """Solve the linearized heat and vapour node with finite canopy water.
+
+    Stomata do not supply negative root uptake. Wet leaves can collect dew.
+    Each active set solves both equations, rather than clipping a solved flux.
+    """
+    environment = eair * caw + estg * cgw
+    cond = caw + cew + ctw + cgw
+    aea = environment / cond
+    bea = (cew + ctw) / cond
+    deficit = estv - (aea + bea * estv)
+    evap = scale * cew * deficit
+    transp = scale * ctw * deficit
+    evap_slope = (1.0 - bea) * cew * scale
+    transp_slope = (1.0 - bea) * ctw * scale
+    delta = (heat - evap - transp) / (heat_slope + (evap_slope + transp_slope) * destv)
+    free_evap = evap + evap_slope * destv * delta
+    free_transp = transp + transp_slope * destv * delta
+    free_eah = aea + bea * (estv + destv * delta)
+
+    dew_cond = caw + cew + cgw
+    dew_a = environment / dew_cond
+    dew_b = cew / dew_cond
+    dew_evap = scale * cew * (estv - (dew_a + dew_b * estv))
+    dew_slope = (1.0 - dew_b) * cew * scale
+    dew_delta = (heat - dew_evap) / (heat_slope + dew_slope * destv)
+    dew_evap = dew_evap + dew_slope * destv * dew_delta
+    dew_eah = dew_a + dew_b * (estv + destv * dew_delta)
+
+    limited_cond = caw + ctw + cgw
+    safe_scale = torch.where(scale > 0.0, scale, 1.0)
+    limited_a = (environment + cap / safe_scale) / limited_cond
+    limited_b = ctw / limited_cond
+    limited_transp = scale * ctw * (estv - (limited_a + limited_b * estv))
+    limited_slope = (1.0 - limited_b) * ctw * scale
+    limited_delta = (heat - cap - limited_transp) / (heat_slope + limited_slope * destv)
+    limited_transp = limited_transp + limited_slope * destv * limited_delta
+    limited_eah = limited_a + limited_b * (estv + destv * limited_delta)
+
+    dew = estv + destv * delta < free_eah
+    limited = free_evap > cap
+    dtv = torch.where(dew, dew_delta, torch.where(limited, limited_delta, delta))
+    evc = torch.where(dew, dew_evap, torch.where(limited, cap, free_evap))
+    tr = torch.where(dew, torch.zeros_like(free_transp), torch.where(limited, limited_transp, free_transp))
+    eah = torch.where(dew, dew_eah, torch.where(limited, limited_eah, free_eah))
+    return dtv, evc, tr, eah
+
+
+def _below_canopy_stability(tah, hg, rhoair, friction_velocity, zpd, z0mg, hcan):
+    """Evaluate z/L directly, including exact neutral buoyancy at zero ground heat."""
+    torch_compat.assert_async((friction_velocity > 0.).all(), "invalid below-canopy friction velocity")
+    buoyancy = NOAHMP_VKC * (torch.full_like(tah, NOAHMP_GRAV) / tah) * hg / (rhoair * NOAHMP_CPAIR)
+    inverse_length = -buoyancy / _pow3(friction_velocity)
+    return (torch.clamp((zpd-z0mg)*inverse_length, max=1.0),
+            torch.clamp((hcan-zpd)*inverse_length, max=1.0))
+
+
 def _vege_flux_iteration_physics_impl(
     *,
     after_first: bool,
@@ -2414,6 +2963,7 @@ def _vege_flux_iteration_physics_impl(
     psnsun: torch.Tensor,
     psnsha: torch.Tensor,
     tv: torch.Tensor,
+    tv_entry: torch.Tensor,
     tg: torch.Tensor,
     eah: torch.Tensor,
     estg: torch.Tensor,
@@ -2423,11 +2973,7 @@ def _vege_flux_iteration_physics_impl(
     rahc = torch.maximum(one, 1.0 / (ch_new * ur))
     rawc = rahc
     if after_first:
-        tmp1 = NOAHMP_VKC * (torch.full_like(tah, NOAHMP_GRAV) / tah) * hg / (rhoair * NOAHMP_CPAIR)
-        tmp1 = torch.where(torch.abs(tmp1) <= MPE, MPE, tmp1)
-        molg = -_pow3(fv_new) / tmp1
-        rag_mozg = torch.clamp((zpd - z0mg) / molg, max=1.0)
-        mozgh = torch.clamp((hcan - zpd) / molg, max=1.0)
+        rag_mozg, mozgh = _below_canopy_stability(tah, hg, rhoair, fv_new, zpd, z0mg, hcan)
     else:
         rag_mozg = zero
         mozgh = zero
@@ -2463,7 +3009,10 @@ def _vege_flux_iteration_physics_impl(
     tmp2 = torch.exp(-cwpc * (z0h_static + zpd) / hcan)
     tmprah2 = hcan * torch.exp(cwpc) / cwpc * (tmp1 - tmp2)
     kh = torch.clamp(NOAHMP_VKC * fv_new * (hcan - zpd) / torch.clamp(rag_fhgh, min=0.1), min=MPE)
-    rag_rahg = tmprah2 / kh
+    # Floored at the routine's own division guard (mpe), as kh is; upstream does not floor it. Where z0h+zpd is at
+    # or near z0hg the two exponentials above cancel (exactly in float32 at 1e-6 m roughness), tmprah2 is 0 and
+    # 1/rahg is inf.
+    rag_rahg = torch.clamp(tmprah2 / kh, min=MPE)
     rag_rawg = rag_rahg
     tmprb = cwpc * 50.0 / (1.0 - torch.exp(-cwpc / 2.0))
     rag_rb = torch.clamp(tmprb * torch.sqrt(dleaf / uc), min=5.0, max=50.0)
@@ -2513,38 +3062,31 @@ def _vege_flux_iteration_physics_impl(
     caw = 1.0 / rawc
     cew_cap_liq = canliq * latheav / dt_tensor / torch.clamp(evpot, min=MPE)
     cew_cap_ice = canice * latheav / dt_tensor / torch.clamp(evpot, min=MPE)
-    cew_cap = _mask_blend(tv > NOAHMP_TFRZ, cew_cap_liq, cew_cap_ice)
+    liquid_exchange = latheav == NOAHMP_HVAP
+    cew_cap = _mask_blend(liquid_exchange, cew_cap_liq, cew_cap_ice)
     cew_wet = torch.minimum(fwet, cew_cap) * vaie / rag_rb
     cew_dry = fwet * vaie / rag_rb
     cew = torch.where((evpot > 0.0) & (fwet > 0.0), cew_wet, cew_dry)
     ctw = (1.0 - fwet) * (laisune / (rag_rb + rssun_work) + laishae / (rag_rb + rssha_work))
     cgw = 1.0 / (rag_rawg + rsurf)
-    cond_w = caw + cew + ctw + cgw
-    aea = (eair * caw + estg * cgw) / cond_w
-    bea = (cew + ctw) / cond_w
-    cev_canopy = (1.0 - bea) * cew * rhoair * NOAHMP_CPAIR / gammav
-    ctr = (1.0 - bea) * ctw * rhoair * NOAHMP_CPAIR / gammav
-
     tah_new = ata + bta * tv
-    eah_new = aea + bea * estv
     tv_pow4 = _pow4(tv)
     tv_pow3 = _pow3(tv)
     irc_new = fveg * (air + cir * tv_pow4)
     shc_new = fveg * rhoair * NOAHMP_CPAIR * cvh * (tv - tah_new)
-    evc_new = fveg * rhoair * NOAHMP_CPAIR * cew * (estv - eah_new) / gammav
-    tr_new = fveg * rhoair * NOAHMP_CPAIR * ctw * (estv - eah_new) / gammav
-    evc_cap = _mask_blend(tv > NOAHMP_TFRZ, canliq * latheav / dt_tensor, canice * latheav / dt_tensor)
-    evc_new = torch.minimum(evc_cap, evc_new)
-    hcv = fveg * (cbiom * vaie * NOAHMP_CWAT + canliq * NOAHMP_CWAT / NOAHMP_DENH2O + canice * NOAHMP_CICE / NOAHMP_DENICE)
-    balance_v = sav - irc_new - shc_new - evc_new - tr_new + pahv
-    jac_v = fveg * (4.0 * cir * tv_pow3 + csh_canopy + (cev_canopy + ctr) * destv) + hcv / dt_tensor
-    dtv = balance_v / jac_v
+    evc_cap = _mask_blend(liquid_exchange, canliq * latheav / dt_tensor, canice * latheav / dt_tensor)
+    hcv = fveg * cbiom * vaie * NOAHMP_CBIOM + canliq * NOAHMP_CWAT / NOAHMP_DENH2O + canice * NOAHMP_CICE / NOAHMP_DENICE
+    stored_heat = hcv * (tv - tv_entry) / dt_tensor
+    heat = sav - irc_new - shc_new + pahv - stored_heat
+    heat_slope = fveg * (4.0 * cir * tv_pow3 + csh_canopy) + hcv / dt_tensor
+    scale = fveg * rhoair * NOAHMP_CPAIR / gammav
+    dtv, evc_new, tr_new, eah_new = _canopy_latent_heat_solve(
+        heat, heat_slope, estv, destv, caw, cew, ctw, cgw, eair, estg, scale, evc_cap,
+    )
     irc_new = irc_new + fveg * 4.0 * cir * tv_pow3 * dtv
     shc_new = shc_new + fveg * csh_canopy * dtv
-    evc_new = evc_new + fveg * cev_canopy * destv * dtv
-    tr_new = tr_new + fveg * ctr * destv * dtv
-    canhs_new = dtv * hcv / dt_tensor
     tv_new = tv + dtv
+    canhs_new = (tv_new - tv_entry) * hcv / dt_tensor
     tah_new = ata + bta * tv_new
     h_new = rhoair * NOAHMP_CPAIR * (tah_new - sfctmp) / rahc
     hg_new = rhoair * NOAHMP_CPAIR * (tg - tah_new) / rag_rahg
@@ -2888,7 +3430,7 @@ def _vege_flux_setup(
         "rssha": rssha, "rssun": rssun, "rsurf": rsurf, "sag": sag, "sav": sav,
         "sfctmp": sfctmp, "shc": shc, "shdfac": shdfac, "shg": shg,
         "snowh": snowh, "tah": tah, "tg": tg, "thsfc_loc": thsfc_loc, "top_df": top_df, "top_dz": top_dz,
-        "top_stc": top_stc, "topt": topt, "tr": tr, "tv": tv, "u1": u1, "uc": uc, "ur": ur,
+        "top_stc": top_stc, "topt": topt, "tr": tr, "tv": tv, "tv_entry": tv, "u1": u1, "uc": uc, "ur": ur,
         "use_sfcdif4": use_sfcdif4, "v1": v1, "vaie": vaie, "z0h": z0h,
         "z0h_static": z0h_static, "z0hg": z0hg, "z0hg_static": z0hg_static, "z0m": z0m, "z0mg": z0mg,
         "zero": zero, "zlvl": zlvl, "zpd": zpd,
@@ -3078,6 +3620,7 @@ def _vege_flux_iteration(
         psnsun=psnsun,
         psnsha=psnsha,
         tv=tv,
+        tv_entry=env["tv_entry"],
         tg=tg,
         eah=eah,
         estg=estg,
@@ -3297,6 +3840,41 @@ def _vege_flux_opt_sfc3_flat_impl(**kwargs: Any) -> tuple[torch.Tensor, ...]:
     return _vege_flux_finish(_vege_flux_iterations(_vege_flux_setup(**kwargs)))
 
 
+def _stable_similarity_parameter(
+    rb: torch.Tensor, z1: torch.Tensor, z0m: torch.Tensor, z0h: torch.Tensor, maximum: torch.Tensor,
+) -> torch.Tensor:
+    """Invert the existing stable MOST curves without changing iteration count at z/L=0.25."""
+    z1i = 1.0 / z1
+    fm_neu = torch.log((z0m + z1) * torch.reciprocal(z0m))
+    fh_neu = torch.log((z0h + z1) * torch.reciprocal(z0h))
+    stable_rb = torch.clamp(rb, min=0.0)
+    zeta = torch.minimum(stable_rb * fm_neu * fm_neu / fh_neu, maximum)
+    ten = torch.full_like(rb, 10.0)
+    for _ in range(8):
+        inverse_length = zeta * z1i
+        root = torch.sqrt(1.0 + 20.0 * zeta)
+        root_m = torch.sqrt(1.0 + 20.0 * (z0m * inverse_length))
+        root_h = torch.sqrt(1.0 + 20.0 * (z0h * inverse_length))
+        psi_m = root_m - root + torch.log((1.0 + root) / (1.0 + root_m))
+        psi_h = root_h - root + torch.log((1.0 + root) / (1.0 + root_h))
+        fm = fm_neu - psi_m
+        fh = fh_neu - psi_h
+        dfm = ten / (1.0 + root) - ten * z0m * z1i / (1.0 + root_m)
+        dfh = ten / (1.0 + root) - ten * z0h * z1i / (1.0 + root_h)
+        predicted_rb = zeta * fh / (fm * fm)
+        slope = (fh + zeta * dfh) / (fm * fm) - 2.0 * zeta * fh * dfm / (fm * fm * fm)
+        zeta = torch.minimum(torch.clamp(zeta - (predicted_rb - stable_rb) / slope, min=0.0), maximum)
+    return zeta
+
+
+def _unstable_similarity_functions(zeta: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Paulson's integrated unstable curves, without the old -0.5 approximation switch."""
+    root = torch.sqrt(torch.sqrt(1.0-16.0*zeta))
+    heat_log = torch.log((1.0+root*root)*0.5)
+    momentum = 2.0*torch.log((1.0+root)*0.5)+heat_log-2.0*torch.atan((root-1.0)/(root+1.0))
+    return momentum, 2.0*heat_log
+
+
 def _gfs_stability_impl(
     *,
     z1: torch.Tensor,
@@ -3324,9 +3902,8 @@ def _gfs_stability_impl(
     zolmax = torch.full_like(xkzo, xkrefsqr) / torch.sqrt(xkzo)
 
     dtv = thv1 - tvs
-    adtv = torch.clamp(torch.abs(dtv), min=0.001)
-    dtv = torch.sign(dtv) * adtv
-    dtv = torch.where(dtv == 0.0, adtv, dtv)
+    # The neutral limit is finite. A signed minimum contrast creates a missing
+    # exchange interval and prevents a canopy root near neutral buoyancy.
     grav = gravity if isinstance(gravity, torch.Tensor) else float(gravity)
     if thsfc_loc:
         rb = torch.clamp(2.0 * grav * dtv * z1 / ((thv1 + tvs) * wind * wind), min=-5000.0)
@@ -3343,22 +3920,7 @@ def _gfs_stability_impl(
     hlinf = torch.minimum(torch.clamp(hlinf, min=zolmin), zolmax)
 
     stable = dtv >= 0.0
-    hlinf_st = torch.clamp(hlinf, min=0.0)
-    hl1 = hlinf_st
-    high_stable = hlinf_st > 0.25
-    tem1 = hlinf_st * z1i
-    hl0inf = z0max * tem1
-    hltinf = ztmax * tem1
-    aa = torch.sqrt(1.0 + alpha4 * hlinf_st)
-    aa0 = torch.sqrt(1.0 + alpha4 * hl0inf)
-    bb = aa
-    bb0 = torch.sqrt(1.0 + alpha4 * hltinf)
-    pm = aa0 - aa + torch.log((aa + 1.0) / (aa0 + 1.0))
-    ph = bb0 - bb + torch.log((bb + 1.0) / (bb0 + 1.0))
-    fms = fm_neu - pm
-    fhs = fh_neu - ph
-    hl1_iter = torch.minimum(fms * fms * rb / fhs, zolmax)
-    hl1 = torch.where(high_stable, hl1_iter, hl1)
+    hl1 = _stable_similarity_parameter(rb, z1, z0max, ztmax, zolmax)
     tem1 = hl1 * z1i
     hl0 = z0max * tem1
     hlt = ztmax * tem1
@@ -3379,36 +3941,9 @@ def _gfs_stability_impl(
     olinf = z1 / hlinf_un
     tem1 = 50.0 * z0max
     hlinf_un = torch.where(torch.abs(olinf) <= tem1, torch.clamp(-z1 / tem1, min=zolmin), hlinf_un)
-    mild = hlinf_un >= -0.5
-    hl1_mild = hlinf_un
-    pm_mild = (-3.975 + 12.32 * hl1_mild) * hl1_mild / (1.0 + (-7.755 + 6.041 * hl1_mild) * hl1_mild)
-    ph_mild = (-7.941 + 24.75 * hl1_mild) * hl1_mild / (1.0 + (-8.705 + 7.899 * hl1_mild) * hl1_mild)
-    hl110_mild = hl1_mild * 10.0 * z1i
-    pm10_mild = (-3.975 + 12.32 * hl110_mild) * hl110_mild / (1.0 + (-7.755 + 6.041 * hl110_mild) * hl110_mild)
-    hl12_mild = (hl1_mild + hl1_mild) * z1i
-    ph2_mild = (-7.941 + 24.75 * hl12_mild) * hl12_mild / (1.0 + (-8.705 + 7.899 * hl12_mild) * hl12_mild)
-
-    hl1_strong = torch.clamp(-hlinf_un, min=1.0e-12)
-    tem1 = 1.0 / torch.sqrt(hl1_strong)
-    pm_strong = torch.log(hl1_strong) + 2.0 * torch.sqrt(tem1) - 0.8776
-    ph_strong = torch.log(hl1_strong) + 0.5 * tem1 + 1.386
-    hl110_strong = torch.clamp(hl1_strong * 10.0 * z1i, min=1.0e-12)
-    pm10_strong = (
-        torch.log(hl110_strong)
-        + torch.full_like(hl110_strong, 2.0) / torch.sqrt(torch.sqrt(hl110_strong))
-        - 0.8776
-    )
-    hl12_strong = torch.clamp((hl1_strong + hl1_strong) * z1i, min=1.0e-12)
-    ph2_strong = (
-        torch.log(hl12_strong)
-        + torch.full_like(hl12_strong, 0.5) / torch.sqrt(hl12_strong)
-        + 1.386
-    )
-
-    pm_un = torch.where(mild, pm_mild, pm_strong)
-    ph_un = torch.where(mild, ph_mild, ph_strong)
-    pm10_un = torch.where(mild, pm10_mild, pm10_strong)
-    ph2_un = torch.where(mild, ph2_mild, ph2_strong)
+    pm_un, ph_un = _unstable_similarity_functions(hlinf_un)
+    pm10_un, _ = _unstable_similarity_functions(hlinf_un*10.0*z1i)
+    _, ph2_un = _unstable_similarity_functions((hlinf_un+hlinf_un)*z1i)
 
     pm = torch.where(stable, pm_st, pm_un)
     ph = torch.where(stable, ph_st, ph_un)
@@ -4262,9 +4797,14 @@ def soilwater_opt_run1_inf1(
     tables: LandEnergyTables,
     *,
     qinsur: torch.Tensor,
+    qinsur_heat: torch.Tensor,
     qseva: torch.Tensor,
     etrani: torch.Tensor,
     dt: torch.Tensor | float,
+    stc_initial: torch.Tensor,
+    root_receiver_temperature: torch.Tensor,
+    thin_snow_water_equiv: torch.Tensor,
+    aquifer_temperature_offset: torch.Tensor,
     zwt_initial: torch.Tensor | float = 2.0,
     wa_initial: torch.Tensor | float = 4900.0,
     wt_initial: torch.Tensor | float = 500.0,
@@ -4273,14 +4813,21 @@ def soilwater_opt_run1_inf1(
     dzsnso_soil_initial: torch.Tensor | None = None,
     iteration_count: int = 6,
     sice_initial: torch.Tensor | None = None,
+    surface_phase_heat: torch.Tensor | None = None,
+    liquid_roundoff_initial: torch.Tensor | None = None,
 ) -> SoilWaterOptRun1Result:
     return _soilwater_opt_run1_inf1_impl(
         state,
         tables,
         qinsur=qinsur,
+        qinsur_heat=qinsur_heat,
         qseva=qseva,
         etrani=etrani,
         dt=dt,
+        stc_initial=stc_initial,
+        root_receiver_temperature=root_receiver_temperature,
+        thin_snow_water_equiv=thin_snow_water_equiv,
+        aquifer_temperature_offset=aquifer_temperature_offset,
         zwt_initial=zwt_initial,
         wa_initial=wa_initial,
         wt_initial=wt_initial,
@@ -4289,6 +4836,8 @@ def soilwater_opt_run1_inf1(
         dzsnso_soil_initial=dzsnso_soil_initial,
         iteration_count=iteration_count,
         sice_initial=sice_initial,
+        surface_phase_heat=surface_phase_heat,
+        liquid_roundoff_initial=liquid_roundoff_initial,
     )
 
 

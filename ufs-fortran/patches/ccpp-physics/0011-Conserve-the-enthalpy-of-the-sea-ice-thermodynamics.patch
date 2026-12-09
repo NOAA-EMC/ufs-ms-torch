@@ -1,0 +1,653 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Xiaoxu Tian <ianicweather@gmail.com>
+Date: Wed, 9 Dec 2026 10:11:20 -0500
+Subject: [PATCH] Conserve the enthalpy of the sea-ice thermodynamics
+
+sfc_sice now keeps the heat of the ice, the snow and the water it exchanges:
+
+- Melt and flooding: take the melt heat from the layer that donates the ice
+  (melt_ice_donor), conserve the enthalpy of flooded snow and the ice
+  flotation, and round the physical ice volume once instead of summing
+  updated half-layers.
+- Vapour: supply sublimation from the actual solid donors, snow first and
+  then the upper and lower ice, with their enthalpy (ice_vapor_donor), and
+  align the thermal boundary with the vapour exchange that is published.
+- Advance the sea ice once per atmospheric interval, not once per surface
+  iteration (ccpp_loop_counter).
+- Longwave: solve the surface emission from one thermal inventory with the
+  nonlinear emission, and hand the solved upward and downward longwave and
+  their response (RRTMGP_lw_flux_profile..., surface_longwave...) to the
+  atmospheric heating; on a fractional grid use the ice fraction
+  (frac_grid, landfrac).
+- Avoid repeated reference-temperature heat terms that lose precision.
+---
+ physics/SFC_Models/SeaIce/CICE/sfc_sice.f    | 332 +++++++++++++++----
+ physics/SFC_Models/SeaIce/CICE/sfc_sice.meta |  86 +++++
+ 2 files changed, 362 insertions(+), 56 deletions(-)
+
+diff --git a/physics/SFC_Models/SeaIce/CICE/sfc_sice.f b/physics/SFC_Models/SeaIce/CICE/sfc_sice.f
+index e5f2dea..2e1bfa5 100644
+--- a/physics/SFC_Models/SeaIce/CICE/sfc_sice.f
++++ b/physics/SFC_Models/SeaIce/CICE/sfc_sice.f
+@@ -39,11 +39,12 @@
+      &       t0c, rd, ps, t1, q1, delt,                                 &
+      &       sfcemis, dlwflx, sfcnsw, sfcdsw, srflag,                   &
+      &       cm, ch, prsl1, prslki, prsik1, prslk1, wind,               &
+-     &       flag_iter, use_lake_model, lprnt, ipr, thsfc_loc,          &
++     &       flag_iter, use_lake_model, lprnt, ipr, thsfc_loc, iter,    &
+      &       hice, fice, tice, weasd, tsfc_wat, tprcp, tiice, ep,       & !  ---  input/outputs:
+      &       snwdph, qss_i, qss_w, snowmt, gflux, cmm, chh,             &
+      &       evapi, evapw, hflxi, hflxw, islmsk,                        &
+-     &       errmsg, errflg
++     &       frac_grid, landfrac, tsfcl, emis_lnd, emis_wat, tsflw,
++     &       lwup, lwdn, lwjup, lwjdn, errmsg, errflg
+      &     )
+ 
+ ! ===================================================================== !
+@@ -148,9 +149,14 @@
+       real(kind=kind_phys), parameter :: qmin  = 1.0e-8_kind_phys
+ 
+ !  ---  inputs:
+-      integer, intent(in) :: im, kice, ipr
++      integer, intent(in) :: im, kice, ipr, iter
+       logical, intent(in) :: lprnt
+       logical, intent(in) :: thsfc_loc
++      logical, intent(in) :: frac_grid
++      real(kind=kind_phys), intent(in) :: landfrac(:), tsfcl(:),
++     &       emis_lnd(:), emis_wat(:), tsflw(:)
++      real(kind=kind_phys), intent(in) :: lwup(:,:), lwdn(:,:),
++     &       lwjup(:,:), lwjdn(:,:)
+ 
+       real (kind=kind_phys), intent(in) :: sbc, hvap, tgice, cp, eps,   &
+      &       epsm1, grav, rvrdm1, t0c, rd
+@@ -184,7 +190,10 @@
+      &       sneti, hfd, hfi,                                           &
+ !    &       hflxi, hflxw, sneti, snetw, qssi, qssw, hfd, hfi, hfw,     &
+      &       focn, snof,                                   rch, rho,    &
+-     &       snowd, theta1
++     &       snowd, theta1, vapor_mass, vapor_heat
++      real(kind=kind_phys) :: accepted, fl, fi, fw, el, ew, ei,
++     &       tl, ti, tw, emitted, emissivity, ratio, scale, reflect,
++     &       denominator, down, feedback(im)
+ 
+       real (kind=kind_phys) :: t12, t14, tem, stsice(im,kice)
+      &,                        q0, qs1, qssi, qssw
+@@ -194,7 +203,7 @@
+ 
+       integer :: i, k
+ 
+-      logical :: flag(im)
++      logical :: flag(im), surface_converged(im)
+ !
+ !===> ...  begin here
+ !
+@@ -205,6 +214,8 @@
+       ! Initialize CCPP error handling variables
+       errmsg = ''
+       errflg = 0
++!     NSST can iterate; sea ice advances once per atmospheric interval.
++      if (iter /= 1) return
+ !
+ !> - Set flag for sea-ice.
+ 
+@@ -307,20 +318,61 @@
+ 
+           t12 = tice(i) * tice(i)
+           t14 = t12 * t12
++          fl = zero
++          if (frac_grid) fl = landfrac(i)
++          fi = (one-fl)*fice(i)
++          fw = one-fl-fi
++          el = one
++          tl = 260.0_kind_phys
++          if (fl > zero) then
++            el = emis_lnd(i)
++            tl = tsfcl(i)
++          endif
++          ei = sfcemis(i)
++          ew = emis_wat(i)
++          tl = tl*tl
++          ti = tice(i)*tice(i)
++          tw = tgice*tgice
++          emissivity = fl*el + fi*ei + fw*ew
++          emitted = fl*el*sbc*tl*tl + fi*ei*sbc*ti*ti
++     &            + fw*ew*sbc*tw*tw
++          ratio = t1(i)/tsflw(i)
++          ratio = ratio*ratio
++          scale = ratio*ratio
++          if (lwjup(i,1) <= zero) then
++            errmsg = 'Invalid held LW surface response'
++            errflg = 1
++            return
++          endif
++          reflect = lwjdn(i,1)/lwjup(i,1)
++          denominator = one-(one-emissivity)*reflect
++          if (reflect < zero .or. reflect >= one .or.
++     &        denominator <= zero) then
++            errmsg = 'Invalid held LW surface response'
++            errflg = 1
++            return
++          endif
++          down = (scale*(lwdn(i,1)-reflect*lwup(i,1))
++     &         + reflect*emitted)/denominator
++          feedback(i) = ei*fi*(reflect/denominator)
+ 
+ !> - Calculate net non-solar and upir heat flux @ ice surface \a hfi.
+ 
+           if(thsfc_loc) then ! Use local potential temperature
+-            hfi(i) = -dlwflx(i) + sfcemis(i)*sbc*t14 + evapi(i)         &
++            hfi(i) = -sfcemis(i)*down + sfcemis(i)*sbc*t14 + evapi(i)
+      &             + rch(i)*(tice(i) - theta1(i))
+           else ! Use potential temperature referenced to 1000 hPa
+-            hfi(i) = -dlwflx(i) + sfcemis(i)*sbc*t14 + evapi(i)         &
++            hfi(i) = -sfcemis(i)*down + sfcemis(i)*sbc*t14 + evapi(i)
+      &             + rch(i)*(tice(i)/prsik1(i) - theta1(i))
+           endif
+ 
+ !> - Calculate heat flux derivative at surface \a hfd.
+-          hfd(i) = 4.0_kind_phys*sfcemis(i)*sbc*tice(i)*t12             &
+-     &           + (one + elocp*eps*hvap*qs1/(rd*t12)) * rch(i)
++!         Vapor is explicit and shared with PBL, not an implicit sink.
++          tem = rch(i)
++          if (.not. thsfc_loc) tem = rch(i)/prsik1(i)
++          hfd(i) = 4.0_kind_phys*sfcemis(i)*sbc*(one-feedback(i))
++     &           * tice(i)*t12
++     &           + tem
+ 
+           t12 = tgice * tgice
+           t14 = t12 * t12
+@@ -344,6 +396,14 @@
+             snowd(i) = hice(i) + hice(i)
+ !           print *,'fix: decrease snow depth to:',snowd(i)
+           endif
++!         Publish only vapor mass that actual solid donors can supply.
++          accepted = min(evapi(i), ((917.0_kind_phys*hice(i)
++     &             + 1000.0_kind_phys*snowd(i))/delt)*hvap)
++          hfi(i) = hfi(i) + (accepted - evapi(i))
++          evapi(i) = accepted
++          vapor_mass(i) = (accepted/hvap)*delt
++          vapor_heat(i) = -cp*(461.5_kind_phys/rd)
++     &       *(t1(i) - 273.16_kind_phys)*vapor_mass(i)
+         endif
+       enddo
+ 
+@@ -353,7 +413,16 @@
+      &     ( im, kice, fice, flag, hfi, hfd, sneti, focn, delt,         !
+      &       lprnt, ipr,
+ !  ---  outputs:                                                        !
+-     &       snowd, hice, stsice, tice, snof, snowmt, gflux )           !
++     &       snowd, hice, stsice, tice, snof, snowmt, gflux,
++     &       vapor_mass=vapor_mass, vapor_heat=vapor_heat,
++     &       surface_emissivity=sfcemis,
++     &       surface_feedback=feedback,
++     &       surface_converged=surface_converged )
++      if (.not. all(surface_converged)) then
++        errmsg = 'Sea-ice LW surface balance did not converge'
++        errflg = 1
++        return
++      endif
+ 
+       do i = 1, im
+         if (flag(i)) then
+@@ -465,7 +534,8 @@
+ !  ---  input/outputs:
+      &       snowd, hice, stsice, tice, snof,                           &
+ !  ---  outputs:
+-     &       snowmt, gflux                                              &
++     &       snowmt, gflux, ocean_melt_heat, vapor_mass, vapor_heat,
++     &       surface_emissivity, surface_converged, surface_feedback
+      &     )
+ 
+ !**************************************************************************
+@@ -564,18 +634,35 @@
+ !  ---  outputs:
+       real (kind=kind_phys), dimension(im), intent(out) :: snowmt,      &
+      &       gflux
++      real (kind=kind_phys), dimension(im), optional, intent(out) ::    &
++     &       ocean_melt_heat
++      real (kind=kind_phys), dimension(im), optional, intent(in) ::
++     &       vapor_mass, vapor_heat, surface_emissivity,
++     &       surface_feedback
++      logical, dimension(im), optional, intent(out) ::
++     &       surface_converged
+ 
+ !  ---  locals:
+ 
+       real (kind=kind_phys) :: dt2, dt4, dt6, h1, h2, dh, wrk, wrk1,    &
+      &                         dt2i, hdi, hsni, ai, bi, a1, b1, a10, b10&
+      &,                        c1, ip, k12, k32, tsf, f1, tmelt, bmelt
+-
+-      integer :: i
++      real (kind=kind_phys) :: upper_cost, lower_cost, top, bottom,     &
++     &                        snow_initial, ocean_heat, excess,           &
++     &                        melt_cost, vapor_ocean_heat
++      real (kind=kind_phys) :: volume_vapor_loss, volume_top1,
++     &       volume_top2, volume_bottom1, volume_bottom2
++
++      real (kind=kind_phys) :: ref, ref2, trial, trial2, radiation,
++     &                       derivative, heat_slope, boundary, residual
++      logical :: melting
++      integer :: i, iteration, iterations
+ !
+ !===> ...  begin here
+ !
+       dt2  = delt + delt
++      if (present(ocean_melt_heat)) ocean_melt_heat = zero
++      if (present(surface_converged)) surface_converged = .true.
+       dt4  = dt2  + dt2
+       dt6  = dt2  + dt4
+       dt2i = one  / dt2
+@@ -583,18 +670,27 @@
+       do i = 1, im
+         if (flag(i)) then
+           snowd(i) = snowd(i) * dwds
+-          hdi      = (dsdw*snowd(i) + didw*hice(i))
+-
+-          if (hice(i) < hdi) then
+-            snowd(i) = snowd(i) + hice(i) - hdi
+-            hsni     = (hdi - hice(i)) * dsdi
+-            hice (i) = hice(i) + hsni
+-          endif
+-
+           snof(i)     = snof(i) * dwds
+-          tice(i)     = tice(i) - t0c                  ! convert from K to C
+-          stsice(i,1) = min(stsice(i,1)-t0c, tfi0)     ! degc
+-          stsice(i,2) = min(stsice(i,2)-t0c, tfi0)     ! degc
++          ref = tice(i)
++          ref2 = ref*ref
++          radiation = zero
++          derivative = zero
++          iterations = 1
++          if (present(surface_emissivity)) then
++            radiation = surface_emissivity(i)*5.670400e-8_kind_phys
++            derivative = 4.0_kind_phys*surface_emissivity(i)
++     &                 *5.670400e-8_kind_phys
++            if (present(surface_feedback)) then
++              radiation = radiation*(one-surface_feedback(i))
++              derivative = derivative*(one-surface_feedback(i))
++            endif
++            iterations = 5
++          endif
++          heat_slope = hfd(i) - derivative*ref*ref2
++          trial = ref
++          tice(i) = ice_celsius(tice(i))
++          stsice(i,1) = min(ice_celsius(stsice(i,1)), tfi0)
++          stsice(i,2) = min(ice_celsius(stsice(i,2)), tfi0)
+ 
+           ip = i0 * sneti(i)         ! ip +v (in winton ip=-i0*sneti as sol -v)
+           if (snowd(i) > zero) then
+@@ -604,12 +700,10 @@
+             tsf = tfi
+             ip  = i0 * sneti(i)      ! ip +v here (in winton ip=-i0*sneti)
+           endif
+-          tice(i) = min(tice(i), tsf)
++!         Keep the flux reference; constrain only the solved temperature.
+ 
+ !> - Ice temperature calculation.
+ 
+-          bi   = hfd(i)
+-          ai   = hfi(i) - sneti(i) + ip - tice(i)*bi  ! +v sol input here
+ !>  - Calculate the effective conductive coupling of the snow-ice layer
+ !! between the surface and the upper layer ice temperature \f$h_i/4\f$
+ !! beneath the snow-ice interface (see \a eq.(5) in Winton (2000) \cite winton_2000).
+@@ -625,6 +719,13 @@
+      &           * dt2i - ip                                            &
+      &           - k32*(dt4*k32*tfw + dici*hice(i)*stsice(i,2)) * wrk
+ 
++!         Reuse the initial layers; only the LW linearization changes.
++          do iteration = 1, iterations
++          trial2 = trial*trial
++          bi = hfd(i) + derivative*(trial*trial2 - ref*ref2)
++          boundary = hfi(i) + heat_slope*(trial - ref)
++     &             + radiation*(trial2*trial2 - ref2*ref2)
++          ai = boundary - sneti(i) + ip - ice_celsius(trial)*bi
+           wrk1  = k12 / (k12 + bi)
+           a1    = a10 + bi * wrk1
+           b1    = b10 + ai * wrk1
+@@ -642,7 +743,8 @@
+ !! \a eq.(21) using the coefficients given by \a eqs. (19),(20), and (18). An energy flux
+ !! \a eq.(22) is applied toward surface melting thereby balancing the surface
+ !! energy budget.
+-          if (tice(i) > tsf) then
++          melting = tice(i) > tsf
++          if (melting) then
+             a1 = a10 + k12
+             b1 = b10 - k12*tsf
+             stsice(i,1) = -(sqrt(b1*b1-4.0_kind_phys*a1*c1) + b1)       &
+@@ -651,8 +753,17 @@
+             tmelt   = (k12*(stsice(i,1)-tsf) - (ai+bi*tsf)) * delt
+           else
+             tmelt    =zero
+-            snowd(i) = snowd(i) + snof(i)*delt
+           endif
++          trial = ice_kelvin(tice(i))
++          enddo
++          trial2 = trial*trial
++          boundary = hfi(i) + heat_slope*(trial - ref)
++     &             + radiation*(trial2*trial2 - ref2*ref2)
++          residual = boundary - sneti(i) + ip + tmelt/delt
++     &             - k12*(stsice(i,1) - tice(i))
++          if (present(surface_converged)) surface_converged(i) =
++     &       abs(residual) <= 0.01_kind_phys
++          if (.not. melting) snowd(i) = snowd(i) + snof(i)*delt
+ !>  - Calculate the new lower ice temperature following \a eq.(15)
+ !! in Winton (2000) \cite winton_2000.
+           stsice(i,2) = (dt2*k32*(stsice(i,1) + tfw + tfw)              &
+@@ -668,36 +779,64 @@
+ 
+           h1 = 0.5_kind_phys * hice(i)
+           h2 = 0.5_kind_phys * hice(i)
++          vapor_ocean_heat = zero
++          volume_vapor_loss = zero
++          if (present(vapor_mass) .and. present(vapor_heat)) then
++            volume_vapor_loss = max(vapor_mass(i)-ds*snowd(i),zero)/di
++            call ice_vapor_donor(h1,h2,snowd(i),stsice(i,1),
++     &        stsice(i,2),vapor_mass(i),vapor_heat(i),
++     &        vapor_ocean_heat)
++          endif
+ 
+ !>  - Calculate the top layer thickness.
+ 
+-          if (tmelt <= snowd(i)*dsli) then
+-            snowmt(i) = tmelt / dsli
+-            snowd (i) = snowd(i) - snowmt(i)
+-          else
+-            snowmt(i) = snowd(i)
+-            h1 = max(zero, h1 - (tmelt - snowd(i)*dsli)                 &
+-     &         / (di * (ci - li/stsice(i,1)) * (tfi - stsice(i,1))))
+-            snowd(i) = zero
+-          endif
+-
+ !  --- ...  and bottom
+ !>  - When the energy for bottem melting \f$M_b\f$ is negative (i.e., freezing
+ !! is happening),calculate the bottom layer thickness \f$h_2\f$ and the new
+ !! lower layer temperature (see \a eqs.(24)-(26)).
++          dh = zero
+           if (bmelt < zero) then
+             dh = -bmelt / (dili + dici*(tfi - tfw))
+             stsice(i,2) = (h2*stsice(i,2) + dh*tfw) / (h2 + dh)
+-            h2 = h2 + dh
+-          else
+-            h2 = h2 - bmelt / (dili + dici*(tfi - stsice(i,2)))
+           endif
+-          h2 = max(h2, zero)
++          h2 = h2 + dh
++          upper_cost = di*(ci - li/stsice(i,1))*(tfi - stsice(i,1))
++          lower_cost = dili + dici*(tfi - stsice(i,2))
++          snow_initial = snowd(i)
++!         Winton Eq27-34: exhausted donors pass actual melt heat onward.
++          top = tmelt
++          call melt_ice_donor(snowd(i), top, dsli)
++          call melt_ice_donor(h1, top, upper_cost, volume_top1)
++          call melt_ice_donor(h2, top, lower_cost, volume_top2)
++          bottom = max(bmelt, zero)
++          call melt_ice_donor(h2, bottom, lower_cost, volume_bottom1)
++          call melt_ice_donor(h1, bottom, upper_cost, volume_bottom2)
++          call melt_ice_donor(snowd(i), bottom, dsli)
++          ocean_heat = top + bottom + vapor_ocean_heat
++          snowmt(i) = snow_initial - snowd(i)
+ 
+ !>  - If ice remains, even up 2 layers, else, pass negative energy back in snow.
+ !! Calculate the new upper layer temperature (see \a eq.(38)).
+ 
+-          hice(i) = h1 + h2
++!         Apply actual volume sources once, not rounded half-layer sums.
++          hice(i) = max(hice(i) + (dh-volume_vapor_loss-volume_top1
++     &       -volume_top2-volume_bottom1-volume_bottom2),zero)
++          if (h1+h2 <= zero) hice(i) = zero
++
++!         Winton Eq35-39: flood snow after melt, conserving donor heat.
++          hdi = dsdw*snowd(i) + didw*hice(i)
++          hsni = max(hdi - hice(i), zero)
++          if (hsni > zero) then
++            snowd(i) = snowd(i) - hsni*(di/ds)
++            f1 = h1/(h1 + hsni)
++            wrk = f1*(stsice(i,1) + li*tfi/(ci*stsice(i,1)))
++     &          + (one - f1)*tfi
++            stsice(i,1) = (wrk - sqrt(wrk*wrk
++     &          - 4.0_kind_phys*tfi*li/ci))*0.5_kind_phys
++          endif
++          h1 = h1 + hsni
++          hice(i) = hice(i) + hsni
++          upper_cost = di*(ci - li/stsice(i,1))*(tfi - stsice(i,1))
+ 
+           if (hice(i) > zero) then
+             if (h1 > 0.5_kind_phys*hice(i)) then
+@@ -706,7 +845,10 @@
+      &                    + (one - f1)*stsice(i,2)
+ 
+               if (stsice(i,2) > tfi) then
+-                hice(i) = hice(i) - h2*ci*(stsice(i,2) - tfi)/ (li*delt)
++                excess = 0.5_kind_phys*hice(i)*dici*(stsice(i,2)-tfi)
++                melt_cost = 0.5_kind_phys*(upper_cost + dili)
++                call melt_ice_donor(hice(i), excess, melt_cost)
++                ocean_heat = ocean_heat + excess
+                 stsice(i,2) = tfi
+               endif
+             else
+@@ -717,32 +859,110 @@
+      &                    - 4.0_kind_phys*tfi*li/ci)) * 0.5_kind_phys
+             endif
+ 
+-            k12      = ki4*ks / (ks*hice(i) + ki4*snowd(i))
+-            gflux(i) = k12 * (stsice(i,1) - tice(i))
++            if (hice(i) > zero) then
++              k12      = ki4*ks / (ks*hice(i) + ki4*snowd(i))
++              gflux(i) = k12 * (stsice(i,1) - tice(i))
++            else
++              gflux(i) = zero
++              stsice(i,1) = tfw
++              stsice(i,2) = tfw
++            endif
+           else
+-            snowd(i) = snowd(i) + (h1*(ci*(stsice(i,1) - tfi)           &
+-     &               - li*(one - tfi/stsice(i,1)))                      &
+-     &               + h2*(ci*(stsice(i,2) - tfi) - li)) / li
+-
+-            hice(i)     = max(zero, snowd(i)*dsdi)
+-            snowd(i)    = zero
++!           Retain unconsumed snow rather than invent cold ice.
+             stsice(i,1) = tfw
+             stsice(i,2) = tfw
+             gflux(i)    = zero
+           endif   ! end if_hice_block
+ 
+           gflux(i)    = fice(i) * gflux(i)
++          if (present(ocean_melt_heat)) ocean_melt_heat(i) = ocean_heat
+           snowmt(i)   = snowmt(i) * dsdw
+           snowd(i)    = snowd(i) * dsdw
+-          tice(i)     = tice(i) + t0c
+-          stsice(i,1) = stsice(i,1) + t0c
+-          stsice(i,2) = stsice(i,2) + t0c
++          tice(i)     = ice_kelvin(tice(i))
++          stsice(i,1) = ice_kelvin(stsice(i,1))
++          stsice(i,2) = ice_kelvin(stsice(i,2))
+         endif   ! end if_flag_block
+       enddo   ! end do_i_loop
+ 
+       return
+ !...................................
+       end subroutine ice3lay
++
++      pure function ice_celsius(kelvin) result(celsius)
++      real(kind_phys), intent(in) :: kelvin
++      real(kind_phys) :: celsius, small, large, back, remainder, low
++      small = kelvin-273.0_kind_phys
++      large = small-0.15_kind_phys
++      back = large-small
++      remainder = (small-(large-back))-(0.15_kind_phys+back)
++      low = 0.0_kind_phys
++      if (precision(kelvin) < 10) low = 5.960464477539063e-9_kind_phys
++      celsius = large+(remainder+low)
++      end function ice_celsius
++
++      pure function ice_kelvin(celsius) result(kelvin)
++      real(kind_phys), intent(in) :: celsius
++      real(kind_phys) :: kelvin, large, remainder
++      large = celsius+273.0_kind_phys
++      remainder = celsius-(large-273.0_kind_phys)
++      kelvin = large+(remainder+0.15_kind_phys)
++      end function ice_kelvin
++
++      subroutine ice_vapor_donor(h1,h2,snow,t1,t2,mass,heat,ocean)
++      real(kind_phys), intent(inout) :: h1,h2,snow,t1,t2
++      real(kind_phys), intent(in) :: mass,heat
++      real(kind_phys), intent(out) :: ocean
++      real(kind_phys), parameter :: ds=330.0_kind_phys
++      real(kind_phys), parameter :: di=917.0_kind_phys
++      real(kind_phys), parameter :: ci=2054.0_kind_phys
++      real(kind_phys), parameter :: li=334000.0_kind_phys
++      real(kind_phys), parameter :: tfi=-0.054_kind_phys
++      real(kind_phys), parameter :: zero=0.0_kind_phys
++      real(kind_phys) :: sm,sub,sl,ul,ll,dep,e1,e2,q,inc,mixed,brine,den
++      sm = ds*snow
++      sub = max(mass,zero)
++      sl = min(sm,sub)
++      ul = min(di*h1,sub - sl)
++      ll = min(di*h2,sub - sl - ul)
++      dep = sub - mass
++      e1 = ci*(t1 - tfi) - li*(1.0_kind_phys - tfi/t1)
++      e2 = ci*(t2 - tfi) - li
++!     The thermal solve consumes Lv*mass, not the solid donor heat.
++      q = -li*(sl - dep) + e1*ul + e2*ll + heat
++      snow = (sm - sl + dep)/ds
++      h1 = h1 - ul/di
++      h2 = h2 - ll/di
++      ocean = zero
++      if (h1 > zero) then
++        inc = q/(di*h1)/ci
++        brine = li*tfi/(ci*t1)
++        mixed = t1 + brine + inc
++        den = t1 - brine - inc - sqrt(mixed*mixed
++     &      - 4.0_kind_phys*tfi*li/ci)
++        t1 = t1 + (2.0_kind_phys*t1*inc)/den
++      else if (h2 > zero) then
++        inc = q/((di*ci)*h2)
++        t2 = t2 + inc
++      else
++        ocean = q
++      endif
++      end subroutine ice_vapor_donor
++
++      subroutine melt_ice_donor(thickness, heat, melting_energy,
++     &                          melted_amount)
++      real(kind_phys), intent(inout) :: thickness, heat
++      real(kind_phys), intent(in) :: melting_energy
++      real(kind_phys), optional, intent(out) :: melted_amount
++      real(kind_phys) :: melted
++      if (melting_energy > 0.0_kind_phys) then
++        melted = min(thickness, heat/melting_energy)
++      else
++        melted = thickness
++      endif
++      thickness = thickness - melted
++      heat = max(heat - melted*melting_energy, 0.0_kind_phys)
++      if (present(melted_amount)) melted_amount = melted
++      end subroutine melt_ice_donor
+ !> @}
+ !-----------------------------------
+ 
+diff --git a/physics/SFC_Models/SeaIce/CICE/sfc_sice.meta b/physics/SFC_Models/SeaIce/CICE/sfc_sice.meta
+index 7c3b93a..697b6c8 100644
+--- a/physics/SFC_Models/SeaIce/CICE/sfc_sice.meta
++++ b/physics/SFC_Models/SeaIce/CICE/sfc_sice.meta
+@@ -8,6 +8,85 @@
+ [ccpp-arg-table]
+   name = sfc_sice_run
+   type = scheme
++[frac_grid]
++  standard_name = flag_for_fractional_landmask
++  long_name = frac_grid for shared ice LW exchange
++  units = flag
++  dimensions = ()
++  type = logical
++  intent = in
++[landfrac]
++  standard_name = land_area_fraction
++  long_name = landfrac for shared ice LW exchange
++  units = frac
++  dimensions = (horizontal_loop_extent)
++  type = real
++  kind = kind_phys
++  intent = in
++[tsfcl]
++  standard_name = surface_skin_temperature_over_land
++  long_name = tsfcl for shared ice LW exchange
++  units = K
++  dimensions = (horizontal_loop_extent)
++  type = real
++  kind = kind_phys
++  intent = in
++[emis_lnd]
++  standard_name = surface_longwave_emissivity_over_land
++  long_name = emis_lnd for shared ice LW exchange
++  units = frac
++  dimensions = (horizontal_loop_extent)
++  type = real
++  kind = kind_phys
++  intent = in
++[emis_wat]
++  standard_name = surface_longwave_emissivity_over_water
++  long_name = emis_wat for shared ice LW exchange
++  units = frac
++  dimensions = (horizontal_loop_extent)
++  type = real
++  kind = kind_phys
++  intent = in
++[tsflw]
++  standard_name = air_temperature_at_surface_adjacent_layer_on_radiation_timestep
++  long_name = tsflw for shared ice LW exchange
++  units = K
++  dimensions = (horizontal_loop_extent)
++  type = real
++  kind = kind_phys
++  intent = in
++[lwup]
++  standard_name = RRTMGP_lw_flux_profile_upward_allsky_on_radiation_timestep
++  long_name = lwup for shared ice LW exchange
++  units = W m-2
++  dimensions = (horizontal_loop_extent,vertical_interface_dimension)
++  type = real
++  kind = kind_phys
++  intent = in
++[lwdn]
++  standard_name = RRTMGP_lw_flux_profile_downward_allsky_on_radiation_timestep
++  long_name = lwdn for shared ice LW exchange
++  units = W m-2
++  dimensions = (horizontal_loop_extent,vertical_interface_dimension)
++  type = real
++  kind = kind_phys
++  intent = in
++[lwjup]
++  standard_name = RRTMGP_lw_surface_source_amplitude_response_upward
++  long_name = lwjup for shared ice LW exchange
++  units = W m-2
++  dimensions = (horizontal_loop_extent,vertical_interface_dimension)
++  type = real
++  kind = kind_phys
++  intent = in
++[lwjdn]
++  standard_name = RRTMGP_lw_surface_source_amplitude_response_downward
++  long_name = lwjdn for shared ice LW exchange
++  units = W m-2
++  dimensions = (horizontal_loop_extent,vertical_interface_dimension)
++  type = real
++  kind = kind_phys
++  intent = in
+ [im]
+   standard_name = horizontal_loop_extent
+   long_name = horizontal loop extent
+@@ -15,6 +94,13 @@
+   dimensions = ()
+   type = integer
+   intent = in
++[iter]
++  standard_name = ccpp_loop_counter
++  long_name = loop counter for subcycling loops in CCPP
++  units = index
++  dimensions = ()
++  type = integer
++  intent = in
+ [kice]
+   standard_name = vertical_dimension_of_sea_ice
+   long_name = vertical loop extent for ice levels, start at 1

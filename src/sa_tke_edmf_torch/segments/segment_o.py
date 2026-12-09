@@ -215,13 +215,16 @@ def run(state: SaTkeEdmfState) -> SaTkeEdmfState:
     device = te.device
     dt2 = delt[0]
     rdt = 1.0 / dt2
+    # Native TKE is dry-mass specific. Keep interface fluxes paired, and use
+    # the same entry storage measure in the solve and positivity borrowing.
+    dry_delp = delp * (1.0 - q1[:, :, 0])
 
     lower, diagonal, upper, rhs = run_compile_island(
         "tridiagonal",
         "tke_system_rhs",
         _tke_system_rhs,
         te,
-        delp,
+        dry_delp,
         prsl,
         rdzt,
         dkq,
@@ -254,7 +257,7 @@ def run(state: SaTkeEdmfState) -> SaTkeEdmfState:
         "tke_borrow_active",
         _borrow_negative_energy,
         f1,
-        delp,
+        dry_delp,
         active=active,
         lower_bound=kbx,
         upper_bound=kmx,
@@ -265,7 +268,7 @@ def run(state: SaTkeEdmfState) -> SaTkeEdmfState:
         "tke_borrow_full",
         _borrow_negative_energy,
         f1,
-        delp,
+        dry_delp,
         k_count=KM,
     )
 

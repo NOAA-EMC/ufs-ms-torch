@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Xiaoxu Tian <ianicweather@gmail.com>
+Date: Wed, 9 Dec 2026 10:13:41 -0500
+Subject: [PATCH] Return the kinetic energy of the dycore's momentum mixing as
+ heat
+
+The horizontal (del2, del4) and vertical momentum mixing of the dycore
+removes resolved kinetic energy and returned no heat. In the first
+Runge-Kutta stage, atm_compute_dyn_tend now keeps the pressure-gradient part
+of tend_u_euler (tend_u_pgf), takes the mixing tendency as the rest, and
+gives the work of each edge,
+
+  dcEdge*dvEdge*u*(tend_u_euler - tend_u_pgf)/rho_edge,
+
+to cellsOnEdge(1), so that no halo exchange is needed and a run on several
+ranks equals the run on one. The cell heat Q raises rtheta by
+
+  -(work*invAreaCell*rho_zz*(1+qtot))/(cp*exner)
+
+in tend_theta_euler (reused by stages 2 and 3) and in tend_theta. cp is the
+run's cp from the UFS physical constants (MPAS_CAM_DYCORE). The operation
+order is that of ufs-ms-torch.
+---
+ .../dynamics/mpas_atm_time_integration.F      | 28 +++++++++++++++++++
+ 1 file changed, 28 insertions(+)
+
+diff --git a/src/core_atmosphere/dynamics/mpas_atm_time_integration.F b/src/core_atmosphere/dynamics/mpas_atm_time_integration.F
+index 06dfc44..67a9652 100644
+--- a/src/core_atmosphere/dynamics/mpas_atm_time_integration.F
++++ b/src/core_atmosphere/dynamics/mpas_atm_time_integration.F
+@@ -5297,6 +5297,9 @@ module atm_time_integration
+ 
+       real (kind=RKIND) :: cf1, cf2, cf3
+       real (kind=RKIND) :: prandtl_inv, r_areaCell, rgas_cprcv
++      ! Momentum-mixing heat
++      real (kind=RKIND), dimension(nVertLevels,nEdges+1) :: tend_u_pgf
++      real (kind=RKIND) :: mixing_work, mixing_heat
+ 
+       real (kind=RKIND) :: r_earth
+       real (kind=RKIND), dimension(nVertLevels,nCells+1) :: ur_cell
+@@ -5590,6 +5593,9 @@ module atm_time_integration
+                tend_u_euler(k,iEdge) =  - cqu(k,iEdge)*( (pp(k,cell2)-pp(k,cell1))*invDcEdge(iEdge)/(.5*(zz(k,cell2)+zz(k,cell1))) &
+                                               -0.5*zxu(k,iEdge)*(dpdz(k,cell1)+dpdz(k,cell2)) )
+             end do
++            do k=1,nVertLevels
++               tend_u_pgf(k,iEdge) = tend_u_euler(k,iEdge)
++            end do
+ 
+          end if
+ 
+@@ -6404,6 +6410,28 @@ module atm_time_integration
+       end do
+       !$acc end parallel
+ 
++      ! RK1: the resolved kinetic energy that the momentum mixing (del2, del4 and vertical: tend_u_euler less its
++      ! pressure gradient) removes returns as local heat. The work of each edge, dc*dv*u*du_mix, goes to
++      ! cellsOnEdge(1); heat Q per unit moist mass at constant density is rho_zz*(1+qtot)*Q/(cp*exner) of rtheta.
++      if (rk_step == 1) then
++         do iCell = cellSolveStart,cellSolveEnd
++            do k=1,nVertLevels
++               mixing_work = 0.0_RKIND
++               do i=1,nEdgesOnCell(iCell)
++                  iEdge = edgesOnCell(i,iCell)
++                  if (cellsOnEdge(1,iEdge) == iCell) then
++                     mixing_work = mixing_work + dcEdge(iEdge)*dvEdge(iEdge)*u(k,iEdge) &
++                                   *(tend_u_euler(k,iEdge)-tend_u_pgf(k,iEdge))/rho_edge(k,iEdge)
++                  end if
++               end do
++               mixing_heat = -(mixing_work*invAreaCell(iCell)*rho_zz(k,iCell)*(1.0_RKIND+qtot(k,iCell))) &
++                             /(cp*exner(k,iCell))
++               tend_theta_euler(k,iCell) = tend_theta_euler(k,iCell) + mixing_heat
++               tend_theta(k,iCell) = tend_theta(k,iCell) + mixing_heat
++            end do
++         end do
++      end if
++
+       MPAS_ACC_TIMER_START('atm_compute_dyn_tend_work [ACC_data_xfer]')
+       if (rk_step == 1) then
+          !$acc exit data copyout(tend_w_euler)

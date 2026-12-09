@@ -137,18 +137,23 @@ def apply_pbl_mixing(
         raise ValueError("PBL timestep must be a float32/float64 scalar tensor")
     # The core indexes vdftra after the TEMPO pre-step packs ice before rain.
     config = {**control, "imp_physics": 88, "tracer_layout": MPAS_TEMPO_TRACER_LAYOUT}
+    # Without frac_grid every column has land weight 1.
+    land_weight = surface.landfrac if control.get("frac_grid", False) else torch.ones_like(surface.evap)
     fields = {
         "q1": work["vdftra"], "rtg": work["dvdftra"],
-        "t1": stateout.gt0, "u1": stateout.gu0, "v1": stateout.gv0,
+        "t1": stateout.gt0, "phase_entry_temperature": statein.tgrs,
+        "u1": stateout.gu0, "v1": stateout.gv0,
         "gt0": stateout.gt0, "gq0": stateout.gq0,
         "usfco": surface.usfco, "vsfco": surface.vsfco,
         "swh": prefix.carry.radtend["htrsw"],
-        "hlw": prefix.carry.radtend["htrlw"], "xmu": work["xmu"],
+        "hlw": prefix.carry.coupling["htrlw"], "xmu": work["xmu"],
         "garea": grid.area, "zvfun": work["zvfun"], "sigmaf": work["sigmaf"],
         "psk": statein.prsik[:, 0], "rbsoil": work["rb"],
         "zorl": surface.zorl, "tsea": surface.tsfc,
         "fm": surface.ffmm, "fh": surface.ffhh,
         "heat": work["hflxq"], "evap": surface.evap,
+        "land_vapor_heat_flux": land_weight * work["land_vapor_heat_flux"],
+        "land_vapor_flux": land_weight * work["land_vapor_flux"],
         "stress": work["stress"], "spd1": work["wind"],
         "del": work["del"], "kinver": work["kinver"],
         "delt": delt.expand(ncol), "tkeh": work["tkeh"][:, :nlev],

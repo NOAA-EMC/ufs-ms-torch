@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import torch
-from ufs_physics_common.precision import working_power
+from ufs_physics_common.precision import wide_dtype, working_power
 
 from sa_tke_edmf_torch.autodiff import safe_positive_denominator, safe_sqrt_nonnegative
 from sa_tke_edmf_torch.compile import run_compile_island
@@ -224,14 +224,19 @@ def _interpolated_hpbl(
     del zi
     z_lower = _take_level(zl, kpblx - 1)
     z_upper = _take_level(zl, kpblx)
+    if crb.device.type == "mps":
+        crossing = (kpblx > 1) & (rbdn < crb) & (rbup > crb)
+        fraction = torch.where(crossing, crb - rbdn, torch.zeros_like(crb)) / torch.where(
+            crossing, safe_positive_denominator(rbup - rbdn), torch.ones_like(crb))
+    else:
+        fraction = ((crb - rbdn).to(wide_dtype(crb)) / safe_positive_denominator(rbup - rbdn).to(wide_dtype(crb))).to(crb.dtype)
     rbint = torch.where(
         rbdn >= crb,
         torch.zeros_like(crb),
         torch.where(
             rbup <= crb,
             torch.ones_like(crb),
-            # Float64 quotient rounded once (no-op in float64): float32 (a/b)/b overflows at the floor.
-            ((crb - rbdn).double() / safe_positive_denominator(rbup - rbdn).double()).to(crb.dtype),
+            fraction,
         ),
     )
     return torch.where(kpblx > 1, z_lower + rbint * (z_upper - z_lower), zl[:, 0])

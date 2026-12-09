@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import torch
+from ufs_physics_common.thermo import CP_ICE, CP_LIQUID, FUSION_HEAT
 from .thermo import static_tensor
 
 
@@ -20,26 +21,16 @@ def combo_temperature(
     wice2: torch.Tensor,
     temp2: torch.Tensor,
     freezing_temperature: float = 273.16,
-    latent_heat: float = 333600.0,
+    latent_heat: float = FUSION_HEAT,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     wicec = wice + wice2
     wliqc = wliq + wliq2
-    h = (2.094e6 * wice + 4.188e6 * wliq) * (
-        temp - freezing_temperature
-    ) + latent_heat * wliq
-    h2 = (2.094e6 * wice2 + 4.188e6 * wliq2) * (
-        temp2 - freezing_temperature
-    ) + latent_heat * wliq2
+    # Each phase mass is conserved, so its latent reference cancels from the merge.
+    h = (CP_ICE * wice + CP_LIQUID * wliq) * (temp - freezing_temperature)
+    h2 = (CP_ICE * wice2 + CP_LIQUID * wliq2) * (temp2 - freezing_temperature)
     hc = h + h2
-    cold_temp = freezing_temperature + hc / (2.094e6 * wicec + 4.188e6 * wliqc)
-    warm_temp = freezing_temperature + (hc - latent_heat * wliqc) / (
-        2.094e6 * wicec + 4.188e6 * wliqc
-    )
-    combined_temp = torch.where(
-        hc < 0.0,
-        cold_temp,
-        torch.where(hc <= latent_heat * wliqc, freezing_temperature, warm_temp),
-    )
+    capacity = CP_ICE * wicec + CP_LIQUID * wliqc
+    combined_temp = freezing_temperature + hc / torch.where(capacity > 0., capacity, 1.)
     return dz + dz2, wliqc, wicec, combined_temp
 
 
@@ -59,7 +50,7 @@ def combine_snow_layers(
     accumulate_ponding: bool = True,
     activity: torch.Tensor | None = None,
     freezing_temperature: float = 273.16,
-    latent_heat: float = 333600.0,
+    latent_heat: float = FUSION_HEAT,
 ):
     """Source-ordered three-level removal/combination; columns remain batched."""
     inputs = (
@@ -85,61 +76,25 @@ def combine_snow_layers(
             mask[:, None] & (columns == index[:, None]), replacement[:, None], values
         )
 
+    def merge_into(destination, source, mask):
+        combined = combo_temperature(
+            dz=dz[:, destination], wliq=torch.where(mask, liq[:, destination], 0.),
+            wice=torch.where(mask, ice[:, destination], 1.), temp=temp[:, destination],
+            dz2=dz[:, source], wliq2=torch.where(mask, liq[:, source], 0.),
+            wice2=torch.where(mask, ice[:, source], 0.), temp2=temp[:, source],
+            freezing_temperature=freezing_temperature, latent_heat=latent_heat)
+        index = torch.full_like(snow_levels, destination)
+        return (put(temp, index, combined[3], mask), put(dz, index, combined[0], mask),
+                put(ice, index, combined[2], mask), put(liq, index, combined[1], mask))
+
     zero = torch.zeros_like(snowh)
     for row in range(3):
         remove = (row >= original_top) & (ice[:, row] <= 0.1)
         if row != 2:
-            destination = row + 1
-            liq = torch.cat(
-                (
-                    liq[:, :destination],
-                    torch.where(
-                        remove, liq[:, destination] + liq[:, row], liq[:, destination]
-                    )[:, None],
-                    liq[:, destination + 1 :],
-                ),
-                dim=1,
-            )
-            ice = torch.cat(
-                (
-                    ice[:, :destination],
-                    torch.where(
-                        remove, ice[:, destination] + ice[:, row], ice[:, destination]
-                    )[:, None],
-                    ice[:, destination + 1 :],
-                ),
-                dim=1,
-            )
-            dz = torch.cat(
-                (
-                    dz[:, :destination],
-                    torch.where(
-                        remove, dz[:, destination] + dz[:, row], dz[:, destination]
-                    )[:, None],
-                    dz[:, destination + 1 :],
-                ),
-                dim=1,
-            )
+            temp, dz, ice, liq = merge_into(row + 1, row, remove)
         else:
             transfer = remove & (original_top < 2)
-            for name in ("liq", "ice", "dz"):
-                values = {"liq": liq, "ice": ice, "dz": dz}[name]
-                values = torch.cat(
-                    (
-                        values[:, :1],
-                        torch.where(
-                            transfer, values[:, 1] + values[:, 2], values[:, 1]
-                        )[:, None],
-                        values[:, 2:],
-                    ),
-                    dim=1,
-                )
-                if name == "liq":
-                    liq = values
-                elif name == "ice":
-                    ice = values
-                else:
-                    dz = values
+            temp, dz, ice, liq = merge_into(1, 2, transfer)
             singleton = remove & (original_top >= 2)
             nonnegative = ice[:, 2] >= 0.0
             ponding1 = torch.where(

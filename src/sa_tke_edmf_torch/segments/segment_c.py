@@ -74,7 +74,10 @@ def run(state: SaTkeEdmfState) -> SaTkeEdmfState:
     svx = CP * tvx
     slx = CP * t1 + phil - (HVAP * qliq + (HVAP + HFUS) * qice)
 
-    es = F32_0P01 * fpvs(t1)
+    # Saturation vapour pressure capped at the layer pressure, as GFS_rrtmg_pre and sgscloud_radpre cap it; upstream
+    # satmedmfvdifq does not cap it. In a warm layer at low pressure es can exceed p and the denominator below
+    # crosses zero: a zero gives inf, then NaN through beta.
+    es = torch.minimum(plyr, F32_0P01 * fpvs(t1))
     qstl = torch.clamp_min(EPS * es / (plyr + EPSM1 * es), QMIN)
     rhly = torch.clamp(qv / qstl, min=0.0, max=1.0)
     clwt = F32_1E_M6 * (plyr * F32_0P001)

@@ -1,0 +1,1307 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Xiaoxu Tian <ianicweather@gmail.com>
+Date: Wed, 9 Dec 2026 10:07:31 -0500
+Subject: [PATCH] Close the energy budget of SAMF convection
+
+Deep and shallow SAMF now count the heat that goes with the water they move,
+with the heat capacities of the dycore's constant-kappa thermodynamics:
+
+- samfdeepcnv/samfshalcnv: carry the enthalpy of the water vapour in the
+  updraft, the downdraft and the environmental return with the heat capacity
+  of the mixture (native_mixture_capacity), relative to the physics-entry
+  temperature; pair the latent heat with the vapour that the transport
+  consumes; take the shallow launch vapour from the donor layer.
+- Count the potential-energy work of vapour and condensate transport between
+  the layer centres and the interfaces, and the work of the falling rain.
+- Give the heat of the vapour that the negative-humidity borrowing moves back
+  to the layers it comes from (native_vapor_borrow_heat).
+- Launch transported tracers with the plume mass flux, transport TKE on the
+  dry mass, and apply the feedback and the borrowing on the pressure-layer
+  mass of the entry state.
+- Pass the sensible enthalpy of the convective rain to the surface
+  (precipitation_enthalpy). With these heat capacities its coefficient is
+  zero; the argument names the hand-off.
+- GFS_DCNV/SCNV_generic_post: sum the latent heat of the water reconciliation
+  as ((cp-rd)*(rv/rd))*(T-273.16) + hvap - rv*273.16, the operation order of
+  ufs-ms-torch.
+---
+ physics/CONV/SAMF/samfdeepcnv.f               | 421 ++++++++++++++++--
+ physics/CONV/SAMF/samfdeepcnv.meta            |  29 ++
+ physics/CONV/SAMF/samfshalcnv.f               | 356 ++++++++++++++-
+ physics/CONV/SAMF/samfshalcnv.meta            |  29 ++
+ .../UFS_SCM_NEPTUNE/GFS_DCNV_generic_post.F90 |   4 +-
+ .../UFS_SCM_NEPTUNE/GFS_SCNV_generic_post.F90 |   4 +-
+ 6 files changed, 792 insertions(+), 51 deletions(-)
+
+diff --git a/physics/CONV/SAMF/samfdeepcnv.f b/physics/CONV/SAMF/samfdeepcnv.f
+index dc2b71e..223464a 100644
+--- a/physics/CONV/SAMF/samfdeepcnv.f
++++ b/physics/CONV/SAMF/samfdeepcnv.f
+@@ -86,7 +86,8 @@
+      &    do_ca, ca_closure, ca_entr, ca_trigger, nthresh,ca_deep,      &
+      &    rainevap,sigmain,sigmaout,omegain,omegaout,betadcu,betamcu,   &
+      &    betascu,maxMF,do_mynnedmf,sigmab_coldstart,cat_adj_deep,      &
+-     &    errmsg,errflg,tref,qhost)
++     &    errmsg,errflg,tref,qhost,ntrw,ntsw,ntgl,
++     &    precipitation_enthalpy)
+ 
+ !
+       use machine , only : kind_phys
+@@ -124,6 +125,8 @@
+       real(kind=kind_phys), intent(in) :: tref(:,:), t1(:,:)
+       real(kind=kind_phys), intent(in) :: u1(:,:), v1(:,:)
+       real(kind=kind_phys), intent(in) :: qhost(:,:,:)
++      integer, intent(in) :: ntrw,ntsw,ntgl
++      real(kind_phys), intent(out) :: precipitation_enthalpy(:)
+       real(kind=kind_phys) :: evaporation_scale(im,km)
+ 
+       integer, intent(out) :: kbot(:), ktop(:)
+@@ -294,9 +297,35 @@ c  cloud water
+ !     on environmental subsidence and uplifting
+ !
+       real(kind=kind_phys) q_diff(im,0:km-1), e_diff(im,0:km-1,ntr),
+-     &                     flxtvd(im,0:km-1)
+-      real(kind=kind_phys) rrkp, phkp
++     &                     flxtvd(im,0:km-1),
++     &                     hflxtvd(im,0:km-1)
++      real(kind=kind_phys) native_environment_heat(im,km),
++     &                     native_return_lower(im,0:km-1),
++     &                     native_return_upper(im,0:km-1),
++     &                     native_return_temperature,
++     &                     native_return_vapor_ratio
++      integer native_return_donor
++      real(kind=kind_phys) native_updraft_vapor(im,km),
++     & native_plume_heat(im,km),native_plume_flux(im,0:km),
++     & native_plume_launch(im,km),native_plume_up_mass,
++     & native_plume_down_mass,native_plume_up_vapor,
++     & native_plume_down_vapor,native_plume_up_temperature,
++     & native_plume_down_temperature,native_plume_reference_change
++      real(kind=kind_phys) rrkp, phkp,native_up_water,
++     & native_rain_in,native_rain_upper,native_rain_lower,
++     & native_rain_mass,native_rain_heat
++      real(kind=kind_phys) native_liquid_flux(im,0:km),
++     & native_liquid_rate,native_rain_rate,native_capacity(im,km),
++     & native_rain_temperature(im,km),native_rain_cooling,
++     & native_rain_sensible,native_rain_upper_temperature
++
++      real(kind=kind_phys) native_water_lower(im,0:km),
++     & native_water_upper(im,0:km),native_water_flux,
++     & native_water_face
++
+       real(kind=kind_phys) tsumn(im), tsump(im), rtnp(im)
++      real(kind=kind_phys) native_borrow_heat(im,km),
++     & native_borrow_before(im,km)
+ !
+       logical do_aerosols, totflg, cnvflg(im), asqecflg(im), flg(im)
+ !
+@@ -321,6 +350,7 @@ c    &            .743,.813,.886,.947,1.138,1.377,1.896/
+      & new_q1(im,km),new_qtr(im,km,nn)
+ 
+       ten_t = 0._kind_phys
++      precipitation_enthalpy=0._kind_phys
+       ten_u = 0._kind_phys
+       ten_v = 0._kind_phys
+       ten_q = 0._kind_phys
+@@ -1996,6 +2026,19 @@ ccccc endif
+ c
+ c------- downdraft calculations
+ c
++c  Preserve true updraft vapor before downdraft dbyo overwrites it.
++      native_updraft_vapor=qcko
++      do k=1,km
++        do i=1,im
++          if(cnvflg(i) .and. k >= kbcon(i)
++     &       .and. k < ktcon(i)) then
++            gamma=el2orc*qeso(i,k)/(to(i,k)**2)
++            qrch=qeso(i,k)+gamma*dbyo(i,k)/(hvap*(1.+gamma))
++            native_updraft_vapor(i,k)=min(qcko(i,k),qrch)
++          endif
++        enddo
++      enddo
++c
+ c--- compute precipitation efficiency in terms of windshear
+ c
+ !> ## Perform calculations related to the downdraft of the entraining/detraining cloud model ("static control").
+@@ -2402,6 +2445,105 @@ c
+       endif
+ !
+ ! compute change rates due to environmental subsidence & uplift
++!
++! Native plume vapor enthalpy minus the existing Lv reference flux.
++! Water-rate terms include launch and non-face vapor sources.
++      native_plume_heat=0._kind_phys
++      native_plume_flux=0._kind_phys
++      native_plume_launch=0._kind_phys
++      native_liquid_flux=0._kind_phys
++      do k=1,km
++        do i=1,im
++          native_capacity(i,k)=native_mixture_capacity(q1(i,k),
++     &      qtr(i,k,:),qhost(i,k,:),cp,rd,rv,ntrw,ntsw,ntgl)
++        enddo
++      enddo
++      native_water_lower=0._kind_phys
++      native_water_upper=0._kind_phys
++      do k=1,km1
++        do i=1,im
++          if(cnvflg(i) .and. k < ktcon(i)) then
++            native_plume_up_mass=0._kind_phys
++            native_plume_down_mass=0._kind_phys
++            native_plume_up_vapor=0._kind_phys
++            native_plume_down_vapor=0._kind_phys
++            native_plume_up_temperature=273.16_kind_phys
++            native_plume_down_temperature=273.16_kind_phys
++            if(k >= kb(i)) then
++              native_plume_up_mass=eta(i,k)
++              native_plume_up_vapor=native_updraft_vapor(i,k)
++              native_plume_up_temperature=(hcko(i,k)
++     &          -grav*zi(i,k)-hvap*native_plume_up_vapor)/cp
++            endif
++            if(k <= jmin(i)) then
++              native_plume_down_mass=edto(i)*etad(i,k)
++              native_plume_down_vapor=qrcdo(i,k)
++              native_plume_down_temperature=(hcdo(i,k)
++     &          -grav*zi(i,k)-hvap*native_plume_down_vapor)/cp
++            endif
++            native_plume_flux(i,k)=((cp-rd)*(rv/rd)+rv)*
++     &        ((native_plume_up_temperature-273.16_kind_phys)
++     &        *(-native_plume_up_mass*native_plume_up_vapor)
++     &        +(native_plume_down_temperature-273.16_kind_phys)
++     &        *(native_plume_down_mass*native_plume_down_vapor))
++            native_up_water=0._kind_phys
++            if(k>=kb(i)) then
++              native_up_water=qcko(i,k)
++              if(k==ktcon(i)-1) then
++                native_up_water=native_up_water+qlko_ktcon(i)
++              endif
++            endif
++            native_liquid_flux(i,k)=0._kind_phys
++     &        *(native_plume_up_temperature-273.16_kind_phys)
++     &        *(-native_plume_up_mass
++     &        *(native_up_water-native_plume_up_vapor))
++            native_water_flux=-native_plume_up_mass
++     &        *native_up_water+native_plume_down_mass
++     &        *qcdo(i,k)
++            native_water_face=0.5_kind_phys*(phil(i,k)+phil(i,k+1))
++            native_water_lower(i,k)=(native_water_face-phil(i,k))
++     &        *native_water_flux
++            native_water_upper(i,k)=(native_water_face-phil(i,k+1))
++     &        *native_water_flux
++            if(k == kb(i)) then
++              native_plume_launch(i,k)=native_plume_launch(i,k)
++     &          +native_plume_up_mass*qo(i,k)
++            endif
++            if(k == jmin(i)) then
++              native_plume_launch(i,k+1)=native_plume_launch(i,k+1)
++     &          +native_plume_down_mass*qo(i,k)
++            endif
++          endif
++        enddo
++      enddo
++      do k=1,km
++        do i=1,im
++          if(cnvflg(i) .and. k <= ktcon(i)) then
++            dp=1000._kind_phys*del(i,k)
++            native_plume_reference_change=rv*273.16_kind_phys
++     &        -((cp-rd)*(rv/rd))*(tref(i,k)-273.16_kind_phys)
++            native_plume_heat(i,k)=
++     &        (native_plume_flux(i,k)-native_plume_flux(i,k-1))
++     &        /(dp/grav)+native_plume_reference_change
++     &        *(dellaq(i,k)-native_plume_launch(i,k)/(dp/grav))
++            native_rain_rate=0._kind_phys
++            if(k<ktcon(i).and.k<=kmax(i)) then
++              if(k>kb(i)) native_rain_rate=pwo(i,k)
++              if(k<jmin(i)) native_rain_rate=native_rain_rate
++     &          +edto(i)*pwdo(i,k)
++              native_rain_rate=native_rain_rate*grav/dp
++            endif
++            native_liquid_rate=dellal(i,k)+native_rain_rate
++            native_plume_heat(i,k)=native_plume_heat(i,k)
++     &        +((native_liquid_flux(i,k)-native_liquid_flux(i,k-1))
++     &        /(dp/grav)-0._kind_phys
++     &        *(tref(i,k)-273.16_kind_phys)*native_liquid_rate)
++            native_plume_heat(i,k)=native_plume_heat(i,k)
++     &        +(native_water_lower(i,k)-native_water_upper(i,k-1))
++     &        /(dp/grav)
++          endif
++        enddo
++      enddo
+ !     using a positive definite TVD flux-limiter scheme
+ !
+ !  for moisture
+@@ -2426,6 +2568,12 @@ c
+       enddo
+ !
+       flxtvd = 0.
++      hflxtvd = 0.
++      native_environment_heat = 0._kind_phys
++      native_water_lower=0._kind_phys
++      native_water_upper=0._kind_phys
++      native_return_lower = 0._kind_phys
++      native_return_upper = 0._kind_phys
+       do k = 1, km1
+         do i = 1, im
+           if(cnvflg(i) .and. k < ktcon(i)) then
+@@ -2454,6 +2602,30 @@ c
+               tem1 = qo(i,k)
+               flxtvd(i,k) = 0.
+             endif
++! Use the water face in the latent part of environmental heat transport.
++            hflxtvd(i,k) = hvap *
++     &          (flxtvd(i,k)-tem*qo(i,k))
++            if (tem /= 0._kind_phys) then
++              native_return_donor=k
++              if (tem >= 0._kind_phys) native_return_donor=k+1
++              native_return_vapor_ratio=q1(i,native_return_donor)
++     &          /(1._kind_phys-q1(i,native_return_donor))
++              native_return_temperature=tref(i,native_return_donor)
++     &          +cp*(t1(i,native_return_donor)
++     &          -tref(i,native_return_donor))
++     &          /((1._kind_phys-q(i,native_return_donor))
++     &          *native_capacity(i,native_return_donor))
++           native_return_lower(i,k)=(rv*tref(i,k)+((cp-rd)*(rv/rd)+rv)
++     &          *(native_return_temperature-tref(i,k)))*flxtvd(i,k)
++           native_return_upper(i,k)=(rv*tref(i,k+1)+((cp-rd)*(rv/rd)+rv)
++     &          *(native_return_temperature-tref(i,k+1)))
++     &          *flxtvd(i,k)
++              native_water_face=0.5_kind_phys*(phil(i,k)+phil(i,k+1))
++              native_water_lower(i,k)=(native_water_face-phil(i,k))
++     &          *flxtvd(i,k)
++              native_water_upper(i,k)=(native_water_face-phil(i,k+1))
++     &          *flxtvd(i,k)
++            endif
+ !
+ ! subtract the double counting change rates at jmin+1 & kb beforehand
+ ! use the humidity of the layer that initializes each plume
+@@ -2479,6 +2651,14 @@ c
+              dp = 1000. * del(i,k)
+              dellaq(i,k) = dellaq(i,k) +
+      &           (flxtvd(i,k) - flxtvd(i,k-1)) * grav/dp
++             dellah(i,k) = dellah(i,k) +
++     &           (hflxtvd(i,k)-hflxtvd(i,k-1)) / (dp/grav)
++             native_environment_heat(i,k)=
++     &         (native_return_lower(i,k)-native_return_upper(i,k-1))
++     &         /(dp/grav)
++             native_environment_heat(i,k)=native_environment_heat(i,k)
++     &         +(native_water_lower(i,k)-native_water_upper(i,k-1))
++     &         /(dp/grav)
+           endif
+         enddo
+       enddo
+@@ -2545,12 +2725,12 @@ c
+               if(k == jmin(i)) then
+                 dp = 1000. * del(i,k+1)
+                 dellae(i,k+1,n) = dellae(i,k+1,n) -
+-     &              edto(i)*etad(i,k) * tem1 * grav/dp
++     &              edto(i)*etad(i,k) * ctro(i,k,n) * grav/dp
+               endif
+               if(k == kb(i)) then
+                 dp = 1000. * del(i,k)
+                 dellae(i,k,n) = dellae(i,k,n) -
+-     &              eta(i,k) * tem1 * grav/dp
++     &              eta(i,k) * ctro(i,k,n) * grav/dp
+               endif
+ !
+             endif
+@@ -2602,7 +2782,9 @@ c
+             endif
+             if(k <= ktcon(i)) then
+               qo(i,k) = dellaq(i,k) * mbdt(i) + q1(i,k)
+-              dellat = (dellah(i,k) - hvap * dellaq(i,k)) / cp
++              dellat = (dellah(i,k) - hvap * dellaq(i,k)
++     &          +native_environment_heat(i,k)
++     &          +native_plume_heat(i,k)) / cp
+               to(i,k) = dellat * mbdt(i) + t1(i,k)
+               val   =           1.e-10
+               qo(i,k) = max(qo(i,k), val  )
+@@ -3155,6 +3337,30 @@ c
+       endif
+ c!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+ c
++!     Feedback and borrowing carry amounts on frozen pressure mass.
++      do k = 1, km
++        do i = 1, im
++          if (cnvflg(i) .and. k <= ktcon(i)) then
++            new_q1(i,k) = new_q1(i,k)*(1.0_kind_phys-q(i,k))
++     &                   /(1.0_kind_phys-new_q1(i,k))
++            ptem = (1.0_kind_phys-q(i,k))
++     &            /(1.0_kind_phys-q1(i,k))
++            do n = 1, nn
++              if (n /= ntk) then
++                if (n > 2 .or.
++     &              new_qtr(i,k,n) > -999.0_kind_phys) then
++                  new_qtr(i,k,n) = new_qtr(i,k,n)*ptem
++                endif
++              endif
++            enddo
++            if (.not.hwrf_samfdeep) then
++              do n = 1, ntr
++                if (n+2 /= ntk) ctr(i,k,n) = ctr(i,k,n)*ptem
++              enddo
++            endif
++          endif
++        enddo
++      enddo
+ c--- feedback: simply the changes from the cloud with unit mass flux
+ c---           multiplied by  the mass flux necessary to keep the
+ c---           equilibrium with the larger-scale.
+@@ -3183,9 +3389,13 @@ c
+           if (cnvflg(i) .and. k <= kmax(i)) then
+             if(k <= ktcon(i)) then
+               tem2   = xmb(i) * dt2
+-              dellat = (dellah(i,k) - hvap * dellaq(i,k)) / cp
++              dellat = (dellah(i,k) - hvap * dellaq(i,k)
++     &          +native_environment_heat(i,k)
++     &          +native_plume_heat(i,k)) / cp
+               new_t1(i,k) = t1(i,k) + tem2 * dellat
+-              new_q1(i,k) = q1(i,k) + tem2 * dellaq(i,k)
++              ptem = q1(i,k)*(1.0_kind_phys-q(i,k))
++     &              /(1.0_kind_phys-q1(i,k))
++              new_q1(i,k) = ptem + tem2 * dellaq(i,k)
+ !             tem = tem2 / rcs(i)
+ !             u1(i,k) = u1(i,k) + dellau(i,k) * tem
+ !             v1(i,k) = v1(i,k) + dellav(i,k) * tem
+@@ -3207,6 +3417,7 @@ c
+ !  positive values within the mass-flux transport layers
+ !
+       do i = 1,im
++        native_borrow_before(i,:)=new_q1(i,:)
+         tsumn(i) = 0.
+         tsump(i) = 0.
+         rtnp(i) = 1.
+@@ -3249,6 +3460,10 @@ c
+         enddo
+       enddo
+ !
++      call native_vapor_borrow_heat(native_borrow_before,
++     & new_q1,new_t1,tref,q,q1,qtr,qhost,
++     & delp/grav,phil,cp,rd,rv,ntrw,ntsw,ntgl,native_borrow_heat)
++      new_t1=new_t1+native_borrow_heat/cp
+       if (.not.hwrf_samfdeep) then
+        indx = ntk - 2
+        do n = 1, ntr
+@@ -3257,7 +3472,12 @@ c
+         do i = 1, im
+           if (cnvflg(i) .and. k <= kmax(i)) then
+             if(k <= ktcon(i)) then
+-              ctr(i,k,n) = ctr(i,k,n)+dellae(i,k,n)*xmb(i)*dt2
++              if (n == indx) then
++                ptem = dellae(i,k,n)/(1.0_kind_phys-q(i,k))
++                ctr(i,k,n) = ctr(i,k,n)+ptem*xmb(i)*dt2
++              else
++                ctr(i,k,n) = ctr(i,k,n)+dellae(i,k,n)*xmb(i)*dt2
++              endif
+               dp = 1000. * del(i,k)
+               delebar(i,n)=delebar(i,n)+dellae(i,k,n)*xmb(i)*dp/grav
+             endif
+@@ -3277,12 +3497,8 @@ c
+           do i = 1,im
+             if(cnvflg(i) .and. k <= ktcon(i)) then
+               if(n == indx) then
+-                if(k > 1) then
+-                  dz = zi(i,k) - zi(i,k-1)
+-                else
+-                  dz = zi(i,k)
+-                endif
+-                tem = ctr(i,k,n) * dz
++                tem = ctr(i,k,n) * delp(i,k) / grav
++     &                *(1.0_kind_phys-q(i,k))
+               else
+                 tem = ctr(i,k,n) * delp(i,k) / grav
+               endif
+@@ -3376,6 +3592,30 @@ c
+       endif
+ !
+ !> - Recalculate saturation specific humidity using the updated temperature.
++!     Restore gas-specific tracers only after positivity borrowing.
++      do k = 1, km
++        do i = 1, im
++          if (cnvflg(i) .and. k <= ktcon(i)) then
++            new_q1(i,k) = new_q1(i,k)
++     &        /((1.0_kind_phys-q(i,k))+new_q1(i,k))
++            ptem = (1.0_kind_phys-new_q1(i,k))
++     &            /(1.0_kind_phys-q(i,k))
++            do n = 1, nn
++              if (n /= ntk) then
++                if (n > 2 .or.
++     &              new_qtr(i,k,n) > -999.0_kind_phys) then
++                  new_qtr(i,k,n) = new_qtr(i,k,n)*ptem
++                endif
++              endif
++            enddo
++            if (.not.hwrf_samfdeep) then
++              do n = 1, ntr
++                if (n+2 /= ntk) ctr(i,k,n) = ctr(i,k,n)*ptem
++              enddo
++            endif
++          endif
++        enddo
++      enddo
+       do k = 1, km
+         do i = 1, im
+           if (cnvflg(i) .and. k <= kmax(i)) then
+@@ -3410,6 +3650,15 @@ c
+           endif
+         enddo
+       enddo
++      do k=1,km
++        do i=1,im
++          native_rain_temperature(i,k)=tref(i,k)
++     &      +cp*(new_t1(i,k)-tref(i,k))
++     &      /((1._kind_phys-q(i,k))*native_mixture_capacity(
++     &      new_q1(i,k),new_qtr(i,k,:),qhost(i,k,:),cp,rd,rv,
++     &      ntrw,ntsw,ntgl))
++        enddo
++      enddo
+ !> - Determine the evaporation of the convective precipitation and update the integrated convective precipitation.
+ !> - Update state temperature and moisture to account for evaporation of convective precipitation.
+ !> - Update column-integrated tendencies to account for evaporation of convective precipitation.
+@@ -3419,6 +3668,8 @@ c
+             deltv(i) = 0.
+             delq(i) = 0.
+             qevap(i) = 0.
++            native_rain_in=rn(i)
++            native_rain_cooling=0._kind_phys
+             if(cnvflg(i) .and. k < ktcon(i)) then
+               aup = 1.
+               if(k <= kb(i)) aup = 0.
+@@ -3462,8 +3713,9 @@ c
+                   endif
+                 enddo
+                 dq = 2500000.0_kind_phys-rv*273.16_kind_phys
+-     &            +(cp-rd)*(rv/rd)*(tref(i,k)-273.16_kind_phys)
+-                new_t1(i,k) = new_t1(i,k) - (dq/cp)*qevap(i)
++     &            +((cp-rd)*(rv/rd))
++     &            *(tref(i,k)-273.16_kind_phys)
++                native_rain_cooling=(dq/cp)*qevap(i)
+                 rn(i) = rn(i) - .001 * qevap(i) * tem1
+                 deltv(i) = - (dq/cp)*qevap(i)/dt2
+                 delq(i) =  + qevap(i)/dt2
+@@ -3472,11 +3724,40 @@ c
+               delqbar(i) = delqbar(i) + delq(i) * tem1
+               deltbar(i) = deltbar(i) + deltv(i) * tem1
+             endif
++            if(cnvflg(i)) then
++              native_rain_upper=phil(i,k)
++              if(k<km) native_rain_upper=0.5_kind_phys
++     &          *(phil(i,k)+phil(i,k+1))
++              native_rain_lower=0._kind_phys
++              if(k>1) native_rain_lower=0.5_kind_phys
++     &          *(phil(i,k-1)+phil(i,k))
++              native_rain_mass=(1000._kind_phys*del(i,k))/grav
++              native_rain_heat=
++     &          ((native_rain_upper-phil(i,k))
++     &          *(1000._kind_phys*native_rain_in)
++     &          -(native_rain_lower-phil(i,k))
++     &          *(1000._kind_phys*rn(i)))/native_rain_mass/cp
++              native_rain_upper_temperature=
++     &          native_rain_temperature(i,min(k+1,km))
++              native_rain_sensible=0._kind_phys
++     &          *(1000._kind_phys*native_rain_in
++     &          *(native_rain_upper_temperature-tref(i,k))
++     &          -1000._kind_phys*rn(i)
++     &          *(native_rain_temperature(i,k)-tref(i,k)))
++     &          /native_rain_mass/cp
++              native_rain_heat=native_rain_heat+native_rain_sensible
++              new_t1(i,k)=new_t1(i,k)
++     &          +(native_rain_heat-native_rain_cooling)
++              deltbar(i)=deltbar(i)
++     &          +(native_rain_heat/dt2)*native_rain_mass
++            endif
+           endif
+         enddo
+       enddo
+ 
+-!LB:                                                                                                                                                                                                                                                  
++      precipitation_enthalpy=1000._kind_phys*rn*0._kind_phys
++     &                 *(native_rain_temperature(:,1)-273.16_kind_phys)
++!LB:
+       if(do_ca)then
+          do i = 1,im
+             rainevap(i)=delqev(i)
+@@ -3561,6 +3842,8 @@ c
+ !           if (k > kb(i) .and. k <= ktcon(i)) then
+             if (k >= kbcon(i) .and. k <= ktcon(i)) then
+               tem  = dellal(i,k) * xmb(i) * dt2
++              tem = tem*(1.0_kind_phys-new_q1(i,k))
++     &                 /(1.0_kind_phys-q(i,k))
+               tem1 = max(0.0, min(1.0, (tcr-new_t1(i,k))*tcrf))
+               tem2 = tem
+               if (new_qtr(i,k,2) > -999.0) then
+@@ -3571,7 +3854,9 @@ c
+                 new_qtr(i,k,1) = new_qtr(i,k,1) + tem
+               endif
+ !             latent heat of fusion of the detrained ice
+-              new_t1(i,k) = new_t1(i,k) + (333580.0_kind_phys/cp) *
++              new_t1(i,k) = new_t1(i,k) + ((333580.0_kind_phys
++     &             +(0._kind_phys-0._kind_phys)
++     &             *(tref(i,k)-273.16_kind_phys))/cp) *
+      &             (1.0_kind_phys-q(i,k))*tem2
+      &             /(1.0_kind_phys-new_q1(i,k))
+             endif
+@@ -3590,23 +3875,12 @@ c
+               new_q1(i,k) = qo(i,k)
+               new_u1(i,k) = uo(i,k)
+               new_v1(i,k) = vo(i,k)
++              new_qtr(i,k,:) = qtr(i,k,:)
+             endif
+           endif
+         enddo
+       enddo
+       if (.not.hwrf_samfdeep) then
+-      do n = 1, ntr
+-         kk = n+2
+-      do k = 1, km
+-        do i = 1, im
+-          if(cnvflg(i) .and. rn(i) <= 0.) then
+-            if (k <= kmax(i)) then
+-              new_qtr(i,k,kk)= ctro(i,k,n)
+-            endif
+-          endif
+-        enddo
+-      enddo
+-      enddo
+       if (do_aerosols) then
+         do n = 1, ntc
+           do k = 2, km1
+@@ -3728,6 +4002,15 @@ c
+       endif ! (.not.hwrf_samfdeep)
+ 
+       ten_t = (new_t1 - t1)/delt
++      do k = 1, km
++        do i = 1, im
++          evaporation_scale(i,k) = 1.0_kind_phys
++          if (new_q1(i,k) /= q1(i,k)) then
++            evaporation_scale(i,k) = (1.0_kind_phys-new_q1(i,k))
++     &                             /(1.0_kind_phys-q1(i,k))
++          endif
++        enddo
++      enddo
+       do n = 2, size(qhost,3)
+         ten_q(:,:,n) = (qhost(:,:,n)*evaporation_scale
+      &                   -qhost(:,:,n))/delt
+@@ -3741,6 +4024,82 @@ c
+       return
+       end subroutine samfdeepcnv_run
+ 
++      pure function native_mixture_capacity(vapor,cloud,host,cp,rd,rv,
++     &                          ntrw,ntsw,ntgl) result(capacity)
++      use machine, only: kind_phys
++      real(kind_phys), intent(in) :: vapor,cloud(:),host(:),cp,rd,rv
++      integer, intent(in) :: ntrw,ntsw,ntgl
++      real(kind_phys) :: capacity,liquid,ice
++      liquid=max(cloud(2),0._kind_phys)/(1._kind_phys-vapor)
++      ice=max(cloud(1),0._kind_phys)/(1._kind_phys-vapor)
++      if(ntrw>0) liquid=liquid+host(ntrw)/(1._kind_phys-host(1))
++      if(ntsw>0) ice=ice+host(ntsw)/(1._kind_phys-host(1))
++      if(ntgl>0) ice=ice+host(ntgl)/(1._kind_phys-host(1))
++      capacity=(cp-rd)*(1._kind_phys+(rv/rd)
++     &  *(vapor/(1._kind_phys-vapor)))+0._kind_phys*liquid
++     &  +0._kind_phys*ice
++      end function native_mixture_capacity
++
+ !> @}
+ 
++
++      pure subroutine native_vapor_borrow_heat(before,after,proxy,
++     & anchor,entry,vapor,cloud,host,mass,phi,cp,rd,rv,
++     & ntrw,ntsw,ntgl,heat)
++      use machine, only: kind_phys
++      real(kind_phys), intent(in) :: before(:,:),after(:,:),proxy(:,:),
++     & anchor(:,:),entry(:,:),vapor(:,:),cloud(:,:,:),host(:,:,:),
++     & mass(:,:),phi(:,:),cp,rd,rv
++      integer, intent(in) :: ntrw,ntsw,ntgl
++      real(kind_phys), intent(out) :: heat(size(before,1),
++     & size(before,2))
++      real(kind_phys) :: sensible(size(before,1),size(before,2)),
++     & take,give,dry,ratio,liquid,ice,capacity,donor,amount,
++     & total,weighted,mean,reference
++      integer :: i,k
++      sensible=0._kind_phys
++      heat=0._kind_phys
++      do i=1,size(before,1)
++        total=0._kind_phys
++        weighted=0._kind_phys
++        do k=1,size(before,2)
++          take=max(before(i,k)-after(i,k),0._kind_phys)
++          if(take>0._kind_phys) then
++            dry=1._kind_phys-entry(i,k)
++            ratio=before(i,k)/dry
++            liquid=max(cloud(i,k,2),0._kind_phys)
++     &             /(1._kind_phys-vapor(i,k))
++            ice=max(cloud(i,k,1),0._kind_phys)
++     &             /(1._kind_phys-vapor(i,k))
++            if(ntrw>0) liquid=liquid+host(i,k,ntrw)
++     &                        /(1._kind_phys-host(i,k,1))
++            if(ntsw>0) ice=ice+host(i,k,ntsw)
++     &                        /(1._kind_phys-host(i,k,1))
++            if(ntgl>0) ice=ice+host(i,k,ntgl)
++     &                        /(1._kind_phys-host(i,k,1))
++            capacity=(cp-rd)*(1._kind_phys+(rv/rd)*ratio)
++     &              +0._kind_phys*liquid+0._kind_phys*ice
++            donor=anchor(i,k)+cp*(proxy(i,k)-anchor(i,k))
++     &                         /(dry*capacity)
++            sensible(i,k)=((cp-rd)*(rv/rd)+rv)*(donor-273.16_kind_phys)
++          endif
++          amount=mass(i,k)*take
++          total=total+amount
++          weighted=weighted+amount*(sensible(i,k)+phi(i,k))
++        enddo
++        mean=0._kind_phys
++        if(total>0._kind_phys) mean=weighted/total
++        do k=1,size(before,2)
++          if(after(i,k)/=before(i,k)) then
++            take=max(before(i,k)-after(i,k),0._kind_phys)
++            give=max(after(i,k)-before(i,k),0._kind_phys)
++            reference=rv*273.16_kind_phys-((cp-rd)*(rv/rd))
++     &                        *(anchor(i,k)-273.16_kind_phys)
++            heat(i,k)=give*(mean+reference-phi(i,k))
++     &                   -take*(sensible(i,k)+reference)
++          endif
++        enddo
++      enddo
++      end subroutine native_vapor_borrow_heat
++
+       end module samfdeepcnv
+diff --git a/physics/CONV/SAMF/samfdeepcnv.meta b/physics/CONV/SAMF/samfdeepcnv.meta
+index bfa872f..ec0409b 100644
+--- a/physics/CONV/SAMF/samfdeepcnv.meta
++++ b/physics/CONV/SAMF/samfdeepcnv.meta
+@@ -314,6 +314,35 @@
+   type = real
+   kind = kind_phys
+   intent = in
++[precipitation_enthalpy]
++  standard_name = deep_convection_precipitation_enthalpy_amount
++  long_name = paired convective liquid precipitation enthalpy
++  units = J m-2
++  dimensions = (horizontal_loop_extent)
++  type = real
++  kind = kind_phys
++  intent = out
++[ntrw]
++  standard_name = index_of_rain_mixing_ratio_in_tracer_concentration_array
++  long_name = tracer index for rain water
++  units = index
++  dimensions = ()
++  type = integer
++  intent = in
++[ntsw]
++  standard_name = index_of_snow_mixing_ratio_in_tracer_concentration_array
++  long_name = tracer index for snow water
++  units = index
++  dimensions = ()
++  type = integer
++  intent = in
++[ntgl]
++  standard_name = index_of_graupel_mixing_ratio_in_tracer_concentration_array
++  long_name = tracer index for graupel
++  units = index
++  dimensions = ()
++  type = integer
++  intent = in
+ [qhost]
+   standard_name = tracer_concentration
+   long_name = host tracer concentration
+diff --git a/physics/CONV/SAMF/samfshalcnv.f b/physics/CONV/SAMF/samfshalcnv.f
+index 670223c..4c9a9ae 100644
+--- a/physics/CONV/SAMF/samfshalcnv.f
++++ b/physics/CONV/SAMF/samfshalcnv.f
+@@ -59,7 +59,8 @@
+      &     ten_q, dot,ncloud,hpbl,ud_mf,dt_mf,cnvw,cnvc,                &
+      &     clam,c0s,c1,evef,pgcon,asolfac,hwrf_samfshal,                & 
+      &     sigmain,sigmaout,omegain,omegaout,betadcu,betamcu,betascu,   &
+-     &     cat_adj_shal,errmsg,errflg,tref,qhost)
++     &     cat_adj_shal,errmsg,errflg,tref,qhost,ntrw,ntsw,ntgl,
++     &     precipitation_enthalpy)
+ !
+       use machine , only : kind_phys
+       use funcphys , only : fpvs
+@@ -90,6 +91,8 @@
+       real(kind=kind_phys), intent(in) :: tref(:,:), t1(:,:)
+       real(kind=kind_phys), intent(in) :: u1(:,:), v1(:,:)
+       real(kind=kind_phys), intent(in) :: qhost(:,:,:)
++      integer, intent(in) :: ntrw,ntsw,ntgl
++      real(kind_phys), intent(out) :: precipitation_enthalpy(:)
+       real(kind=kind_phys) :: evaporation_scale(im,km)
+ !
+       integer, intent(out) :: kbot(:), ktop(:)
+@@ -249,9 +252,32 @@ c  cloud water
+ !     on environmental subsidence and uplifting
+ !
+       real(kind=kind_phys) q_diff(im,0:km-1), e_diff(im,0:km-1,ntr),
+-     &                     flxtvd(im,km-1)
+-      real(kind=kind_phys) rrkp, phkp
++     &                     flxtvd(im,km-1),
++     &                     hflxtvd(im,0:km-1)
++      real(kind=kind_phys) native_environment_heat(im,km),
++     &                     native_return_lower(im,0:km-1),
++     &                     native_return_upper(im,0:km-1),
++     &                     native_return_temperature,
++     &                     native_return_vapor_ratio
++      real(kind=kind_phys) native_plume_heat(im,km),
++     & native_plume_flux(im,0:km),native_plume_vapor,
++     & native_plume_temperature,native_plume_gamma,
++     & native_plume_reference_change
++      real(kind=kind_phys) native_launch_ratio
++      real(kind=kind_phys) rrkp, phkp,native_up_water,
++     & native_rain_in,native_rain_upper,native_rain_lower,
++     & native_rain_mass,native_rain_heat
++      real(kind=kind_phys) native_liquid_flux(im,0:km),
++     & native_liquid_rate,native_rain_rate,native_capacity(im,km),
++     & native_rain_temperature(im,km),native_rain_cooling,
++     & native_rain_sensible,native_rain_upper_temperature
++
++      real(kind=kind_phys) native_water_lower(im,0:km),
++     & native_water_upper(im,0:km),native_water_flux,
++     & native_water_face
+       real(kind=kind_phys) tsumn(im), tsump(im), rtnp(im)
++      real(kind=kind_phys) native_borrow_heat(im,km),
++     & native_borrow_before(im,km)
+ !
+       logical do_aerosols, totflg, cnvflg(im), flg(im)
+ !
+@@ -265,6 +291,7 @@ c  cloud water
+      & new_q1(im,km), new_qtr(im,km,nn)
+ 
+       ten_t = 0._kind_phys
++      precipitation_enthalpy=0._kind_phys
+       ten_u = 0._kind_phys
+       ten_v = 0._kind_phys
+       ten_q = 0._kind_phys
+@@ -1877,6 +1904,77 @@ c
+       enddo
+       endif
+ !
++! Native vapor calorics before environmental return changes dellaq.
++      native_plume_heat=0._kind_phys
++      native_plume_flux=0._kind_phys
++      native_liquid_flux=0._kind_phys
++      do k=1,km
++        do i=1,im
++          native_capacity(i,k)=native_mixture_capacity(q1(i,k),
++     &      qtr(i,k,:),qhost(i,k,:),cp,rd,rv,ntrw,ntsw,ntgl)
++        enddo
++      enddo
++      native_water_lower=0._kind_phys
++      native_water_upper=0._kind_phys
++      do k=1,km1
++        do i=1,im
++          if(cnvflg(i).and.k>=kb(i).and.k<ktcon(i)) then
++            native_plume_vapor=qcko(i,k)
++            if(k>kb(i).and.k>=kbcon(i)) then
++              native_plume_gamma=el2orc*qeso(i,k)/(to(i,k)**2)
++              native_plume_vapor=min(qcko(i,k),qeso(i,k)
++     &          +native_plume_gamma*dbyo(i,k)
++     &          /(hvap*(1._kind_phys+native_plume_gamma)))
++            endif
++            native_plume_temperature=(hcko(i,k)-grav*zi(i,k)
++     &        -hvap*native_plume_vapor)/cp
++            if(k==kb(i).and.eta(i,k)/=0._kind_phys) then
++              native_launch_ratio=q1(i,k+1)/(1._kind_phys-q1(i,k+1))
++              native_plume_temperature=tref(i,k+1)
++     &          +cp*(t1(i,k+1)-tref(i,k+1))
++     &          /((1._kind_phys-q(i,k+1))*native_capacity(i,k+1))
++            endif
++            native_plume_flux(i,k)=((cp-rd)*(rv/rd)+rv)
++     &        *(native_plume_temperature-273.16_kind_phys)
++     &        *(-eta(i,k)*native_plume_vapor)
++            native_up_water=qcko(i,k)
++            if(k==ktcon(i)-1) then
++              native_up_water=native_up_water+qlko_ktcon(i)
++            endif
++            native_liquid_flux(i,k)=0._kind_phys
++     &        *(native_plume_temperature-273.16_kind_phys)
++     &        *(-eta(i,k)*(native_up_water-native_plume_vapor))
++            native_water_flux=-eta(i,k)*native_up_water
++            native_water_face=0.5_kind_phys*(phil(i,k)+phil(i,k+1))
++            native_water_lower(i,k)=(native_water_face-phil(i,k))
++     &        *native_water_flux
++            native_water_upper(i,k)=(native_water_face-phil(i,k+1))
++     &        *native_water_flux
++          endif
++        enddo
++      enddo
++      do k=2,km
++        do i=1,im
++          if(cnvflg(i).and.k>kb(i).and.k<=ktcon(i)) then
++            dp=1000._kind_phys*del(i,k)
++            native_plume_reference_change=rv*273.16_kind_phys
++     &        -((cp-rd)*(rv/rd))*(tref(i,k)-273.16_kind_phys)
++            native_plume_heat(i,k)=
++     &        (native_plume_flux(i,k)-native_plume_flux(i,k-1))
++     &        /(dp/grav)+native_plume_reference_change*dellaq(i,k)
++            native_rain_rate=0._kind_phys
++            if(k<ktcon(i)) native_rain_rate=pwo(i,k)*grav/dp
++            native_liquid_rate=dellal(i,k)+native_rain_rate
++            native_plume_heat(i,k)=native_plume_heat(i,k)
++     &        +((native_liquid_flux(i,k)-native_liquid_flux(i,k-1))
++     &        /(dp/grav)-0._kind_phys
++     &        *(tref(i,k)-273.16_kind_phys)*native_liquid_rate)
++            native_plume_heat(i,k)=native_plume_heat(i,k)
++     &        +(native_water_lower(i,k)-native_water_upper(i,k-1))
++     &        /(dp/grav)
++          endif
++        enddo
++      enddo
+ ! compute change rates due to environmental subsidence & uplift
+ !     using a positive definite TVD flux-limiter scheme
+ !
+@@ -1902,6 +2000,12 @@ c
+       enddo
+ !
+       flxtvd = 0.
++      hflxtvd = 0.
++      native_environment_heat = 0._kind_phys
++      native_water_lower=0._kind_phys
++      native_water_upper=0._kind_phys
++      native_return_lower = 0._kind_phys
++      native_return_upper = 0._kind_phys
+       do k = 1, km1
+         do i = 1, im
+           if(cnvflg(i) .and.
+@@ -1913,7 +2017,27 @@ c
+               phkp = (rrkp+abs(rrkp)) / (1.+abs(rrkp))
+               tem1 = q1(i,k+1) +
+      &                   phkp*(qo(i,k)-q1(i,k+1))
++!             Pair the lower sink with the actual plume launch humidity.
++              if (k == kb(i)) tem1 = qo(i,k)
+               flxtvd(i,k) = eta(i,k) * tem1
++! Use the water face in the latent part of environmental heat transport.
++              hflxtvd(i,k) = hvap *
++     &            (flxtvd(i,k)-eta(i,k)*qo(i,k))
++              native_return_vapor_ratio=q1(i,k+1)
++     &          /(1._kind_phys-q1(i,k+1))
++              native_return_temperature=tref(i,k+1)
++     &          +cp*(t1(i,k+1)-tref(i,k+1))
++     &          /((1._kind_phys-q(i,k+1))*native_capacity(i,k+1))
++           native_return_lower(i,k)=(rv*tref(i,k)+((cp-rd)*(rv/rd)+rv)
++     &          *(native_return_temperature-tref(i,k)))*flxtvd(i,k)
++           native_return_upper(i,k)=(rv*tref(i,k+1)+((cp-rd)*(rv/rd)+rv)
++     &          *(native_return_temperature-tref(i,k+1)))
++     &          *flxtvd(i,k)
++              native_water_face=0.5_kind_phys*(phil(i,k)+phil(i,k+1))
++              native_water_lower(i,k)=(native_water_face-phil(i,k))
++     &          *flxtvd(i,k)
++              native_water_upper(i,k)=(native_water_face-phil(i,k+1))
++     &          *flxtvd(i,k)
+             endif
+           endif
+         enddo
+@@ -1926,6 +2050,14 @@ c
+              dp = 1000. * del(i,k)
+              dellaq(i,k) = dellaq(i,k) +
+      &           (flxtvd(i,k) - flxtvd(i,k-1)) * grav/dp
++             dellah(i,k) = dellah(i,k) +
++     &           (hflxtvd(i,k)-hflxtvd(i,k-1)) / (dp/grav)
++             native_environment_heat(i,k)=
++     &         (native_return_lower(i,k)-native_return_upper(i,k-1))
++     &         /(dp/grav)
++             native_environment_heat(i,k)=native_environment_heat(i,k)
++     &         +(native_water_lower(i,k)-native_water_upper(i,k-1))
++     &         /(dp/grav)
+           endif
+         enddo
+       enddo
+@@ -1969,6 +2101,7 @@ c
+                 phkp = (rrkp+abs(rrkp)) / (1.+abs(rrkp))
+                 tem1 = ctr(i,k+1,n) +
+      &                     phkp*(ctro(i,k,n)-ctr(i,k+1,n))
++                if (k == kb(i)) tem1 = ctro(i,k,n)
+                 flxtvd(i,k) = eta(i,k) * tem1
+               endif
+             endif
+@@ -2152,6 +2285,32 @@ c
+ c!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+ c
+ !> - Calculate the temperature tendency from the moist static energy and specific humidity tendencies.
++!     Feedback and borrowing carry amounts on frozen pressure mass.
++      do k = 1, km
++        do i = 1, im
++          if (cnvflg(i)) then
++            if (k > kb(i) .and. k <= ktcon(i)) then
++              new_q1(i,k) = new_q1(i,k)*(1.0_kind_phys-q(i,k))
++     &                     /(1.0_kind_phys-new_q1(i,k))
++              ptem = (1.0_kind_phys-q(i,k))
++     &              /(1.0_kind_phys-q1(i,k))
++              do n = 1, nn
++                if (n /= ntk) then
++                  if (n > 2 .or.
++     &                new_qtr(i,k,n) > -999.0_kind_phys) then
++                    new_qtr(i,k,n) = new_qtr(i,k,n)*ptem
++                  endif
++                endif
++              enddo
++              if (.not.hwrf_samfshal) then
++                do n = 1, ntr
++                  if (n+2 /= ntk) ctr(i,k,n) = ctr(i,k,n)*ptem
++                enddo
++              endif
++            endif
++          endif
++        enddo
++      enddo
+ !> - Update the temperature, specific humidity, and horiztonal wind state variables by multiplying the cloud base mass flux-normalized tendencies by the cloud base mass flux.
+ !> - Accumulate column-integrated tendencies.
+       do i = 1, im
+@@ -2173,9 +2332,13 @@ c
+         do i = 1, im
+           if (cnvflg(i)) then
+             if(k > kb(i) .and. k <= ktcon(i)) then
+-              dellat = (dellah(i,k) - hvap * dellaq(i,k)) / cp
++              dellat = (dellah(i,k) - hvap * dellaq(i,k)
++     &          +native_environment_heat(i,k)
++     &          +native_plume_heat(i,k)) / cp
+               new_t1(i,k) = t1(i,k) + dellat * xmb(i) * dt2
+-              new_q1(i,k) = q1(i,k) + dellaq(i,k) * xmb(i) * dt2
++              ptem = q1(i,k)*(1.0_kind_phys-q(i,k))
++     &              /(1.0_kind_phys-q1(i,k))
++              new_q1(i,k) = ptem + dellaq(i,k) * xmb(i) * dt2
+ !             tem = 1./rcs(i)
+ !             u1(i,k) = u1(i,k) + dellau(i,k) * xmb(i) * dt2 * tem
+ !             v1(i,k) = v1(i,k) + dellav(i,k) * xmb(i) * dt2 * tem
+@@ -2197,6 +2360,7 @@ c
+ !   positive values within the mass-flux transport layers
+ !
+       do i = 1,im
++        native_borrow_before(i,:)=new_q1(i,:)
+         tsumn(i) = 0.
+         tsump(i) = 0.
+         rtnp(i) = 1.
+@@ -2243,6 +2407,10 @@ c
+         enddo
+       enddo
+ !
++      call native_vapor_borrow_heat(native_borrow_before,
++     & new_q1,new_t1,tref,q,q1,qtr,qhost,
++     & delp/grav,phil,cp,rd,rv,ntrw,ntsw,ntgl,native_borrow_heat)
++      new_t1=new_t1+native_borrow_heat/cp
+       if (.not.hwrf_samfshal) then
+ !
+       indx = ntk - 2
+@@ -2252,7 +2420,12 @@ c
+          do i = 1, im
+            if (cnvflg(i)) then
+              if(k > kb(i) .and. k <= ktcon(i)) then
+-               ctr(i,k,n) = ctr(i,k,n)+dellae(i,k,n)*xmb(i)*dt2
++               if (n == indx) then
++                 ptem = dellae(i,k,n)/(1.0_kind_phys-q(i,k))
++                 ctr(i,k,n) = ctr(i,k,n)+ptem*xmb(i)*dt2
++               else
++                 ctr(i,k,n) = ctr(i,k,n)+dellae(i,k,n)*xmb(i)*dt2
++               endif
+                dp = 1000. * del(i,k)
+                delebar(i,n)=delebar(i,n)+dellae(i,k,n)*xmb(i)*dp/grav
+              endif
+@@ -2273,12 +2446,8 @@ c
+             if (cnvflg(i)) then
+               if(k > kb(i) .and. k <= ktcon(i)) then
+                 if(n == indx) then
+-                  if(k > 1) then
+-                    dz = zi(i,k) - zi(i,k-1)
+-                  else
+-                    dz = zi(i,k)
+-                  endif
+-                  tem = ctr(i,k,n) * dz
++                  tem = ctr(i,k,n) * delp(i,k) / grav
++     &                  *(1.0_kind_phys-q(i,k))
+                 else
+                   tem = ctr(i,k,n) * delp(i,k) / grav
+                 endif
+@@ -2377,6 +2546,32 @@ c
+       endif
+ !
+ !> - Recalculate saturation specific humidity using the updated temperature.
++!     Restore gas-specific tracers only after positivity borrowing.
++      do k = 1, km
++        do i = 1, im
++          if (cnvflg(i)) then
++            if (k > kb(i) .and. k <= ktcon(i)) then
++              new_q1(i,k) = new_q1(i,k)
++     &          /((1.0_kind_phys-q(i,k))+new_q1(i,k))
++              ptem = (1.0_kind_phys-new_q1(i,k))
++     &              /(1.0_kind_phys-q(i,k))
++              do n = 1, nn
++                if (n /= ntk) then
++                  if (n > 2 .or.
++     &                new_qtr(i,k,n) > -999.0_kind_phys) then
++                    new_qtr(i,k,n) = new_qtr(i,k,n)*ptem
++                  endif
++                endif
++              enddo
++              if (.not.hwrf_samfshal) then
++                do n = 1, ntr
++                  if (n+2 /= ntk) ctr(i,k,n) = ctr(i,k,n)*ptem
++                enddo
++              endif
++            endif
++          endif
++        enddo
++      enddo
+       do k = 1, km
+         do i = 1, im
+           if (cnvflg(i)) then
+@@ -2409,6 +2604,15 @@ c
+ c
+ c evaporating rain
+ c
++      do k=1,km
++        do i=1,im
++          native_rain_temperature(i,k)=tref(i,k)
++     &      +cp*(new_t1(i,k)-tref(i,k))
++     &      /((1._kind_phys-q(i,k))*native_mixture_capacity(
++     &      new_q1(i,k),new_qtr(i,k,:),qhost(i,k,:),cp,rd,rv,
++     &      ntrw,ntsw,ntgl))
++        enddo
++      enddo
+ !> - Determine the evaporation of the convective precipitation and update the integrated convective precipitation.
+ !> - Update state temperature and moisture to account for evaporation of convective precipitation.
+ !> - Update column-integrated tendencies to account for evaporation of convective precipitation.
+@@ -2418,6 +2622,8 @@ c
+             deltv(i) = 0.
+             delq(i) = 0.
+             qevap(i) = 0.
++            native_rain_in=rn(i)
++            native_rain_cooling=0._kind_phys
+             if(cnvflg(i)) then
+               if(k < ktcon(i) .and. k > kb(i)) then
+                 rn(i) = rn(i) + pwo(i,k) * xmb(i) * .001 * dt2
+@@ -2465,8 +2671,9 @@ c
+                   endif
+                 enddo
+                 dq = 2500000.0_kind_phys-rv*273.16_kind_phys
+-     &            +(cp-rd)*(rv/rd)*(tref(i,k)-273.16_kind_phys)
+-                new_t1(i,k) = new_t1(i,k) - (dq/cp)*qevap(i)
++     &            +((cp-rd)*(rv/rd))
++     &            *(tref(i,k)-273.16_kind_phys)
++                native_rain_cooling=(dq/cp)*qevap(i)
+                 deltv(i) = - (dq/cp)*qevap(i)/dt2
+                 delq(i) =  + qevap(i)/dt2
+                 delqev(i) = delqev(i) + tem * qevap(i)
+@@ -2474,6 +2681,33 @@ c
+               delqbar(i) = delqbar(i) + delq(i)  * factor
+               deltbar(i) = deltbar(i) + deltv(i) * factor
+             endif
++            if(cnvflg(i)) then
++              native_rain_upper=phil(i,k)
++              if(k<km) native_rain_upper=0.5_kind_phys
++     &          *(phil(i,k)+phil(i,k+1))
++              native_rain_lower=0._kind_phys
++              if(k>1) native_rain_lower=0.5_kind_phys
++     &          *(phil(i,k-1)+phil(i,k))
++              native_rain_mass=(1000._kind_phys*del(i,k))/grav
++              native_rain_heat=
++     &          ((native_rain_upper-phil(i,k))
++     &          *(1000._kind_phys*native_rain_in)
++     &          -(native_rain_lower-phil(i,k))
++     &          *(1000._kind_phys*rn(i)))/native_rain_mass/cp
++              native_rain_upper_temperature=
++     &          native_rain_temperature(i,min(k+1,km))
++              native_rain_sensible=0._kind_phys
++     &          *(1000._kind_phys*native_rain_in
++     &          *(native_rain_upper_temperature-tref(i,k))
++     &          -1000._kind_phys*rn(i)
++     &          *(native_rain_temperature(i,k)-tref(i,k)))
++     &          /native_rain_mass/cp
++              native_rain_heat=native_rain_heat+native_rain_sensible
++              new_t1(i,k)=new_t1(i,k)
++     &          +(native_rain_heat-native_rain_cooling)
++              deltbar(i)=deltbar(i)
++     &          +(native_rain_heat/dt2)*native_rain_mass
++            endif
+           endif
+         enddo
+       enddo
+@@ -2548,6 +2782,8 @@ c
+ !           if (k > kb(i) .and. k <= ktcon(i)) then
+             if (k >= kbcon(i) .and. k <= ktcon(i)) then
+               tem  = dellal(i,k) * xmb(i) * dt2
++              tem = tem*(1.0_kind_phys-new_q1(i,k))
++     &                 /(1.0_kind_phys-q(i,k))
+               tem1 = max(0.0, min(1.0, (tcr-new_t1(i,k))*tcrf))
+               tem2 = tem
+               if (new_qtr(i,k,2) > -999.0) then
+@@ -2558,7 +2794,9 @@ c
+                 new_qtr(i,k,1) = new_qtr(i,k,1) + tem
+               endif
+ !             latent heat of fusion of the detrained ice
+-              new_t1(i,k) = new_t1(i,k) + (333580.0_kind_phys/cp) *
++              new_t1(i,k) = new_t1(i,k) + ((333580.0_kind_phys
++     &             +(0._kind_phys-0._kind_phys)
++     &             *(tref(i,k)-273.16_kind_phys))/cp) *
+      &             (1.0_kind_phys-q(i,k))*tem2
+      &             /(1.0_kind_phys-new_q1(i,k))
+             endif
+@@ -2631,9 +2869,20 @@ c
+       endif
+       endif
+ !!
+-      ten_t = (new_t1 - t1)/delt 
++      precipitation_enthalpy=1000._kind_phys*rn*0._kind_phys
++     &                 *(native_rain_temperature(:,1)-273.16_kind_phys)
++      ten_t = (new_t1 - t1)/delt
+       ten_u = (new_u1 - u1)/delt 
+       ten_v = (new_v1 - v1)/delt
++      do k = 1, km
++        do i = 1, im
++          evaporation_scale(i,k) = 1.0_kind_phys
++          if (new_q1(i,k) /= q1(i,k)) then
++            evaporation_scale(i,k) = (1.0_kind_phys-new_q1(i,k))
++     &                             /(1.0_kind_phys-q1(i,k))
++          endif
++        enddo
++      enddo
+       do n = 2, size(qhost,3)
+         ten_q(:,:,n) = (qhost(:,:,n)*evaporation_scale
+      &                   -qhost(:,:,n))/delt
+@@ -2644,6 +2893,81 @@ c
+ 
+       return
+       end subroutine samfshalcnv_run
++      pure function native_mixture_capacity(vapor,cloud,host,cp,rd,rv,
++     &                          ntrw,ntsw,ntgl) result(capacity)
++      use machine, only: kind_phys
++      real(kind_phys), intent(in) :: vapor,cloud(:),host(:),cp,rd,rv
++      integer, intent(in) :: ntrw,ntsw,ntgl
++      real(kind_phys) :: capacity,liquid,ice
++      liquid=max(cloud(2),0._kind_phys)/(1._kind_phys-vapor)
++      ice=max(cloud(1),0._kind_phys)/(1._kind_phys-vapor)
++      if(ntrw>0) liquid=liquid+host(ntrw)/(1._kind_phys-host(1))
++      if(ntsw>0) ice=ice+host(ntsw)/(1._kind_phys-host(1))
++      if(ntgl>0) ice=ice+host(ntgl)/(1._kind_phys-host(1))
++      capacity=(cp-rd)*(1._kind_phys+(rv/rd)
++     &  *(vapor/(1._kind_phys-vapor)))+0._kind_phys*liquid
++     &  +0._kind_phys*ice
++      end function native_mixture_capacity
+ !> @}
++
++      pure subroutine native_vapor_borrow_heat(before,after,proxy,
++     & anchor,entry,vapor,cloud,host,mass,phi,cp,rd,rv,
++     & ntrw,ntsw,ntgl,heat)
++      use machine, only: kind_phys
++      real(kind_phys), intent(in) :: before(:,:),after(:,:),proxy(:,:),
++     & anchor(:,:),entry(:,:),vapor(:,:),cloud(:,:,:),host(:,:,:),
++     & mass(:,:),phi(:,:),cp,rd,rv
++      integer, intent(in) :: ntrw,ntsw,ntgl
++      real(kind_phys), intent(out) :: heat(size(before,1),
++     & size(before,2))
++      real(kind_phys) :: sensible(size(before,1),size(before,2)),
++     & take,give,dry,ratio,liquid,ice,capacity,donor,amount,
++     & total,weighted,mean,reference
++      integer :: i,k
++      sensible=0._kind_phys
++      heat=0._kind_phys
++      do i=1,size(before,1)
++        total=0._kind_phys
++        weighted=0._kind_phys
++        do k=1,size(before,2)
++          take=max(before(i,k)-after(i,k),0._kind_phys)
++          if(take>0._kind_phys) then
++            dry=1._kind_phys-entry(i,k)
++            ratio=before(i,k)/dry
++            liquid=max(cloud(i,k,2),0._kind_phys)
++     &             /(1._kind_phys-vapor(i,k))
++            ice=max(cloud(i,k,1),0._kind_phys)
++     &             /(1._kind_phys-vapor(i,k))
++            if(ntrw>0) liquid=liquid+host(i,k,ntrw)
++     &                        /(1._kind_phys-host(i,k,1))
++            if(ntsw>0) ice=ice+host(i,k,ntsw)
++     &                        /(1._kind_phys-host(i,k,1))
++            if(ntgl>0) ice=ice+host(i,k,ntgl)
++     &                        /(1._kind_phys-host(i,k,1))
++            capacity=(cp-rd)*(1._kind_phys+(rv/rd)*ratio)
++     &              +0._kind_phys*liquid+0._kind_phys*ice
++            donor=anchor(i,k)+cp*(proxy(i,k)-anchor(i,k))
++     &                         /(dry*capacity)
++            sensible(i,k)=((cp-rd)*(rv/rd)+rv)*(donor-273.16_kind_phys)
++          endif
++          amount=mass(i,k)*take
++          total=total+amount
++          weighted=weighted+amount*(sensible(i,k)+phi(i,k))
++        enddo
++        mean=0._kind_phys
++        if(total>0._kind_phys) mean=weighted/total
++        do k=1,size(before,2)
++          if(after(i,k)/=before(i,k)) then
++            take=max(before(i,k)-after(i,k),0._kind_phys)
++            give=max(after(i,k)-before(i,k),0._kind_phys)
++            reference=rv*273.16_kind_phys-((cp-rd)*(rv/rd))
++     &                        *(anchor(i,k)-273.16_kind_phys)
++            heat(i,k)=give*(mean+reference-phi(i,k))
++     &                   -take*(sensible(i,k)+reference)
++          endif
++        enddo
++      enddo
++      end subroutine native_vapor_borrow_heat
++
+       end module samfshalcnv
+ 
+diff --git a/physics/CONV/SAMF/samfshalcnv.meta b/physics/CONV/SAMF/samfshalcnv.meta
+index 7b986ec..a781357 100644
+--- a/physics/CONV/SAMF/samfshalcnv.meta
++++ b/physics/CONV/SAMF/samfshalcnv.meta
+@@ -314,6 +314,35 @@
+   type = real
+   kind = kind_phys
+   intent = in
++[precipitation_enthalpy]
++  standard_name = shallow_convection_precipitation_enthalpy_amount
++  long_name = paired convective liquid precipitation enthalpy
++  units = J m-2
++  dimensions = (horizontal_loop_extent)
++  type = real
++  kind = kind_phys
++  intent = out
++[ntrw]
++  standard_name = index_of_rain_mixing_ratio_in_tracer_concentration_array
++  long_name = tracer index for rain water
++  units = index
++  dimensions = ()
++  type = integer
++  intent = in
++[ntsw]
++  standard_name = index_of_snow_mixing_ratio_in_tracer_concentration_array
++  long_name = tracer index for snow water
++  units = index
++  dimensions = ()
++  type = integer
++  intent = in
++[ntgl]
++  standard_name = index_of_graupel_mixing_ratio_in_tracer_concentration_array
++  long_name = tracer index for graupel
++  units = index
++  dimensions = ()
++  type = integer
++  intent = in
+ [qhost]
+   standard_name = tracer_concentration
+   long_name = host tracer concentration
+diff --git a/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_DCNV_generic_post.F90 b/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_DCNV_generic_post.F90
+index 51446d6..e6babd8 100644
+--- a/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_DCNV_generic_post.F90
++++ b/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_DCNV_generic_post.F90
+@@ -259,8 +259,8 @@
+           endif
+           dry_qv_correction = (reconciled_qv - source_qv) / &
+                ((1.0_kind_phys - reconciled_qv) * (1.0_kind_phys - source_qv))
+-          latent_heat = con_hvap - con_rv * 273.16_kind_phys + &
+-               (con_cp - con_rd) * (con_rv / con_rd) * (tref(i,k) - 273.16_kind_phys)
++          latent_heat = ((con_cp-con_rd)*(con_rv/con_rd)) * (tref(i,k) - 273.16_kind_phys) + &
++               con_hvap - con_rv * 273.16_kind_phys
+           temperature_correction = -(1.0_kind_phys - q(i,k)) * &
+                (latent_heat * dry_qv_correction) / con_cp
+           if (reconciled_qv == 0.0_kind_phys .and. source_qv + requested_qv_correction < 0.0_kind_phys) then
+diff --git a/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_SCNV_generic_post.F90 b/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_SCNV_generic_post.F90
+index a7654d8..c8b6408 100644
+--- a/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_SCNV_generic_post.F90
++++ b/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_SCNV_generic_post.F90
+@@ -251,8 +251,8 @@
+           endif
+           dry_qv_correction = (reconciled_qv - source_qv) / &
+                ((1.0_kind_phys - reconciled_qv) * (1.0_kind_phys - source_qv))
+-          latent_heat = con_hvap - con_rv * 273.16_kind_phys + &
+-               (con_cp - con_rd) * (con_rv / con_rd) * (tref(i,k) - 273.16_kind_phys)
++          latent_heat = ((con_cp-con_rd)*(con_rv/con_rd)) * (tref(i,k) - 273.16_kind_phys) + &
++               con_hvap - con_rv * 273.16_kind_phys
+           temperature_correction = -(1.0_kind_phys - q(i,k)) * &
+                (latent_heat * dry_qv_correction) / con_cp
+           if (reconciled_qv == 0.0_kind_phys .and. source_qv + requested_qv_correction < 0.0_kind_phys) then

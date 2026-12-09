@@ -91,13 +91,13 @@ _CAPABILITIES: dict[str, Any] = {
         "process_model": ["distributed", "MPI"],
         "workflows": ["IAU", "DA"],
         "dtypes": ["float32"],
-        "devices": ["mps", "cuda"],
+        "devices": ["mps", "cuda", "xpu"],
     },
     "contracts": {"history": HISTORY_CONTRACT, "restart": RESTART_CONTRACT},
     "experimental": {
         "opt_in": "experimental=True / --experimental",
         "qualified_release_support": False,
-        "devices": ["cpu", "cuda", "mps"],
+        "devices": ["cpu", "cuda", "xpu", "mps"],
         "dtypes": ["float32", "float64"],
         "constraints": ["MPS float32 only", "dycore only", "partitioned runs through the Python API only"],
     },
@@ -158,7 +158,7 @@ def validate_runtime_request(
     """Raise ``MpasUnsupportedCapabilityError`` for a device, dtype or scope outside the table."""
 
     experimental_request = experimental and (
-        (device in {"cpu", "cuda"} and dtype in {"float32", "float64"})
+        (device in {"cpu", "cuda", "xpu"} and dtype in {"float32", "float64"})
         or (device == "mps" and dtype == "float32")
     )
     if device != "cpu" and not experimental_request:

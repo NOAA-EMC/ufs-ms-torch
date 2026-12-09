@@ -21,20 +21,24 @@ import json
 import math
 import os
 import re
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
 from struct import Struct
+from typing import Any
 
 import f90nml
 import numpy as np
 import torch
+import torch.distributed as dist
 from gfs_surface_layer_torch.driver import fpvs_table_like
 from mpas_pytorch import atmosphere_model
 from mpas_pytorch.ic_loader import load_config_from_namelist, load_initial_state
 from mpas_pytorch.initialization import resolve_len_disp
+from mpas_pytorch.distributed.partition import partition_read_rows
+from mpas_pytorch.distributed.setup import mesh_max, rows_per_rank
 from mpas_pytorch.state import mark_complete_step_boundary
 from netCDF4 import Dataset
 from noahmp_land_surface_torch.tables import (
@@ -72,7 +76,7 @@ from . import (
     prepare_timestep_clock,
 )
 from .land import prepare_noahmp_coupled_case
-from .initialization import RADIATION_DATA_HOURS, V17_DATA_YEARS
+from .initialization import RADIATION_DATA_HOURS, V17_DATA_YEARS, validate_gwd_suite
 
 TRACERS = ("qv", "qc", "qr", "qi", "qs", "qg", "ni", "nr", "sgs_tke", "o3mr")
 OZONE_SHA256 = "41315c2c3ae49311a6e2ca36b0e08ace6242e1d15cf3ae08f2f90644094a5cc5"  # global_o3prdlos.f77
@@ -283,6 +287,11 @@ def load_ozone_table(asset, *, expected_sha256: str, device="cpu") -> Prognostic
     )
 
 
+def case_grid(run_dir: Path) -> Path:
+    """The mesh file of a runtime folder."""
+    return _ic_and_grid(Path(run_dir), f90nml.read(Path(run_dir) / "input.nml"), None)[2]
+
+
 def _ic_and_grid(run_dir: Path, namelist, ic_name: str | None) -> tuple[Path, str, Path]:
     """The initial conditions, the mesh name in their file name and the mesh file."""
     ic = run_dir / (ic_name or namelist["atmos_model_nml"]["ic_filename"])
@@ -447,12 +456,63 @@ def build_native_case(
     *,
     ic_name: str | None = None,
     physics_overrides: dict | None = None,
+    boundary_marker: bool = True,
+    rank_rows: RankRows | None = None,
 ) -> dict:
     """Operands of the cold coupled cycle on CPU, float64, one rank, every column of the mesh.
 
     ``output`` receives the merged MPAS namelist. ``physics_overrides`` replaces
     ``gfs_physics_nml`` entries (for example ``{"ldiag3d": False}``).
+    ``boundary_marker=False`` leaves the native state unmarked (``mark_complete_step_boundary``): the marker holds a
+    byte copy of the whole native state and mesh (9.1 of 20.7 GiB at x1.163842), and a case that is partitioned at
+    once drops it (``distributed._partition_input``).
+    ``rank_rows``: build only this rank's shard of the case (``distributed.load_distributed_case``), from the
+    rank's rows of the files; the shard equals ``distributed.partition_coupled_case`` of the whole case.
     """
+    if rank_rows is None:
+        return _build_native_case(run_dir, output, ic_name=ic_name, physics_overrides=physics_overrides,
+                                  boundary_marker=boundary_marker)
+    if boundary_marker:
+        raise ValueError("a rank's shard does not take the whole-mesh marker")
+    with rows_per_rank(rank_rows.group):
+        return _build_native_case(run_dir, output, ic_name=ic_name, physics_overrides=physics_overrides,
+                                  boundary_marker=False, rank_rows=rank_rows)
+
+
+@dataclass(frozen=True)
+class RankRows:
+    """One rank's part of a case built rank by rank: its partition of the whole mesh, the rows it reads
+    (``mpas_pytorch.distributed.partition.read_rows``), a halo exchanger of that partition on CPU over ``group``,
+    and ``group``, the Gloo setup group of all ranks."""
+
+    partition: Any
+    rows: dict
+    exchanger: Any
+    group: Any
+
+
+def _file_digests(paths: dict[str, Path], group) -> dict[str, str]:
+    """SHA256 of each file; on several ranks rank 0 reads the files and sends the digests."""
+    digests = [None]
+    if group is None or dist.get_rank(group) == 0:
+        digests[0] = {}
+        for name, path in paths.items():
+            with path.open("rb") as stream:
+                digests[0][name + "_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
+    if group is not None:
+        dist.broadcast_object_list(digests, src=0, group=group)
+    return digests[0]
+
+
+def _build_native_case(
+    run_dir: Path,
+    output: Path,
+    *,
+    ic_name: str | None = None,
+    physics_overrides: dict | None = None,
+    boundary_marker: bool = True,
+    rank_rows: RankRows | None = None,
+) -> dict:
     run_dir, output = Path(run_dir), Path(output)
     check_runtime_inputs(run_dir, ic_name=ic_name, physics_overrides=physics_overrides)
     output.mkdir(parents=True, exist_ok=True)
@@ -460,6 +520,8 @@ def build_native_case(
     physics_nml = namelist["gfs_physics_nml"]
     for name, value in (physics_overrides or {}).items():
         physics_nml[name] = value
+    suite = namelist["atmos_model_nml"]["ccpp_suite"]
+    validate_gwd_suite(suite, physics_nml)
     radiation_nml = physics_nml
     dt_namelist = namelist["mpas_nhyd_model"][
         "mpas_dt"
@@ -479,25 +541,37 @@ def build_native_case(
     if start != configured:
         raise ValueError(f"initial-condition valid time {start:%Y-%m-%d_%H:%M:%S} differs from the "
                          f"configured start time {configured:%Y-%m-%d_%H:%M:%S}")
-    identity = {}
-    for name, path in (("input", ic), ("mesh", grid_file)):
-        with path.open("rb") as stream:
-            identity[name + "_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
+    identity = _file_digests({"input": ic, "mesh": grid_file}, rank_rows and rank_rows.group)
     identity["config_sha256"] = hashlib.sha256(json.dumps(
         {"mpas": config, "ufs": namelist}, sort_keys=True, default=str).encode()).hexdigest()
     identity["mesh_name"] = mesh_name
     state, native_mesh = load_initial_state(
-        ic, grid_file, config=config, scalar_field_names=TRACERS
+        ic, grid_file, config=config, scalar_field_names=TRACERS,
+        rows=rank_rows and rank_rows.rows, group=rank_rows and rank_rows.group,
     )
     state, _, _ = atmosphere_model._prepare_timestep_state(
         state, native_mesh, config=config, dt=dt, config_validated=True
     )
-    ids = state["indexToCellID"][:-1]
-    ncol = ids.numel()
-    state["nCells"] = ncol
-    state["nEdges"] = int(native_mesh["nEdges"])
+    if rank_rows is None:
+        ids = state["indexToCellID"][:-1]
+        ncol = n_global = ids.numel()
+        n_edges_owned, world = int(native_mesh["nEdges"]), 1
+        state["nCells"] = ncol
+        state["nEdges"] = int(native_mesh["nEdges"])
+        bridge_config = config
+    else:
+        # The rank's shard of the dycore state: rows whose stencils stay inside the rows read.
+        part = rank_rows.partition
+        state, native_mesh = partition_read_rows(state, native_mesh, part, rank_rows.rows)
+        ncol, n_global, world = part.cells.owned_count, part.cells.global_count, part.world_size
+        n_edges_owned = part.edges.owned_count
+        ids = state["indexToCellID"][:ncol]
+        if not torch.equal(ids.long(), part.cells.global_ids[:ncol] + 1):
+            raise ValueError("the case must list global cell IDs 1..nCells in order")
+        bridge_config = {**config, "_halo_exchanger": rank_rows.exchanger}
     dzs = torch.tensor(DZS, dtype=torch.float64)
-    control = SurfaceControl(ncol, start.month, start.month, 1, False, dzs)
+    control = SurfaceControl(ncol, start.month, start.month, 1, False, dzs,
+                             min_seaice=physics_nml.get("min_seaice", 1.e-11))
     noah_table = run_dir / "noahmptable.tbl"
     if noah_table.read_bytes() != NOAHMP_TABLE.read_bytes():
         raise ValueError(
@@ -507,11 +581,11 @@ def build_native_case(
     bridge = initialize_bridge(
         state,
         native_mesh,
-        config=config,
+        config=bridge_config,
         surface_control=control,
         soil=soil,
-        n_cells_global=ncol,
-        mpi_size=1,
+        n_cells_global=n_global,
+        mpi_size=world,
     )
     idat = torch.tensor(
         (
@@ -536,7 +610,7 @@ def build_native_case(
         nslwr=nsswr,
         nhfrad=0,
     )
-    current_date = advance_utc_date(idat, clock.phour)
+    current_date = advance_utc_date(idat, clock.sec)
     julian, yearlen = prepare_physics_calendar(
         current_date, torch.tensor(365, dtype=torch.int32)
     )
@@ -572,7 +646,7 @@ def build_native_case(
         frozen_smearclds=SMEARCLDS,
         input_dir=run_dir,
         grid=bridge.grid.grid,
-        aer_jdat=advance_utc_date(idat, clock.fhour),
+        aer_jdat=advance_utc_date(idat, clock.sec + dt),
     )
     physics_controls = prepare_physics_controls(
         physics_nml, dt_physics=dt_namelist, dt_dycore=dt_namelist, device="cpu"
@@ -628,15 +702,22 @@ def build_native_case(
         initial_date=tuple(int(v) for v in idat),
         nphy_f2d=nfields,
         ndtend=ndtend,
-        n_cells_global=ncol,
-        mpi_size=1,
+        n_cells_global=n_global,
+        mpi_size=world,
     )
     if h2o_phys:
         cold_arguments["h2o_diagnostics"] = bool(physics_nml["ldiag3d"])
     native = bridge.native_state
+    if rank_rows is not None:
+        # The bridge projects the surface pressure of owned columns; a whole-mesh build projects every column, so
+        # its shards carry projected halo values. Take them from their owners.
+        exchanger = rank_rows.exchanger
+        (native["surface_pressure"],) = exchanger.transport.exchange(
+            exchanger.plans["cell", (1, 2)], native["surface_pressure"])
     mesh = native_mesh
     native["nEdges"] = int(mesh["nEdges"])
-    mark_complete_step_boundary(native, mesh=mesh, config=config, dt=dt)
+    if boundary_marker:
+        mark_complete_step_boundary(native, mesh=mesh, config=config, dt=dt)
     # Only TEMPO's tables and initialized flag enter setup; do not allocate another coupled state.
     tempo_initialized = mp_tempo_init(
         spechum=statein.qgrs[:, :, 0],
@@ -648,6 +729,7 @@ def build_native_case(
         dt_physics=dt_namelist,
         dt_dycore=dt_namelist,
         ncol=ncol,
+        nlev=int(statein.qgrs.shape[1]),
         device="cpu",
         frozen_unassigned_indices=dict(UNASSIGNED_TEMPO_INDICES),
         tempo_initialized=tempo_initialized.is_initialized,
@@ -676,8 +758,9 @@ def build_native_case(
         convection_control=setup.convection.control,
         cloud_control=setup.cloud,
         tables=tempo_initialized.tables,
+        # The minimum over every column of the mesh (``mesh_max`` reduces over the ranks of a shard build).
         min_layer_depth=float(
-            ((statein.phii[:, 1:] - statein.phii[:, :-1]) / 9.80665).min()
+            -mesh_max(-((statein.phii[:, 1:] - statein.phii[:, :-1]) / 9.80665).min())
         )
         * 0.99,
         tempo_control=setup.tempo,
@@ -691,11 +774,11 @@ def build_native_case(
     arguments = dict(
         mesh=mesh,
         config=config,
-        domain=CommitDomain(ncol, int(mesh["nEdges"]), 1),
+        domain=CommitDomain(ncol, n_edges_owned, world),
         grid=grid,
         initial_date=idat,
         global_ids=ids,
-        n_cells_global=ncol,
+        n_cells_global=n_global,
         clock_control=dict(initial_hour=start.hour, nsswr=nsswr, nslwr=nsswr, nhfrad=0),
         seed_control=dict(ipsdlim=100000000, lrseeds=True, isubc_sw=2, isubc_lw=2),
         radiation_config=radiation_config,
@@ -714,6 +797,7 @@ def build_native_case(
             surface_config=surface_controls.surface_layer,
             nsst_control=nst_control,
             surface_post_control=surface_controls.post,
+            radiation_control=physics_controls.prefix.radiation,
             huge=precontrol.huge,
             dtidx=dtidx,
             pbl_control=physics_controls.pbl,

@@ -26,7 +26,7 @@ GWD_DIAGNOSTIC_ALIASES = {
 
 def unified_gwd(fields: Mapping[str, torch.Tensor], *, dtp: torch.Tensor,
                 cdmbgwd: torch.Tensor, alpha_fd: torch.Tensor,
-                control: Mapping[str, object], launch_level: int = 54):
+                control: Mapping[str, object]):
     """Execute legacy -> PSL -> nonstationary drag with source-owned winds.
 
     The selected parent uses UGWP-v0 plus the PSL SS/TOFD implementation.
@@ -83,7 +83,7 @@ def unified_gwd(fields: Mapping[str, torch.Tensor], *, dtp: torch.Tensor,
     tau = torch.where(modulate, tau*cdmbgwd[2], tau)
     tau = torch.where(ngw_active, tau, 0.0)
     # NGW reads the original Statein winds, without the PSL wind update.
-    ngw = nonstationary_gwd(fields, tau, launch_level=launch_level)
+    ngw = nonstationary_gwd(fields, tau, launch_level=control["launch_level"])
     ngw = {n: torch.where(ngw_active, value, 0.0) for n, value in ngw.items()}
     for name, psl_name, legacy_name, ngw_name in (
         ("gw_dudt", "dudt", "b", "pdudt"), ("gw_dvdt", "dvdt", "a", "pdvdt"),
@@ -118,7 +118,7 @@ def unified_gwd(fields: Mapping[str, torch.Tensor], *, dtp: torch.Tensor,
 
 
 def apply_unified_gwd(statein, grid, prefix, hpbl, *, dtp, cdmbgwd, alpha_fd,
-                      dtidx, control, launch_level=54):
+                      dtidx, control):
     """Bind the original cap's Statein, live PBL carries and shared diagnostic ledger."""
     work = prefix.interstitial
     fields = {**orographic_gwd_inputs(statein, prefix),
@@ -130,7 +130,7 @@ def apply_unified_gwd(statein, grid, prefix, hpbl, *, dtp, cdmbgwd, alpha_fd,
         "dqdt_tke": work["dqdt"][:, :, control["ntke"]-1],
         "dtend": prefix.carry.intdiag["dtend"], "dtidx": dtidx}
     result = unified_gwd(fields, dtp=dtp, cdmbgwd=cdmbgwd, alpha_fd=alpha_fd,
-                         control=control, launch_level=launch_level)
+                         control=control)
     diag = {**prefix.carry.intdiag, "dtend": result["dtend"]}
     for argument, member in GWD_DIAGNOSTIC_ALIASES.items():
         if argument in result:

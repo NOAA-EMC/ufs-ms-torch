@@ -7,7 +7,7 @@
 cycle (radiation, surface layer, NSST, Noah-MP, sea ice, PBL, GWD, deep and
 shallow convection, TEMPO) and ``physics_post`` (selection name "physics_post") each run as
 exact-policy compiled regions, built once per static configuration and shape.
-PBL, UGWP v1 and convection keep container orchestration eager and reuse bounded
+PBL, UGWP v1, convection and TEMPO keep container orchestration eager and reuse bounded
 tensor regions. Other entries use their existing whole-entry or regional drivers.
 Only Inductor's fusion differs from eager (see ufs_physics_common.compile_policy).
 
@@ -168,7 +168,7 @@ TEMPO_WINDOW_LADDER = (4, 8, 16, 32, 64)
 TEMPO_SEDIMENTATION_COMPACTION = {
     "rain_graupel": ((0, 0.5), (2, 0.25), (4, 0.0625)),
     "snow": ((2, 0.375), (4, 0.125), (8, 0.03125)),
-    "bound": (("rain_graupel", 12.0), ("snow", 5.0)),
+    "bound": (("rain_graupel", 12.0), ("snow", 5.0), ("cloud", 0.2)),
     "window": 4,
     "lanes": (("snow", 0.375), ("cloud", 0.25), ("melt", 0.0625), ("rain", 0.1875), ("ice", 0.375)),
 }
@@ -308,6 +308,31 @@ def column_chunk() -> int | None:
 
 def tempo_sedimentation_compaction() -> dict:
     return _tempo_sedimentation_compaction
+
+
+def prime_tempo_forecast(*, n_cells: int, n_levels: int, dt: float, device: str, compiled: bool) -> None:
+    """Larger starting TEMPO sedimentation buffers for a compiled MPS run of the 240 km mesh (x1.10242, 55 levels,
+    1200 s step), whose float32 forecast otherwise grows them in retries at startup; overflow growth stays.
+
+    Other configurations keep their policy. This is a starting capacity, not an admissibility bound.
+    """
+    global _tempo_sedimentation_compaction
+    if not compiled or device != "mps" or (n_cells, n_levels, dt) != (10242, 55, 1200.):
+        return
+    floors = {"rain_graupel": {2: .5, 4: .5}, "snow": {2: 1., 4: 1., 8: .25}}
+    policy = _tempo_sedimentation_compaction
+    updates = {
+        kind: tuple((first, max(fraction, floors[kind].get(first, fraction)))
+                    for first, fraction in policy[kind])
+        for kind in floors if kind in policy
+    }
+    if "bound" in policy:
+        updates["bound"] = tuple((kind, max(speed, 12.) if kind == "snow" else speed)
+                                 for kind, speed in policy["bound"])
+    if "lanes" in policy:
+        updates["lanes"] = tuple((kind, max(fraction, .125) if kind == "melt" else fraction)
+                                 for kind, fraction in policy["lanes"])
+    _tempo_sedimentation_compaction = {**policy, **updates}
 
 
 def set_sw_daylit_fraction(fraction: float) -> float:

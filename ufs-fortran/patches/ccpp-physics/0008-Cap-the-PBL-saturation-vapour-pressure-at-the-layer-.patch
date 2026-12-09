@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Xiaoxu Tian <ianicweather@gmail.com>
+Date: Wed, 9 Dec 2026 10:08:50 -0500
+Subject: [PATCH] Cap the PBL saturation vapour pressure at the layer pressure
+
+Near the stratopause of a model with a high top, es(T) can exceed the layer
+pressure, and qs = eps*es/(p + epsm1*es) in satmedmfvdifq then divides by
+zero or a negative number. Cap es at the layer pressure first, as
+GFS_rrtmg_pre and sgscloud_radpre already do:
+
+  es = min(plyr(i,k), es)
+
+Only layers with es > p change.
+---
+ physics/PBL/SATMEDMF/satmedmfvdifq.F | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/physics/PBL/SATMEDMF/satmedmfvdifq.F b/physics/PBL/SATMEDMF/satmedmfvdifq.F
+index 5bd090c..7e8d6dc 100644
+--- a/physics/PBL/SATMEDMF/satmedmfvdifq.F
++++ b/physics/PBL/SATMEDMF/satmedmfvdifq.F
+@@ -672,6 +672,9 @@
+           plyr(i,k)   = 0.01 * prsl(i,k)   ! pa to mb (hpa)
+ !  --- ...  compute relative humidity
+           es  = 0.01 * fpvs(t1(i,k))       ! fpvs in pa
++! Saturation vapour pressure capped at the layer pressure, as GFS_rrtmg_pre and sgscloud_radpre cap it:
++! near the stratopause of a high model top es can exceed p and the denominator below crosses zero.
++          es  = min(plyr(i,k), es)
+           qs  = max(qmin, eps * es / (plyr(i,k) + epsm1*es))
+           rhly(i,k) = max(0.0, min(1.0, max(qmin, q1(i,k,1))/qs))
+           qstl(i,k) = qs

@@ -6,10 +6,25 @@
 from __future__ import annotations
 
 import torch
+from ufs_physics_common.precision import wide_dtype
 
 from sa_tke_edmf_torch.autodiff import safe_signed_denominator
 from sa_tke_edmf_torch.compile import run_compile_island
 from sa_tke_edmf_torch.state import SaTkeEdmfState, require_float64
+
+
+def _limiter_factor(numerator: torch.Tensor, denominator: torch.Tensor, active: torch.Tensor) -> torch.Tensor:
+    if numerator.device.type == "mps":
+        # Cancel the slope ratio before division; large ratios overflow its discarded backward.
+        same_sign = active & (numerator != 0.) & ((numerator > 0.) == (denominator > 0.))
+        top = torch.where(same_sign, torch.abs(numerator), torch.zeros_like(numerator))
+        bottom = torch.where(same_sign, torch.abs(numerator) + torch.abs(denominator),
+            torch.ones_like(denominator))
+        return 2.0 * top / bottom
+    ratio = torch.where(active, (numerator.to(wide_dtype(numerator)) / safe_signed_denominator(denominator).to(wide_dtype(numerator))).to(
+        numerator.dtype),
+        torch.zeros_like(numerator))
+    return (ratio + torch.abs(ratio)) / (1.0 + torch.abs(ratio))
 
 
 def _tvd_limiter_block(
@@ -57,17 +72,10 @@ def _tvd_limiter_block(
 
     q_center = q_diff[:, 1 : kps + 1, :]
     q_active_ratio = torch.abs(q_center) > eps
-    q_denominator = safe_signed_denominator(q_center)
-    # Float64 ratios rounded once (no-op in float64): in float32 the division backward (a/b)/b
-    # overflows where the face is not selected (incoming gradient 0) and 0 * inf is NaN.
-    q_rrkp_pos = torch.where(q_active_ratio, (q_diff[:, 2 : kps + 2, :].double() / q_denominator.double()).to(dtype), tem_q)
-    q_rrkp_pos = torch.where(q_active_ratio, q_rrkp_pos, torch.zeros_like(q_rrkp_pos))
-    q_phkp_pos = (q_rrkp_pos + torch.abs(q_rrkp_pos)) / (1.0 + torch.abs(q_rrkp_pos))
+    q_phkp_pos = _limiter_factor(q_diff[:, 2 : kps + 2, :], q_center, q_active_ratio)
     q_pos_value = q1[:, 1 : kps + 1, :ntrac1] + q_phkp_pos * (qh[:, :kps, :] - q1[:, 1 : kps + 1, :ntrac1])
 
-    q_rrkp_neg = torch.where(q_active_ratio, (q_diff[:, :kps, :].double() / q_denominator.double()).to(dtype), tem_q)
-    q_rrkp_neg = torch.where(q_active_ratio, q_rrkp_neg, torch.zeros_like(q_rrkp_neg))
-    q_phkp_neg = (q_rrkp_neg + torch.abs(q_rrkp_neg)) / (1.0 + torch.abs(q_rrkp_neg))
+    q_phkp_neg = _limiter_factor(q_diff[:, :kps, :], q_center, q_active_ratio)
     q_neg_value = q1[:, :kps, :ntrac1] + q_phkp_neg * (qh[:, :kps, :] - q1[:, :kps, :ntrac1])
     q_half[:, :kps, :] = torch.where(
         q_active & (tem_q > 0.0),
@@ -87,15 +95,10 @@ def _tvd_limiter_block(
     e_active = ((pcnvflg | scuflg)[:, None]) & (level_mask < kmx[:, None])
     e_center = e_diff[:, 1 : kps + 1]
     e_active_ratio = torch.abs(e_center) > eps
-    e_denominator = safe_signed_denominator(e_center)
-    e_rrkp_pos = torch.where(e_active_ratio, (e_diff[:, 2 : kps + 2].double() / e_denominator.double()).to(dtype),
-                             torch.zeros_like(e_center))
-    e_phkp_pos = (e_rrkp_pos + torch.abs(e_rrkp_pos)) / (1.0 + torch.abs(e_rrkp_pos))
+    e_phkp_pos = _limiter_factor(e_diff[:, 2 : kps + 2], e_center, e_active_ratio)
     e_pos_value = te[:, 1 : kps + 1] + e_phkp_pos * (tei[:, :kps] - te[:, 1 : kps + 1])
 
-    e_rrkp_neg = torch.where(e_active_ratio, (e_diff[:, :kps].double() / e_denominator.double()).to(dtype),
-                             torch.zeros_like(e_center))
-    e_phkp_neg = (e_rrkp_neg + torch.abs(e_rrkp_neg)) / (1.0 + torch.abs(e_rrkp_neg))
+    e_phkp_neg = _limiter_factor(e_diff[:, :kps], e_center, e_active_ratio)
     e_neg_value = te[:, :kps] + e_phkp_neg * (tei[:, :kps] - te[:, :kps])
     e_half[:, :kps] = torch.where(
         e_active & (tem > 0.0),

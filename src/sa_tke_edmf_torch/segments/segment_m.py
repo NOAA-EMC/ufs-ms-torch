@@ -7,10 +7,12 @@ from __future__ import annotations
 
 import torch
 from ufs_physics_common.precision import working_power
+from ufs_physics_common.quotient import quotient
 
 from sa_tke_edmf_torch.autodiff import safe_positive_denominator, safe_sqrt_nonnegative
 from sa_tke_edmf_torch.compile import run_compile_island
 from sa_tke_edmf_torch.segments.segment_g import levels_over
+from sa_tke_edmf_torch.segments import segment_r
 from sa_tke_edmf_torch.constants import F32_0P19, F32_0P2, F32_0P4, F32_0P51, F32_ONE_THIRD, source_real
 from sa_tke_edmf_torch.state import SaTkeEdmfState, require_float64
 
@@ -56,6 +58,7 @@ def _tke_production_inputs(
     scuflg: torch.Tensor,
     dtn: torch.Tensor,
     ce0: torch.Tensor,
+    shear_production: torch.Tensor,
     sa3dtke: bool,
     tte_edmf: bool,
     coefficients: tuple[float, ...] = (
@@ -105,6 +108,8 @@ def _tke_production_inputs(
         torch.full_like(finite_surface_shear, torch.inf),
     )
     shrp0 = 0.5 * (shear0 + downdraft_u0 + downdraft_v0 + surface_shear)
+    if not sa3dtke:
+        shrp0 = shear_production[:, 0] + 0.5 * surface_shear
     prod[:, 0] = torch.where(buop0 > 0.0, 2.0 * buop0 + shrp0, shrp0) if tte_edmf else buop0 + shrp0
 
     levels = torch.arange(2, KM, dtype=torch.int64, device=device)
@@ -156,6 +161,8 @@ def _tke_production_inputs(
         zeros_2d,
     )
     shrp = shear + updraft_u + downdraft_u + updraft_v + downdraft_v
+    if not sa3dtke:
+        shrp = shear_production[:, 1:km1]
     prod[:, 1:km1] = torch.where(buop > 0.0, 2.0 * buop + shrp, shrp) if tte_edmf else buop + shrp
 
     if sa3dtke:
@@ -180,17 +187,59 @@ def _advance_te_substeps_base(
     def_3_head: torch.Tensor,
     dtn: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    energy, diss, _, _ = _advance_te_substeps(
+        te_head, prod, tkmnz, ptem_diss, def_3_head, dtn)
+    return energy, diss
+
+
+def _eddy_sink_cells(face_sink: torch.Tensor) -> torch.Tensor:
+    half = 0.5 * face_sink
+    return half + torch.cat((torch.zeros_like(half[:, :1]), half[:, :-1]), 1)
+
+
+def _limit_eddy_buoyancy(te, floor, other, cost, face_cost, forcing, dtn):
+    available = torch.clamp_min((te[:, :-1] - floor[:, :-1]) / dtn + other[:, :-1] + forcing[:, :-1], 0.)
+    partial = (available > 0.) & (available < cost)
+    fraction = quotient(available, torch.where(partial, cost, 1.))
+    ratio = torch.where(partial, fraction,
+                        torch.where(available >= cost, torch.ones_like(cost), torch.zeros_like(cost)))
+    # The top cell has no face above it, so its own ratio applies.
+    above = torch.cat((ratio[:, 1:], torch.ones_like(ratio[:, :1])), 1)
+    factor = torch.minimum(ratio, above)
+    factor = torch.where(face_cost > 0., factor, 1.)
+    sink = _eddy_sink_cells(face_cost * factor)
+    return factor, other - torch.cat((sink, torch.zeros_like(te[:, -1:])), 1)
+
+
+def _advance_te_substeps(te_head, prod, tkmnz, ptem_diss, def_3_head, dtn, dkt=None, bf=None):
+    """Advance one TKE reservoir; limit its consumed stable face flux, not just production."""
+    scale_sum = torch.zeros_like(dkt) if dkt is not None else None
+    production_sum = torch.zeros_like(prod)
+    if dkt is not None:
+        face_cost = torch.clamp_min(dkt[:, :-1] * bf, 0.)
+        cost = _eddy_sink_cells(face_cost)
+        other = prod + torch.cat((cost, torch.zeros_like(prod[:, -1:])), 1)
     diss = torch.zeros_like(te_head)
     for _ in range(20):
+        current_prod = prod
+        if dkt is not None:
+            factor, current_prod = _limit_eddy_buoyancy(
+                te_head, tkmnz, other, cost, face_cost, def_3_head, dtn)
+            scale_sum = scale_sum + torch.cat((factor, torch.ones_like(dkt[:, -1:])), 1)
+        production_sum = production_sum + current_prod
         disste = ptem_diss * te_head * safe_sqrt_nonnegative(te_head)
-        limit = prod + te_head / dtn
+        # Dissipation must not consume the energy protected by the floor.
+        limit = current_prod + def_3_head + (te_head - tkmnz) / dtn
         disste = torch.maximum(torch.minimum(disste, limit), torch.zeros_like(disste))
-        diss = torch.where(torch.isposinf(prod), torch.full_like(disste, torch.inf), disste)
-        tendency = prod - disste + def_3_head
+        diss = diss + disste
+        tendency = current_prod - disste + def_3_head
         finite_tendency = torch.where(torch.isfinite(tendency), tendency, torch.zeros_like(tendency))
         next_te = torch.where(torch.isfinite(tendency), te_head + dtn * finite_tendency, tkmnz)
         te_head = torch.maximum(next_te, tkmnz)
-    return te_head, diss
+    # Heating consumes the full predictor interval, not its final substep rate.
+    diss = torch.where(torch.isposinf(prod), torch.full_like(diss, torch.inf), diss / 20.0)
+    limited_dkt = dkt * (scale_sum / 20.0) if dkt is not None else None
+    return te_head, diss, limited_dkt, production_sum / 20.0
 
 
 def _advance_te_substeps_tte(
@@ -204,7 +253,7 @@ def _advance_te_substeps_tte(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     for _ in range(20):
         disste = ptem_diss * te_head * safe_sqrt_nonnegative(te_head)
-        limit = prod + te_head / dtn
+        limit = prod + def_3_head + (te_head - tkmnz) / dtn
         disste = torch.maximum(torch.minimum(disste, limit), torch.zeros_like(disste))
         tendency = prod - disste + def_3_head
         finite_tendency = torch.where(torch.isfinite(tendency), tendency, torch.zeros_like(tendency))
@@ -261,6 +310,7 @@ def _update_tke_plume_recurrences(
 
 
 def run(state: SaTkeEdmfState) -> SaTkeEdmfState:
+    state = segment_r.prepare_momentum(state)
     NTKE = state.require("q1").shape[2]
     KM = state.require("q1").shape[1]
     dku = state.require("dku")
@@ -343,6 +393,13 @@ def run(state: SaTkeEdmfState) -> SaTkeEdmfState:
     dt2 = state.require("delt")[0]
     dtn = dt2 / 20.0
 
+    shear_production = run_compile_island("m_tendency_block", "momentum_shear_production",
+        segment_r._momentum_shear_production, u1, v1,
+        state.require("momentum_u_solution"), state.require("momentum_v_solution"),
+        state.require("del"), state.require("prsl"), rdzt, dku,
+        xmf, xmfd, ucko, vcko, ucdo, vcdo, kpbl, mrad, krad, pcnvflg, scuflg,
+        state.require("q1")[:, :, 0])
+
     tkmnz, prod, ptem_diss, def_3_head = run_compile_island(
         "m_tendency_block",
         "production_inputs",
@@ -387,6 +444,7 @@ def run(state: SaTkeEdmfState) -> SaTkeEdmfState:
         scuflg,
         dtn,
         ce0,
+        shear_production,
         sa3dtke,
         tte_edmf,
         tuple(source_real(value, state.config) for value in
@@ -394,34 +452,48 @@ def run(state: SaTkeEdmfState) -> SaTkeEdmfState:
     )
     te_head = te[:, :km1]
     te_tail = te[:, KM - 1]
+    predictor_prod, predictor_floor = prod, tkmnz
+    if not sa3dtke:
+        # The highest cell receives its share of the last interior face's work.
+        # Preserve the existing zero top-cell dissipation and background source.
+        te_head = te
+        predictor_prod = torch.cat((prod, shear_production[:, -1:]), 1)
+        predictor_floor = torch.cat((tkmnz, torch.zeros_like(te[:, -1:])), 1)
+        ptem_diss = torch.cat((ptem_diss, torch.zeros_like(te[:, -1:])), 1)
+        def_3_head = torch.cat((def_3_head, torch.zeros_like(te[:, -1:])), 1)
     if tte_edmf:
         te_head, diss = run_compile_island(
             "m_tke_recurrence",
             "advance_te_substeps_tte",
             _advance_te_substeps_tte,
             te_head,
-            tke[:, :km1],
-            prod,
-            tkmnz,
+            tke[:, :te_head.shape[1]],
+            predictor_prod,
+            predictor_floor,
             ptem_diss,
             def_3_head,
             dtn,
         )
+    elif not sa3dtke:
+        te_head, diss, dkt, mean_prod = run_compile_island(
+            "m_tke_recurrence", "advance_te_buoyancy_substeps", _advance_te_substeps,
+            te_head, predictor_prod, predictor_floor, ptem_diss, def_3_head, dtn, dkt, bf)
+        prod = mean_prod[:, :km1]
     else:
         te_head, diss = run_compile_island(
             "m_tke_recurrence",
             "advance_te_substeps_base",
             _advance_te_substeps_base,
             te_head,
-            prod,
-            tkmnz,
+            predictor_prod,
+            predictor_floor,
             ptem_diss,
             def_3_head,
             dtn,
         )
     te_next = torch.empty_like(te)
-    te_next[:, :km1] = te_head
-    te_next[:, KM - 1] = te_tail
+    te_next[:, :km1] = te_head[:, :km1]
+    te_next[:, KM - 1] = te_tail if sa3dtke else te_head[:, KM - 1]
     te = te_next
 
     qcko_tke = torch.where(pcnvflg[:, None], te, qcko[:, :, NTKE - 1])
@@ -448,12 +520,14 @@ def run(state: SaTkeEdmfState) -> SaTkeEdmfState:
     return state.with_updates(
         {
             "prod": prod,
-            "diss": diss,
+            "dkt": dkt,
+            "diss": diss[:, :km1],
             "te": te,
             "tke": tke,
             "qcko_tke": qcko_tke,
             "qcdo_tke": qcdo_tke,
             "tkmnz": tkmnz,
+            "shear_production": shear_production,
         }
     )
 

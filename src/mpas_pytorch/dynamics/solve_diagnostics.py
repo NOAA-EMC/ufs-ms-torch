@@ -22,6 +22,7 @@ from typing import Any
 
 import torch
 
+from mpas_pytorch import _torch_compat
 from mpas_pytorch.autodiff import is_grad_mode
 from mpas_pytorch.dynamics.static_payloads import (
     StaticPairRelation,
@@ -120,28 +121,32 @@ class DiagnosticSolveNumericPlan:
 def _diagnostic_solve_tensor_source_receipt(tensor: torch.Tensor) -> tuple[object, ...]:
     """Describe the exact tensor storage/version used to derive diagnostics."""
     primal = tensor
-    try:
-        unpacked_primal, _tangent = torch.autograd.forward_ad.unpack_dual(tensor)
-        primal = unpacked_primal
-    except RuntimeError:
-        pass
-    try:
-        version: int | None = int(primal._version)
-    except RuntimeError:
-        # Inference tensors intentionally omit version counters. The receipt is
-        # consumed only across the immediate init-to-first-dynamics-tendency boundary, where
-        # the runner performs no in-place prognostic updates.
-        version = None
-    return (
-        primal.device.type,
-        primal.device.index,
-        str(primal.dtype),
-        tuple(primal.shape),
-        tuple(primal.stride()),
-        int(primal.storage_offset()),
-        int(primal.data_ptr()),
-        version,
-    )
+    transformed = _torch_compat.is_functorch_wrapped(primal)
+    # Closed-over ordinary tensors also dispatch through an active transform.
+    # Isolate all metadata reads, not only those on explicitly wrapped inputs.
+    while _torch_compat.is_functorch_wrapped(primal):
+        primal = _torch_compat.functorch_unwrap(primal)
+    with _torch_compat.temporarily_clear_interpreter_stack():
+        # Unwrapped above, a dense tensor unpacks without error (meta, fake and inference tensors too).
+        primal, _tangent = torch.autograd.forward_ad.unpack_dual(primal)
+        transformed = transformed or _tangent is not None
+        try:
+            version: int | None = int(primal._version)
+        except RuntimeError:
+            # Inference tensors omit version counters. No in-place prognostic
+            # updates occur across this immediate init-to-first-tendency receipt.
+            version = None
+        return (
+            primal.device.type,
+            primal.device.index,
+            str(primal.dtype),
+            tuple(primal.shape),
+            tuple(primal.stride()),
+            int(primal.storage_offset()),
+            # Equal primal storage does not imply equal transform/tangent history.
+            (int(primal.data_ptr()), id(tensor)) if transformed else int(primal.data_ptr()),
+            version,
+        )
 
 
 def _mark_diagnostic_solve_diagnostics_current(

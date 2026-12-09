@@ -120,7 +120,6 @@ def _build_init_coupled_connectivity_payload(
     return {
         "cell1": cell1,
         "cell2": cell2,
-        "needs_garbage_cell": int(bool((cells_on_edge == nCells).any())),
         "max_edges": int(max_edges),
         "safe_edges": torch.where(
             valid, edges_on_cell, torch.zeros_like(edges_on_cell)
@@ -147,6 +146,49 @@ def _init_coupled_connectivity_payload(
         )
     _INIT_COUPLED_CONNECTIVITY_CACHE[key] = payload
     return payload
+
+
+def coupled_momentum_fluxes(
+    *, u, w, rho_zz, zz, fzm, fzp, zb_cell, zb3_cell, connectivity,
+    n_cells, n_edges, n_levels,
+):
+    """Native horizontal and contravariant vertical mass fluxes."""
+    conn = connectivity
+    cell1, cell2 = conn["cell1"], conn["cell2"]
+    # An edge on the partition boundary names the garbage cell (index nCells), which reads zero density. The zero
+    # row is appended always: other edges never read it, and deciding whether any edge needs it read the device
+    # (MPS host read on the first coupled step, whose caloric divergence builds this payload).
+    rho_gather = torch.cat((rho_zz, torch.zeros_like(rho_zz[:1])))
+    ru = 0.5*u[:n_edges, :]*(rho_gather[cell1, :]+rho_gather[cell2, :])
+    if n_levels > 1:
+        fzp_slice = fzp[1:n_levels][None, :]
+        fzm_slice = fzm[1:n_levels][None, :]
+        rho_interp = (fzp_slice*rho_zz[:n_cells, :n_levels-1]
+                      +fzm_slice*rho_zz[:n_cells, 1:n_levels])
+        zz_interp = (fzp_slice*zz[:n_cells, :n_levels-1]
+                     +fzm_slice*zz[:n_cells, 1:n_levels])
+        rw_interior = w[:n_cells, 1:n_levels]*rho_interp*zz_interp
+        max_edges = int(conn["max_edges"])
+        valid = cast(torch.Tensor, conn["valid"])
+        safe_edges = conn["safe_edges"]
+        fzm_slice = fzm[1:n_levels][None, None, :]
+        fzp_slice = fzp[1:n_levels][None, None, :]
+        ru_k, ru_km1 = ru[safe_edges, 1:n_levels], ru[safe_edges, :n_levels-1]
+        flux = fzm_slice*ru_k+fzp_slice*ru_km1
+        edge_sign = conn["edge_sign"]
+        zb_val = zb_cell[:n_cells, :max_edges, 1:n_levels]
+        zb3_val = zb3_cell[:n_cells, :max_edges, 1:n_levels]
+        flux_sign = fct_sign_pm(flux)
+        zz_interp_flux = (fzp_slice*zz[:n_cells, :n_levels-1][:, None, :]
+                          +fzm_slice*zz[:n_cells, 1:n_levels][:, None, :])
+        contrib = edge_sign*(zb_val+flux_sign*zb3_val)*flux*zz_interp_flux
+        masked_contrib = torch.where(valid[:, :, None], contrib, torch.zeros_like(contrib))
+        # Preserve the source's sequential edge subtractions, not sum-then-subtract.
+        rw_interior = _subtract_fortran_order(rw_interior, masked_contrib)
+        rw = torch.nn.functional.pad(rw_interior, (1, 1))
+    else:
+        rw = u.new_zeros((n_cells, n_levels+1))
+    return ru, rw
 
 
 def atm_init_coupled_diagnostics(
@@ -246,7 +288,6 @@ def atm_init_coupled_diagnostics(
             pressure_p: (nCells, nVertLevels) Perturbation pressure
             pressure_base: (nCells, nVertLevels) Base state pressure
     """
-    compute_dtype = u.dtype
     tensor_device = theta_m if theta_m is not None else theta
     if tensor_device is None:
         raise ValueError(
@@ -292,70 +333,11 @@ def atm_init_coupled_diagnostics(
         )
     else:
         conn = _connectivity_payload
-    cell1 = conn["cell1"]
-    cell2 = conn["cell2"]
-    # Outer partition rows can address MPAS's garbage cell even though the
-    # numerical inputs deliberately omit padding. Preserve valid arithmetic;
-    # supply the source's zero garbage density only when that address exists.
-    rho_gather = rho_zz_work
-    if conn.get("needs_garbage_cell", 0):
-        rho_gather = torch.cat((rho_zz_work, rho_zz_work.new_zeros((1, nVertLevels))))
-    ru = 0.5 * u[:nEdges, :] * (rho_gather[cell1, :] + rho_gather[cell2, :])
-
-    # =========================================================================
-    # Step 3: Compute rw (vertical momentum)
-    # Two parts: w-dependent piece and ru-dependent piece
-    # Fortran loop: iCell = cellStart..cellEnd (1-based), k = 2..nVertLevels
-    # Python: iCell = 0..nCells-1 (0-based), k = 1..nVertLevels-1
-    # =========================================================================
-    if nVertLevels > 1:
-        # Build rw interior (k=1..nVertLevels-1) functionally, then pad the
-        # zero-valued boundary interfaces to preserve autograd history.
-        fzp_slice = fzp[1:nVertLevels][None, :]
-        fzm_slice = fzm[1:nVertLevels][None, :]
-        rho_interp = (
-            fzp_slice * rho_zz_work[:nCells, : nVertLevels - 1]
-            + fzm_slice * rho_zz_work[:nCells, 1:nVertLevels]
-        )
-        zz_interp = (
-            fzp_slice * zz[:nCells, : nVertLevels - 1]
-            + fzm_slice * zz[:nCells, 1:nVertLevels]
-        )
-        rw_interior = w[:nCells, 1:nVertLevels] * rho_interp * zz_interp
-
-        max_edges = int(conn["max_edges"])
-        valid = cast(torch.Tensor, conn["valid"])
-        safe_edges = conn["safe_edges"]
-
-        fzm_slice = fzm[1:nVertLevels][None, None, :]
-        fzp_slice = fzp[1:nVertLevels][None, None, :]
-
-        ru_k = ru[safe_edges, 1:nVertLevels]
-        ru_km1 = ru[safe_edges, : nVertLevels - 1]
-        flux = fzm_slice * ru_k + fzp_slice * ru_km1
-
-        edge_sign = conn["edge_sign"]
-        zb_val = zb_cell[:nCells, :max_edges, 1:nVertLevels]
-        zb3_val = zb3_cell[:nCells, :max_edges, 1:nVertLevels]
-        flux_sign = fct_sign_pm(flux)
-
-        zz_interp_flux = (
-            fzp_slice * zz[:nCells, : nVertLevels - 1][:, None, :]
-            + fzm_slice * zz[:nCells, 1:nVertLevels][:, None, :]
-        )
-
-        contrib = edge_sign * (zb_val + flux_sign * zb3_val) * flux * zz_interp_flux
-        masked_contrib = torch.where(
-            valid[:, :, None], contrib, torch.zeros_like(contrib)
-        )
-        # The source does not form a sum and subtract it once.  It updates rw
-        # after every edge slot, so each subtraction rounds independently.
-        rw_interior = _subtract_fortran_order(rw_interior, masked_contrib)
-        # Zero bottom and top interfaces by functional padding: both AD modes and compiled regions
-        # see one copy (a write into a fresh zero buffer lost its tangent under Inductor).
-        rw = torch.nn.functional.pad(rw_interior, (1, 1))
-    else:
-        rw = torch.zeros((nCells, nVertLevels + 1), dtype=compute_dtype, device=device)
+    ru, rw = coupled_momentum_fluxes(
+        u=u, w=w, rho_zz=rho_zz_work, zz=zz, fzm=fzm, fzp=fzp,
+        zb_cell=zb_cell, zb3_cell=zb3_cell, connectivity=conn,
+        n_cells=nCells, n_edges=nEdges, n_levels=nVertLevels,
+    )
 
     # =========================================================================
     # Step 4: Perturbation fields

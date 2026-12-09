@@ -22,7 +22,7 @@ UFSATM/ccpp/physics/physics/SFC_Layer/MYNN/MYNN       https://github.com/NCAR/MY
 UFSATM/mpas/MPAS-Model                                https://github.com/ufs-community/MPAS-Model           16c8c4ca62e339569a975bd0bcd831a8b0d0eba8
 "
 # patches/<name> applies to the repository at this path
-PATCHED="ufs-weather-model:. ufsatm:UFSATM ccpp-physics:UFSATM/ccpp/physics TEMPO:UFSATM/ccpp/physics/physics/MP/TEMPO/tempo_v3 MPAS-Model:UFSATM/mpas/MPAS-Model"
+PATCHED="ufs-weather-model:. ufsatm:UFSATM ccpp-physics:UFSATM/ccpp/physics TEMPO:UFSATM/ccpp/physics/physics/MP/TEMPO/tempo_v3 rte-rrtmgp:UFSATM/ccpp/physics/physics/Radiation/RRTMGP/rte-rrtmgp MPAS-Model:UFSATM/mpas/MPAS-Model"
 
 fetch_only=0
 if [ "${1:-}" = --fetch-only ]; then fetch_only=1; shift; fi

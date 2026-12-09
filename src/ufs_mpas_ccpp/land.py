@@ -15,6 +15,9 @@ from noahmp_land_surface_torch.driver import (
     PREPARED_METADATA_KEY,
     prepare_noahmp_driver_plan,
     NOAHMP_DRIVER_OUTPUT_FIELDS,
+    NOAHMP_VAPOR_EXCHANGE_FIELDS,
+    NOAHMP_EXCHANGE_FIELDS,
+    NOAHMP_LW_EXCHANGE_FIELDS,
     NOAHMP_WATER_BUDGET_TERMS,
     PREPARED_TENSOR_COLUMNS_KEY,
     SMOOTH_TENSOR_OVERRIDE_KEY,
@@ -44,9 +47,10 @@ SURFACE_BINDINGS = {
     **{
         name: name
         for name in (
-            "tg3 shdmin shdmax snoalb srflag smc stc slc canopy snowxy tvxy tgxy "
+            "tg3 shdmin shdmax snoalb srflag smc stc slc slc_roundoffxy canopy snowxy tvxy tgxy "
+            "canopy_heat_capacityxy tburxy "
             "canicexy canliqxy eahxy tahxy cmxy chxy fwetxy sneqvoxy alboldxy "
-            "qsnowxy wslakexy zwtxy waxy wtxy tsnoxy zsnsoxy snicexy snliqxy "
+            "qsnowxy wslakexy zwtxy waxy wtxy taqxy tsnoxy zsnsoxy snicexy snliqxy "
             "lfmassxy rtmassxy stmassxy woodxy stblcpxy fastcpxy xlaixy xsaixy "
             "taussxy smoiseq smcwtdxy deeprechxy rechxy rca"
         ).split()
@@ -60,6 +64,7 @@ SURFACE_BINDINGS = {
     "snow_mp": "dsnowprv",
     "graupel_mp": "dgraupelprv",
     "ice_mp": "diceprv",
+    "precipitation_heat_flux": "precipheatprv",
     "weasd": "weasdl",
     "snwdph": "snodl",
     "tskin": "tsfcl",
@@ -78,7 +83,8 @@ INTERSTITIAL_BINDINGS = {
     **{
         name: name
         for name in (
-            "sigmaf dry wind flag_iter drain runoff pah ecan etran edir snowc snohf t2mmp q2mp zvfun"
+            "sigmaf dry wind flag_iter drain runoff pah ecan etran edir snowc snohf t2mmp q2mp zvfun "
+            "land_vapor_heat_flux land_vapor_flux"
         ).split()
     },
     "cm": "cd_land",
@@ -116,7 +122,8 @@ DIAGNOSTIC_BINDINGS = {
 }
 
 _COUPLED_COLUMN_NAMES = "_coupled_live_column_names"
-NOAHMP_COUPLED_INPUT_FIELDS = frozenset(SURFACE_BINDINGS) | frozenset(INTERSTITIAL_BINDINGS) | frozenset(
+NOAHMP_COUPLED_INPUT_FIELDS = frozenset(SURFACE_BINDINGS) | (frozenset(INTERSTITIAL_BINDINGS)
+    - frozenset(NOAHMP_EXCHANGE_FIELDS)) | frozenset(
     DIAGNOSTIC_BINDINGS) | frozenset(("ps", "u1", "v1", "t1", "q1", "prsl1", "prslk1", "prsik1",
                                     "xlatin", "garea", "pblh", "sfalb"))
 
@@ -148,7 +155,7 @@ def noahmp_surface_inputs(
     fields.update(
         {
             name: prefix.interstitial[member]
-            for name, member in INTERSTITIAL_BINDINGS.items()
+            for name, member in INTERSTITIAL_BINDINGS.items() if name not in NOAHMP_EXCHANGE_FIELDS
         }
     )
     fields.update(
@@ -175,20 +182,21 @@ def noahmp_surface_inputs(
     return fields
 
 
-_PLANNED_CASES: dict[tuple[int, str], tuple[Mapping[str, Any], dict[str, Any]]] = {}
+_PLANNED_CASES: dict[tuple[int, str, torch.dtype | None], tuple[Mapping[str, Any], dict[str, Any]]] = {}
 
 
-def noahmp_case_with_plan(prepared_case: Mapping[str, Any], *, device: torch.device) -> dict[str, Any]:
+def noahmp_case_with_plan(prepared_case: Mapping[str, Any], *, device: torch.device,
+                        dtype: torch.dtype | None = None) -> dict[str, Any]:
     """``prepared_case`` with the driver's per-grid plan (``prepare_noahmp_driver_plan``).
 
     Built once per prepared case and device outside the compiled Noah-MP region, so a call runs no
     per-column host work and a compiled call traces none. The caller's case is not changed (it
     enters the continuation digest); the results equal the driver without the plan.
     """
-    key = (id(prepared_case), str(device))
+    key = (id(prepared_case), str(device), dtype)
     hit = _PLANNED_CASES.get(key)
     if hit is None or hit[0] is not prepared_case:
-        plan = prepare_noahmp_driver_plan(prepared_case, device=device, live_activity=True)
+        plan = prepare_noahmp_driver_plan(prepared_case, device=device, dtype=dtype, live_activity=True)
         hit = _PLANNED_CASES[key] = (prepared_case, {**prepared_case, NOAHMP_DRIVER_PLAN_KEY: plan})
     return hit[1]
 
@@ -205,6 +213,27 @@ def apply_noahmp(
     water_budget: dict[str, torch.Tensor] | None = None,
     parameter_scales: Mapping[str, torch.Tensor] | None = None,
 ) -> PhysicsPrefixResult:
+    """Run Noah-MP once on the held LW; the exchange hands its actual net LW to the atmosphere."""
+    return _noahmp_lw_iterations(_apply_noahmp_once, statein, grid, prefix, hpbl, prepared_case,
+        julian=julian, yearlen=yearlen, water_budget=water_budget, parameter_scales=parameter_scales)
+
+
+def _noahmp_lw_iterations(step, statein, grid, prefix, hpbl, prepared_case, *,
+                          julian, yearlen, water_budget=None, parameter_scales=None):
+    active = prefix.interstitial["dry"] & prefix.interstitial["flag_iter"]
+    torch_compat.assert_async((~active | (prefix.interstitial["frland"] == 1.)).all(),
+        "shared Noah-MP LW solve requires nonfractional land columns")
+    # One Noah-MP pass on the held LW. The exchange hands the land's actual net LW to the atmosphere
+    # (radiation_scaling).
+    result = step(statein, grid, prefix, hpbl, prepared_case, julian=julian, yearlen=yearlen,
+        water_budget=water_budget, parameter_scales=parameter_scales)
+    # The profile update owns the public flux and bucket changes, not the land call's forcing.
+    return replace(result, carry=replace(result.carry,
+        intdiag={**result.carry.intdiag, "dlwsfci":prefix.carry.intdiag["dlwsfci"]}))
+
+
+def _apply_noahmp_once(statein, grid, prefix, hpbl, prepared_case, *,
+                       julian, yearlen, water_budget=None, parameter_scales=None):
     """Use the existing complete driver and its live per-pass activity mask.
 
     Preparation holds the immutable grid, options and coefficient tables.
@@ -250,9 +279,14 @@ def _apply_noahmp_begin(statein, grid, prefix: PhysicsPrefixResult, hpbl: torch.
         SMOOTH_TENSOR_OVERRIDE_KEY: live,
         "driver_options": _live_driver_options(prepared_case, julian, yearlen, parameter_scales),
     }
-    return noahmp_driver_begin(
+    ctx = noahmp_driver_begin(
         case, device=statein.pgr.device, activity=activity, water_budget=water_budget
     )
+    # These timestep-local exchange fields are outputs, not cold land inputs.
+    # Preserve them on an inactive iteration, as the Fortran inout arguments do.
+    return {**ctx, "output": {**ctx["output"], **{name: prefix.interstitial.get(name,
+        torch.zeros_like(statein.pgr)) for name in NOAHMP_VAPOR_EXCHANGE_FIELDS},
+        **{name:prefix.carry.coupling[name] for name in NOAHMP_LW_EXCHANGE_FIELDS}}}
 
 
 def _live_driver_options(prepared_case: Mapping[str, Any], julian: torch.Tensor, yearlen: torch.Tensor,
@@ -272,11 +306,12 @@ def _apply_noahmp_result(prefix: PhysicsPrefixResult, result: Mapping[str, torch
     """The driver's copyback bound back into the carried prefix (no tensor work)."""
     if set(result) != set(NOAHMP_DRIVER_OUTPUT_FIELDS):
         raise RuntimeError("Noah-MP complete copyback surface changed")
-    surface, work, diag, radtend = (
+    surface, work, diag, radtend, coupling = (
         {},
         dict(prefix.interstitial),
         dict(prefix.carry.intdiag),
         dict(prefix.carry.radtend),
+        dict(prefix.carry.coupling),
     )
     for name, value in result.items():
         if name in SURFACE_BINDINGS:
@@ -287,17 +322,19 @@ def _apply_noahmp_result(prefix: PhysicsPrefixResult, result: Mapping[str, torch
             diag[DIAGNOSTIC_BINDINGS[name]] = value
         elif name == "sfalb":
             radtend[name] = value
+        elif name in NOAHMP_LW_EXCHANGE_FIELDS:
+            coupling[name] = value
         else:
             raise RuntimeError(f"unbound Noah-MP output {name}")
     return replace(
         prefix,
         sfcprop=replace(prefix.sfcprop, **surface),
         interstitial=work,
-        carry=replace(prefix.carry, intdiag=diag, radtend=radtend),
+        carry=replace(prefix.carry, intdiag=diag, radtend=radtend, coupling=coupling),
     )
 
 
-def _apply_noahmp_compiled(statein, grid, prefix: PhysicsPrefixResult, hpbl: torch.Tensor,
+def _apply_noahmp_once_compiled(statein, grid, prefix: PhysicsPrefixResult, hpbl: torch.Tensor,
                            prepared_case: Mapping[str, Any], *, julian: torch.Tensor, yearlen: torch.Tensor,
                            water_budget: dict[str, torch.Tensor] | None = None,
                            parameter_scales: Mapping[str, torch.Tensor] | None = None) -> PhysicsPrefixResult:
@@ -396,6 +433,12 @@ def _apply_noahmp_finish_region(prepared_case, calendar, ctx, *, scales=None):
 
 # The scheme switch (runtime_policy.scheme) compiles apply_noahmp through compile_policy.compiled:
 # register the partitioned form as its compiled form. Each part makes its own eager first call.
+def _apply_noahmp_compiled(statein, grid, prefix, hpbl, prepared_case, *,
+                            julian, yearlen, water_budget=None, parameter_scales=None):
+    return _noahmp_lw_iterations(_apply_noahmp_once_compiled, statein, grid, prefix, hpbl, prepared_case,
+        julian=julian, yearlen=yearlen, water_budget=water_budget, parameter_scales=parameter_scales)
+
+
 _apply_noahmp_compiled.__wrapped__ = apply_noahmp
 _apply_noahmp_compiled.warm = lambda *args, **kwargs: None
 compile_policy._compiled[apply_noahmp] = _apply_noahmp_compiled

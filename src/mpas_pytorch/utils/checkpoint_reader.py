@@ -4,6 +4,7 @@
 """Read MPAS NetCDF files (grid, initial conditions, history) into tensors."""
 
 import warnings
+from collections.abc import Collection, Mapping
 from pathlib import Path
 from typing import Any, Self, cast
 
@@ -155,9 +156,14 @@ class CheckpointReader:
         dtype: torch.dtype | None = None,
         max_total_bytes: int | None = None,
         validated_fields: frozenset[str] = frozenset(),
+        rows: Mapping[str, torch.Tensor] | None = None,
+        names: Collection[str] | None = None,
     ) -> dict[str, Any]:
         """
         Load all variables from checkpoint as PyTorch tensors.
+
+        ``rows`` maps a dimension name (``nCells``) to the ascending zero-based rows to read along it: a
+        variable with that dimension holds only those rows, in that order, read block by block.
 
         Args:
             dtype: Override dtype for floating-point variables (default: torch.float64)
@@ -188,9 +194,20 @@ class CheckpointReader:
                 )
 
         data = {}
+        selected = {}
+        for dimension, index in (rows or {}).items():
+            index = np.asarray(torch.as_tensor(index, dtype=torch.int64))
+            if index.ndim != 1 or (index.size and (index[0] < 0 or (np.diff(index) <= 0).any())):
+                raise ValueError(f"rows of {dimension} must be ascending distinct indices")
+            selected[dimension] = index
         for name in dataset.variables:
+            if names is not None and name not in names:
+                continue
             var = dataset.variables[name]
-            arr = var[:]
+            axes = [axis for axis, dim in enumerate(var.dimensions) if dim in selected]
+            if len(axes) > 1:
+                raise ValueError(f"{name} has more than one selected dimension")
+            arr = _read_rows(var, axes[0], selected[var.dimensions[axes[0]]]) if axes else var[:]
             if name in validated_fields:
                 self._validate_raw_array(arr, name, dtype=dtype)
 
@@ -248,6 +265,23 @@ class CheckpointReader:
 # Standalone functions for common operations
 
 
+def _read_rows(var, axis: int, index: np.ndarray, block: int = 1 << 16):
+    """``var[..., index, ...]`` along ``axis``, reading only the blocks of ``block`` rows that hold an index."""
+    if index.size and index[-1] >= var.shape[axis]:
+        raise ValueError(f"{var.name}: row {index[-1]} outside its {var.shape[axis]} rows")
+    parts = []
+    for first in np.unique(index // block) * block:
+        key = [slice(None)] * var.ndim
+        key[axis] = slice(first, min(first + block, var.shape[axis]))
+        wanted = index[(index >= first) & (index < first + block)] - first
+        parts.append(np.ma.take(var[tuple(key)], wanted, axis=axis))
+    if not parts:
+        shape = list(var.shape)
+        shape[axis] = 0
+        return np.ma.zeros(shape, dtype=var.dtype)
+    return np.ma.concatenate(parts, axis=axis)
+
+
 def load_checkpoint(
     filepath: str,
     transpose: bool = False,
@@ -255,6 +289,8 @@ def load_checkpoint(
     dtype: torch.dtype | None = None,
     max_total_bytes: int | None = None,
     validated_fields: frozenset[str] = frozenset(),
+    rows: Mapping[str, torch.Tensor] | None = None,
+    names: Collection[str] | None = None,
 ) -> dict[str, Any]:
     """
     Load all variables from a checkpoint NetCDF file as torch tensors.
@@ -292,5 +328,7 @@ def load_checkpoint(
                 dtype=dtype,
                 max_total_bytes=max_total_bytes,
                 validated_fields=validated_fields,
+                rows=rows,
+                names=names,
             ),
         )

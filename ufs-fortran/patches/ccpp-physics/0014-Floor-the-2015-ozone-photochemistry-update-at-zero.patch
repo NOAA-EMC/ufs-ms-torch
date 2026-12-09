@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Xiaoxu Tian <ianicweather@gmail.com>
+Date: Wed, 9 Dec 2026 10:12:03 -0500
+Subject: [PATCH] Floor the 2015 ozone photochemistry update at zero
+
+In the polar-night upper mesosphere the GFS 2015 ozone coefficients give a
+negative equilibrium, prod(6) + prod(1)/|prod(2)| (-6.5e-5 kg/kg at 4 Pa,
+81S, in May), so the implicit update takes ozone through zero within a step
+when the model top is high enough to reach those levels. Floor the update at
+zero where it is produced:
+
+  if (oz(iCol,iLev) < 0.0_kind_phys) oz(iCol,iLev) = 0.0_kind_phys
+
+The host's check for negative tracers stays strict for every other process.
+Only negative updates change.
+---
+ physics/photochem/module_ozphys.F90 | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/physics/photochem/module_ozphys.F90 b/physics/photochem/module_ozphys.F90
+index bf64f05..5c677b2 100644
+--- a/physics/photochem/module_ozphys.F90
++++ b/physics/photochem/module_ozphys.F90
+@@ -294,6 +294,11 @@ contains
+                                     + prod(iCol,3) * (t(iCol,iLev) - prod(iCol,5)) &
+                                     + prod(iCol,4) * (colo3(iCol,iLev)-coloz(iCol,iLev))
+           oz(iCol,iLev) = (ozib(iCol)  + tem*dt) / (1.0 - prod(iCol,2)*dt)
++          ! Under a high model top, in the polar-night upper mesosphere the 2015 coefficients give a
++          ! negative equilibrium, prod(6) + prod(1)/|prod(2)| (-6.5e-5 kg/kg at 4 Pa, 81S, May), so ozone decays
++          ! through zero at any step. The update is floored at zero where it is produced; the host's
++          ! negative-tracer check stays strict for every other producer.
++          if (oz(iCol,iLev) < 0.0_kind_phys) oz(iCol,iLev) = 0.0_kind_phys
+        enddo
+ 
+        ! Diagnostics (optional)

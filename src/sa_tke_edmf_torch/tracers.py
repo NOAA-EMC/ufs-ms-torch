@@ -101,3 +101,15 @@ def satmedmf_hydrometeor_indices(config: Mapping[str, Any], nvdiff: int) -> tupl
     if uses_thompson_tempo_pack(config, nvdiff):
         return tuple(THOMPSON_TEMPO_PACK_ORDER.index(name) + 1 for name in ("ntcw", "ntiw", "ntrw"))
     return int(layout["ntcw"]), int(layout["ntiw"]), int(layout["ntrw"])
+
+
+def caloric_indices(config: Mapping[str, Any], nvdiff: int) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Zero-based physical liquid/ice slots in the actual PBL tracer table."""
+    if uses_thompson_tempo_pack(config, nvdiff):
+        return ((1, 3), (2, 4, 5))
+    layout = _layout(config)
+    if layout is None:
+        return ((NTCW-1, NTRW-1), (NTIW-1,))
+    def slots(names):
+        return tuple(int(layout[name])-1 for name in names if int(layout.get(name, 0)) > 0)
+    return slots(("ntcw", "ntrw")), slots(("ntiw", "ntsw", "ntgl"))

@@ -12,10 +12,11 @@ import torch
 from mpas_pytorch import _torch_compat as torch_compat
 from mpas_pytorch.constants import UFS_CONSTANTS, ConstantsProfile
 from ufs_physics_common.compile_policy import stored
+from ufs_physics_common.thermo import moist_heat_capacity
 
 from .containers import NativeAtmosphere, ProjectionMesh, Statein, Stateout, static_tensor
 from .projection import TracerContract, _working_on_device, _pressure_power
-from .precision import eps_scaled, roundoff_floor
+from .precision import roundoff_floor
 
 
 class CommitPhase(str, Enum):
@@ -37,6 +38,7 @@ class ThermodynamicCommit:
     limiter_correction: torch.Tensor | None
     native_tracer_increment: torch.Tensor | None
     ccpp_tracer_increment: torch.Tensor | None
+    thermal_energy_increment: torch.Tensor | None  # phase1 EOS thermal change per metric volume
 
 
 def _commit_layer_masses(rho, rdzw, area, prsi, gravity):
@@ -46,19 +48,43 @@ def _commit_layer_masses(rho, rdzw, area, prsi, gravity):
 
 
 def physics_temperature_to_native(temperature_in, temperature_out, vapor_dry, gas_mass_scale,
-                                  *, constants=UFS_CONSTANTS):
-    """Convert GFS Cp heating to MPAS constant-kappa internal-energy heating.
+                                  *, liquid_dry=0.0, ice_dry=0.0, constants=UFS_CONSTANTS):
+    """Convert the frozen-entry GFS heat proxy to constant-kappa temperature.
 
-    GFS temperatures use dry-plus-vapor mass. MPAS internal energy has coefficient
-    Cv*(1+Rv/Rd*rv) per dry mass (Eldred et al., 2022, constant-kappa system).
+    GFS temperatures use dry-plus-vapor mass. The receiving atmosphere uses
+    Cv_d*(1+Rv/Rd*rv), with zero condensate heat capacity.
     ``gas_mass_scale`` is the frozen entry pressure mass divided by native dry
     mass, not the final vapor-dependent mass. Changing composition cannot change
     an independently supplied heat increment. This does not close composition
     exchanges or replace each scheme's caloric equation.
     """
-    capacity = constants.CV * (1.0 + constants.RVORD * vapor_dry)
+    capacity = moist_heat_capacity(vapor_dry, liquid_dry, ice_dry,
+        cp=constants.CP, rd=constants.RD, rv=constants.RV)
     scale = constants.CP * gas_mass_scale / capacity
     return temperature_in + scale * (temperature_out - temperature_in)
+
+
+def physics_thermal_increment(temperature_native, temperature_in, temperature_out, vapor_before,
+                              vapor_after, gas_mass_scale, rho_zz, *, liquid_after=0.0,
+                              ice_after=0.0, water_work=0.0, constants=UFS_CONSTANTS):
+    """Constant-kappa thermal increment after tracers, without reservoir subtraction.
+
+    The tracer update leaves rho*theta_m fixed and changes native temperature
+    through the vapor EOS factor. Include that finite offset before supplying
+    the physics heat. RK stages convert this power with their live capacity.
+
+    ``water_work`` (J/kg of dry air) is the gravitational work of the water mass that the physics moves at
+    fixed dry mass: GFS mixes water at fixed layer pressure mass (vapour up, dry air down), while the native
+    commit keeps each layer's dry mass, so the water change of each layer is a vertical mass change. The heat
+    is taken from that layer, ``phil*(r_after - r_before)`` with phil the geopotential above the surface;
+    the vapour that evaporates enters with its surface potential energy.
+    """
+    factor = 1. + constants.RVORD * vapor_after
+    capacity = moist_heat_capacity(vapor_after, liquid_after, ice_after,
+        cp=constants.CP, rd=constants.RD, rv=constants.RV)
+    return rho_zz * (capacity * (temperature_in - temperature_native)
+        + capacity * constants.RVORD / factor * temperature_native * (vapor_after - vapor_before)
+        + constants.CP * gas_mass_scale * (temperature_out - temperature_in) - water_work)
 
 
 def commit_thermodynamics(
@@ -74,6 +100,7 @@ def commit_thermodynamics(
     tracers: TracerContract,
     constants: ConstantsProfile = UFS_CONSTANTS,
     ledgers: bool = True,
+    update_source: torch.Tensor | None = None,
 ) -> ThermodynamicCommit:
     """Port the original cell loop, before edge momentum and diagnostic refresh.
 
@@ -83,6 +110,9 @@ def commit_thermodynamics(
     Both phases convert GFS temperature increments to native internal-energy heating.
     The returned ledger operands have not undergone a global/MPI reduction.
     With ``ledgers=False`` they are not formed (None); the committed state is unchanged.
+    ``update_source`` (CCPP tracers, column-first) holds the tracers that entered the last update of
+    ``stateout``: TEMPO's input (rebuilt from its output and tendency), which the convection of the same phase
+    may have raised above the native value. The FP32 tracer floor admits 64 ulp of the larger of the two (``precision.roundoff_floor``).
     """
     if not isinstance(phase, CommitPhase):
         raise ValueError("native commit requires an explicit CommitPhase")
@@ -170,8 +200,19 @@ def commit_thermodynamics(
     )
     scale = entry_mass / dry_mass
     expected_scale = 1.0 + native.scalars[:n, :, tracers.native_qv_index]
+    scale_tolerance = 1.0e-10 * expected_scale
+    if scale.dtype == torch.float32:
+        # The adjacent interfaces share the accumulated upper pressure. Only
+        # the local addition/subtraction rounds; do not scale the FP64 bound.
+        u = torch.finfo(scale.dtype).eps / 2
+        producer_dp = constants.G * rho / mesh.rdzw * expected_scale
+        pressure_roundoff = (3 * u / (1 - 3 * u)) * (
+            statein.prsi[:n, :-1].abs() + statein.prsi[:n, 1:].abs() + producer_dp.abs())
+        # Eight products/divisions connect the pressure producer and mass ratio.
+        unrounded_tolerance = (8 * u / (1 - 8 * u)) * expected_scale
+        scale_tolerance = unrounded_tolerance + expected_scale * pressure_roundoff / producer_dp
     torch_compat.assert_async(
-        (torch.abs(scale - expected_scale) <= eps_scaled(1.0e-10, scale.dtype) * expected_scale).all(),
+        (torch.abs(scale - expected_scale) <= scale_tolerance).all(),
         "CCPP pressure mass disagrees with native dry-plus-vapor mass",
     )
     vapor_out = stateout.gq0[:n, :, tracers.ccpp_qv_index]
@@ -223,7 +264,9 @@ def commit_thermodynamics(
             (
                 torch.isfinite(value)
                 & (torch.abs(value) <= 1.0e30)
-                & (value >= roundoff_floor(binding.negative_floor, value))
+                & (value >= roundoff_floor(binding.negative_floor, value, source=(
+                    old if update_source is None
+                    else torch.maximum(old.abs(), update_source[:n, :, index].abs()))))
             ).all(),
             "invalid converted CCPP tracer",
         )
@@ -244,14 +287,30 @@ def commit_thermodynamics(
     scalars_owned = (floored if all(owned_slot) else torch.where(
         static_tensor(owned_slot, dtype=torch.bool, device=device), floored, native.scalars[:n]))
     vapor_dry = scalars_owned[:, :, tracers.native_qv_index]
+    liquid_dry = sum(scalars_owned[:, :, binding.mpas_index]
+        for binding in bindings if binding.name in ("qc", "qr"))
+    ice_dry = sum(scalars_owned[:, :, binding.mpas_index]
+        for binding in bindings if binding.name in ("qi", "qs", "qg"))
     moist_factor = 1.0 + constants.RVORD * vapor_dry
-    # Physics change: upstream MPAS-in-UFS sets the native temperature to the GFS temperature (Cp heating on the
-    # GFS gas mass). Here the GFS increment becomes MPAS constant-kappa internal energy, Cv*(1+Rv/Rd*rv) per dry
-    # mass, on the frozen physics entry mass, so the dycore keeps the heat each scheme supplies; the increment
-    # scales by Cp*entry mass/(Cv*(1+Rv/Rd*rv)*dry mass). The Fortran reference has the same change
-    # (the ``mpas_heat_capacity`` Fortran patch).
+    thermal_increment = None
+    if phase is CommitPhase.RADIATION_PHYSICS:
+        # Water species in native scalar order, as the Fortran host loop sums them (atmos_coupling.F90).
+        water_slots = sorted(binding.mpas_index for binding in bindings
+                             if binding.name in ("qv", "qc", "qr", "qi", "qs", "qg"))
+        water_before, water_after = 0.0, 0.0
+        for slot in water_slots:
+            water_before = water_before + native.scalars[:n, :, slot]
+            water_after = water_after + scalars_owned[:, :, slot]
+        thermal_increment = physics_thermal_increment(
+            native.theta[:n] * native.exner[:n], statein.tgrs[:n], temperature,
+            native.scalars[:n, :, tracers.native_qv_index], vapor_dry, scale, rho,
+            liquid_after=liquid_dry, ice_after=ice_dry,
+            water_work=statein.phil[:n] * (water_after - water_before), constants=constants)
+    # Keep the GFS heat proxy separate from the native constant-kappa temperature.
+    # Physical RK heating must reach this same temperature at fixed density.
     temperature = physics_temperature_to_native(
-        statein.tgrs[:n], temperature, vapor_dry, scale, constants=constants)
+        statein.tgrs[:n], temperature, vapor_dry, scale,
+        liquid_dry=liquid_dry, ice_dry=ice_dry, constants=constants)
     torch_compat.assert_async((torch.isfinite(temperature) & (temperature > 0.0)
                          & (temperature <= 2000.0)).all(), "invalid native heating temperature")
     pressure = rho * mesh.zz[:n] * constants.RD * temperature * moist_factor
@@ -302,4 +361,5 @@ def commit_thermodynamics(
         *((torch.stack(proposed, dim=2), torch.stack(correction, dim=2),
            torch.stack(native_increment, dim=2), torch.stack(ccpp_increment, dim=2))
           if ledgers else (None, None, None, None)),
+        thermal_increment,
     )

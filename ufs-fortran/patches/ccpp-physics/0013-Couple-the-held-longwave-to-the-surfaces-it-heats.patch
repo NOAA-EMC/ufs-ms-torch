@@ -1,0 +1,1023 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Xiaoxu Tian <ianicweather@gmail.com>
+Date: Wed, 9 Dec 2026 10:11:47 -0500
+Subject: [PATCH] Couple the held longwave to the surfaces it heats
+
+The radiation is computed on the radiation step and held between calls.
+These changes keep its energy consistent with the surfaces and the layer
+masses of each physics step:
+
+- GFS_rrtmgp_pre: use the actual radiation boundaries and share the net
+  fluxes at the interfaces; keep the layer pressure thickness of the
+  radiation call (radiation_dp).
+- dcyc2t3: scale the held heating rates by radiation_dp over the current
+  layer thickness, so that the energy absorbed at the radiation call is
+  kept when the layer mass changes.
+- rrtmgp_lw_main: return the longwave flux response of the column to the
+  surface emission (fluxlwUP_response, fluxlwDOWN_response) and the surface
+  emission at the radiation call (lw_emission_radtime).
+- sfc_nst: return the emission and the downward flux of the water surface
+  from the shared longwave boundary (water_lw_emission, water_lw_down).
+- GFS_surface_composites_post: from the surface emission that land, sea ice
+  and water actually computed, correct the upward and downward longwave of
+  the held profile with the column response and the surface reflection, and
+  apply the change of the layer heating to the temperature and tendencies,
+  so that the atmosphere receives the longwave the surface exchanged.
+---
+ .../UFS_SCM_NEPTUNE/GFS_rrtmgp_pre.F90        |   7 +-
+ .../UFS_SCM_NEPTUNE/GFS_rrtmgp_pre.meta       |   8 +
+ .../GFS_surface_composites_post.F90           | 110 ++++++-
+ .../GFS_surface_composites_post.meta          | 291 +++++++++++++++++-
+ .../Interstitials/UFS_SCM_NEPTUNE/dcyc2t3.f   |  52 +++-
+ .../UFS_SCM_NEPTUNE/dcyc2t3.meta              |   9 +
+ physics/Radiation/RRTMGP/rrtmgp_lw_main.F90   |  77 ++++-
+ physics/Radiation/RRTMGP/rrtmgp_lw_main.meta  |  24 ++
+ physics/SFC_Layer/UFS/sfc_nst.f90             |  41 ++-
+ physics/SFC_Layer/UFS/sfc_nst.meta            |  71 +++++
+ 10 files changed, 673 insertions(+), 17 deletions(-)
+
+diff --git a/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_rrtmgp_pre.F90 b/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_rrtmgp_pre.F90
+index 9745f4c..862b5af 100644
+--- a/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_rrtmgp_pre.F90
++++ b/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_rrtmgp_pre.F90
+@@ -105,7 +105,7 @@ contains
+        vmr_n2o, vmr_co2, tsfg, tsfa, qs_lay, q_lay, tv_lay,                                 &
+        relhum, deltaZ, deltaZc, deltaP, active_gases_array,                                 &
+        tsfc_radtime, coszen, coszdg, top_at_1, iSFC, iTOA, nDay, idxday, semis,             &
+-       sfc_emiss_byband, ico2, ozphys, con_pi, errmsg, errflg)
++       sfc_emiss_byband, ico2, ozphys, con_pi, radiation_dp, errmsg, errflg)
+     
+     ! Inputs
+     integer, intent(in)    :: &
+@@ -184,6 +184,8 @@ contains
+          t_lev,             & !< Temperature at model-interface
+          vmr_o2, vmr_h2o, vmr_o3, vmr_ch4, vmr_n2o, vmr_co2
+ 
++    real(kind_phys), intent(inout) :: radiation_dp(:,:)
++
+     ! Local variables
+     integer :: i, j, iCol, iBand, iLay, iLev, iSFC_ilev
+     real(kind_phys) :: es, tem1, tem2, pfac
+@@ -200,6 +202,7 @@ contains
+     nday   = 0
+     idxday = 0
+     if (.not. (doSWrad .or. doLWrad)) return
++    radiation_dp(1:nCol,:) = prsi(1:nCol,1:nLev)-prsi(1:nCol,2:nLev+1)
+         
+     ! #######################################################################################
+     ! What is vertical ordering?
+@@ -211,7 +214,7 @@ contains
+        iSFC_ilev = iSFC + 1
+     else
+        iSFC = 1
+-       iTOA = nLev
++       iTOA = nLev + 1
+        iSFC_ilev = 1
+     endif
+ 
+diff --git a/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_rrtmgp_pre.meta b/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_rrtmgp_pre.meta
+index b4b5090..cd5474c 100644
+--- a/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_rrtmgp_pre.meta
++++ b/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_rrtmgp_pre.meta
+@@ -53,6 +53,14 @@
+ [ccpp-arg-table]
+   name = GFS_rrtmgp_pre_run
+   type = scheme
++[radiation_dp]
++  standard_name = layer_pressure_thickness_on_radiation_timestep
++  long_name = native pressure thickness used by held radiation heating
++  units = Pa
++  dimensions = (horizontal_loop_extent,vertical_layer_dimension)
++  type = real
++  kind = kind_phys
++  intent = inout
+ [me]
+   standard_name = mpi_rank
+   long_name = current MPI-rank
+diff --git a/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_surface_composites_post.F90 b/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_surface_composites_post.F90
+index d83ecc0..d771300 100644
+--- a/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_surface_composites_post.F90
++++ b/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_surface_composites_post.F90
+@@ -4,6 +4,7 @@
+ module GFS_surface_composites_post
+ 
+    use machine, only: kind_phys
++   use module_radlw_parameters, only: topflw_type
+ 
+    ! For consistent calculations of composite surface properties
+    use sfc_diff, only: stability
+@@ -33,10 +34,27 @@ contains
+       tprcp_lnd, tprcp_ice, evap, evap_wat, evap_lnd, evap_ice, hflx, hflx_wat, hflx_lnd, hflx_ice, hflx_fire, evap_fire,         &
+       qss, qss_wat, qss_lnd, qss_ice, tsfc, tsfco, tsfcl, tsfc_wat, tisfc, hice, cice, tiice,                                     &
+       sigmaf, zvfun, lheatstrg, h0facu, h0facs, hflxq, hffac, stc, lkm, iopt_lake, iopt_lake_clm, use_lake_model,                                                               &
+-      grav, prsik1, prslk1, prslki, z1, ztmax_wat, ztmax_lnd, ztmax_ice, huge, errmsg, errflg)
++      grav, prsik1, prslk1, prslki, z1, ztmax_wat, ztmax_lnd, ztmax_ice, huge, &
++      emis_lnd, emis_ice, emis_wat, tsflw, lwup, lwdn, lwjup, lwjdn, prsi, hlw, radiation_dp, &
++      tend_opt_rad_scaler, dtp, dtf, lssav, ldiag3d, lsidea, index_of_temperature, index_of_process_longwave, dtidx, &
++      gt0, dtdt, ten_t, htrlwu, ulwsfci, dlwsfci, ulwsfc, dlwsfc, topflw, gabsice, gabswat, &
++      gabsland, land_net_lw, land_lw_down, water_lw_emission, water_lw_down, dtend, errmsg, errflg)
+ 
+       implicit none
+ 
++      integer, intent(in) :: tend_opt_rad_scaler, index_of_temperature, index_of_process_longwave, dtidx(:,:)
++      logical, intent(in) :: lssav, ldiag3d, lsidea
++      real(kind=kind_phys), intent(in) :: dtp, dtf, emis_lnd(:), emis_ice(:), emis_wat(:), tsflw(:)
++      real(kind=kind_phys), intent(in) :: lwup(:,:), lwdn(:,:), lwjup(:,:), lwjdn(:,:), prsi(:,:), hlw(:,:)
++      real(kind=kind_phys), intent(in) :: radiation_dp(:,:)
++      real(kind=kind_phys), intent(inout) :: gt0(:,:), dtdt(:,:), ten_t(:,:), htrlwu(:,:)
++      real(kind=kind_phys), intent(inout) :: ulwsfci(:), dlwsfci(:), ulwsfc(:), dlwsfc(:), gabsice(:), gabswat(:)
++      real(kind=kind_phys), intent(inout) :: gabsland(:)
++      real(kind=kind_phys), intent(in) :: land_net_lw(:),land_lw_down(:)
++      real(kind=kind_phys), intent(in) :: water_lw_emission(:),water_lw_down(:)
++      real(kind=kind_phys), intent(inout), optional :: dtend(:,:,:)
++      type(topflw_type), intent(inout) :: topflw(:)
++
+       integer,                              intent(in) :: im, kice, km, lkm, iopt_lake, iopt_lake_clm
+       logical,                              intent(in) :: cplflx, frac_grid, cplwav2atm, frac_ice, cpl_fire
+       logical,                              intent(in) :: lheatstrg, use_cdeps_data
+@@ -81,6 +99,10 @@ contains
+       real(kind=kind_phys) :: lnzorll, lnzorli, lnzorlo
+ !
+       real(kind=kind_phys) :: tem1, tem2, gdx
++      real(kind=kind_phys) :: fl, fi, fw, el, ei, ew, tl, ti, tw, emissivity, emitted, ratio, scale
++      real(kind=kind_phys) :: reflect, denominator, down, up, pu, pd, heating, delta
++      real(kind=kind_phys) :: updated_up(size(lwup,2)), updated_down(size(lwup,2)), net(size(lwup,2))
++      integer :: levs, slot
+       real(kind=kind_phys), parameter :: z0lo=0.1, z0up=1.0
+ !
+ 
+@@ -310,6 +332,92 @@ contains
+ 
+       ! --- compositing done
+ 
++      levs = size(lwup,2)-1
++      do i=1,im
++        if (use_lake_model(i) == 1) cycle
++        if (islmsk(i) == 0 .and. landfrac(i) /= zero) then
++          errmsg = 'Shared NSST LW solve requires nonfractional ocean columns'
++          errflg = 1
++          return
++        endif
++        if (frac_grid .and. islmsk(i) == 1 .and. landfrac(i) /= one) cycle
++        fl = zero
++        if (frac_grid) fl = landfrac(i)
++        fi = (one-fl)*cice(i)
++        fw = one-fl-fi
++        el = one
++        tl = 260.0_kind_phys
++        if (fl > zero) then
++          el = emis_lnd(i)
++          tl = tsfcl(i)
++        endif
++        ei = emis_ice(i)
++        ew = emis_wat(i)
++        tl = tl*tl
++        ti = tisfc(i)*tisfc(i)
++        tw = 271.2_kind_phys*271.2_kind_phys
++        emissivity = fl*el + fi*ei + fw*ew
++        emitted = fl*el*5.670400e-8_kind_phys*tl*tl + fi*ei*5.670400e-8_kind_phys*ti*ti &
++                + fw*ew*5.670400e-8_kind_phys*tw*tw
++        if (islmsk(i) == 1) then
++          emissivity=emis_lnd(i)
++          emitted=land_net_lw(i)+emissivity*land_lw_down(i)
++        elseif (islmsk(i) == 0) then
++          emissivity=emis_wat(i)
++          emitted=water_lw_emission(i)
++        endif
++        ratio = t1(i)/tsflw(i)
++        ratio = ratio*ratio
++        scale = ratio*ratio
++        if (lwjup(i,1) <= zero) then
++          errmsg = 'Invalid held LW surface response'
++          errflg = 1
++          return
++        endif
++        reflect = lwjdn(i,1)/lwjup(i,1)
++        denominator = one-(one-emissivity)*reflect
++        if (reflect < zero .or. reflect >= one .or. denominator <= zero) then
++          errmsg = 'Invalid held LW surface response'
++          errflg = 1
++          return
++        endif
++        down = (scale*(lwdn(i,1)-reflect*lwup(i,1))+reflect*emitted)/denominator
++        up = emitted+(one-emissivity)*down
++        do k=1,levs+1
++          pu = lwjup(i,k)/lwjup(i,1)
++          pd = lwjdn(i,k)/lwjup(i,1)
++          updated_up(k) = scale*(lwup(i,k)-pu*lwup(i,1))+pu*up
++          updated_down(k) = scale*(lwdn(i,k)-pd*lwup(i,1))+pd*up
++          net(k) = updated_up(k)-updated_down(k)
++        enddo
++        do k=1,levs
++          heating = (net(k+1)-net(k))*9.80665_kind_phys/(1004.64_kind_phys*(prsi(i,k+1)-prsi(i,k)))
++          delta = heating-hlw(i,k)*(radiation_dp(i,k)/(prsi(i,k)-prsi(i,k+1)))
++          htrlwu(i,k) = heating
++          ten_t(i,k) = ten_t(i,k)+delta
++          select case(tend_opt_rad_scaler)
++          case(1,3)
++            gt0(i,k) = gt0(i,k)+dtp*delta
++          case(2)
++            dtdt(i,k) = dtdt(i,k)+delta
++          end select
++          if (lssav .and. ldiag3d .and. .not.lsidea) then
++            slot = dtidx(index_of_temperature,index_of_process_longwave)
++            if (slot > 0) dtend(i,k,slot) = dtend(i,k,slot)+delta*dtf
++          endif
++        enddo
++        if (lssav) then
++          ulwsfc(i) = ulwsfc(i)+(up-ulwsfci(i))*dtf
++          dlwsfc(i) = dlwsfc(i)+(down-dlwsfci(i))*dtf
++        endif
++        ulwsfci(i) = up
++        dlwsfci(i) = down
++        topflw(i)%upfxc = updated_up(levs+1)
++        gabsice(i) = ei*down
++        gabswat(i) = ew*down
++        gabsland(i) = emis_lnd(i)*down
++      enddo
++
+    contains
+ 
+      subroutine composite_land
+diff --git a/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_surface_composites_post.meta b/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_surface_composites_post.meta
+index 53df1fa..69dac1e 100644
+--- a/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_surface_composites_post.meta
++++ b/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_surface_composites_post.meta
+@@ -3,12 +3,301 @@
+   name = GFS_surface_composites_post
+   type = scheme
+   dependencies_path = ../../
+-  dependencies = hooks/machine.F,SFC_Layer/UFS/sfc_diff.f
++  dependencies = hooks/machine.F,SFC_Layer/UFS/sfc_diff.f,Radiation/RRTMG/radlw_param.f
+ 
+ ########################################################################
+ [ccpp-arg-table]
+   name = GFS_surface_composites_post_run
+   type = scheme
++[radiation_dp]
++  standard_name = layer_pressure_thickness_on_radiation_timestep
++  long_name = native pressure thickness used by held radiation heating
++  units = Pa
++  dimensions = (horizontal_loop_extent,vertical_layer_dimension)
++  type = real
++  kind = kind_phys
++  intent = in
++[water_lw_emission]
++  standard_name = water_surface_consumed_emitted_longwave_flux
++  long_name = emitted LW used by committed NSST pass
++  units = W m-2
++  dimensions = (horizontal_loop_extent)
++  type = real
++  kind = kind_phys
++  intent = in
++[water_lw_down]
++  standard_name = water_surface_consumed_downward_longwave_flux
++  long_name = downward LW used by committed NSST pass
++  units = W m-2
++  dimensions = (horizontal_loop_extent)
++  type = real
++  kind = kind_phys
++  intent = in
++[land_net_lw]
++  standard_name = land_surface_net_upward_longwave_flux
++  long_name = actual net LW used by Noah-MP
++  units = W m-2
++  dimensions = (horizontal_loop_extent)
++  type = real
++  kind = kind_phys
++  intent = in
++[land_lw_down]
++  standard_name = land_surface_consumed_downward_longwave_flux
++  long_name = downward LW used by Noah-MP
++  units = W m-2
++  dimensions = (horizontal_loop_extent)
++  type = real
++  kind = kind_phys
++  intent = in
++[gabsland]
++  standard_name = surface_downwelling_longwave_flux_absorbed_by_ground_over_land
++  long_name = absorbed downward LW over land
++  units = W m-2
++  dimensions = (horizontal_loop_extent)
++  type = real
++  kind = kind_phys
++  intent = inout
++[emis_lnd]
++  standard_name = surface_longwave_emissivity_over_land
++  long_name = emis_lnd for shared ice LW exchange
++  units = frac
++  dimensions = (horizontal_loop_extent)
++  type = real
++  kind = kind_phys
++  intent = in
++[emis_wat]
++  standard_name = surface_longwave_emissivity_over_water
++  long_name = emis_wat for shared ice LW exchange
++  units = frac
++  dimensions = (horizontal_loop_extent)
++  type = real
++  kind = kind_phys
++  intent = in
++[tsflw]
++  standard_name = air_temperature_at_surface_adjacent_layer_on_radiation_timestep
++  long_name = tsflw for shared ice LW exchange
++  units = K
++  dimensions = (horizontal_loop_extent)
++  type = real
++  kind = kind_phys
++  intent = in
++[lwup]
++  standard_name = RRTMGP_lw_flux_profile_upward_allsky_on_radiation_timestep
++  long_name = lwup for shared ice LW exchange
++  units = W m-2
++  dimensions = (horizontal_loop_extent,vertical_interface_dimension)
++  type = real
++  kind = kind_phys
++  intent = in
++[lwdn]
++  standard_name = RRTMGP_lw_flux_profile_downward_allsky_on_radiation_timestep
++  long_name = lwdn for shared ice LW exchange
++  units = W m-2
++  dimensions = (horizontal_loop_extent,vertical_interface_dimension)
++  type = real
++  kind = kind_phys
++  intent = in
++[lwjup]
++  standard_name = RRTMGP_lw_surface_source_amplitude_response_upward
++  long_name = lwjup for shared ice LW exchange
++  units = W m-2
++  dimensions = (horizontal_loop_extent,vertical_interface_dimension)
++  type = real
++  kind = kind_phys
++  intent = in
++[lwjdn]
++  standard_name = RRTMGP_lw_surface_source_amplitude_response_downward
++  long_name = lwjdn for shared ice LW exchange
++  units = W m-2
++  dimensions = (horizontal_loop_extent,vertical_interface_dimension)
++  type = real
++  kind = kind_phys
++  intent = in
++[emis_ice]
++  standard_name = surface_longwave_emissivity_over_ice
++  long_name = emis_ice for shared ice LW exchange
++  units = frac
++  dimensions = (horizontal_loop_extent)
++  type = real
++  kind = kind_phys
++  intent = in
++[prsi]
++  standard_name = air_pressure_at_interface
++  long_name = prsi for shared ice LW exchange
++  units = Pa
++  dimensions = (horizontal_loop_extent,vertical_interface_dimension)
++  type = real
++  kind = kind_phys
++  intent = in
++[hlw]
++  standard_name = tendency_of_air_temperature_due_to_longwave_heating_on_radiation_timestep
++  long_name = hlw for shared ice LW exchange
++  units = K s-1
++  dimensions = (horizontal_loop_extent,vertical_layer_dimension)
++  type = real
++  kind = kind_phys
++  intent = in
++[tend_opt_rad_scaler]
++  standard_name = control_for_application_method_of_radiation_timescaler_tendencies
++  long_name = tend_opt_rad_scaler for shared ice LW exchange
++  units = 1
++  dimensions = ()
++  type = integer
++  intent = in
++[dtp]
++  standard_name = timestep_for_physics
++  long_name = dtp for shared ice LW exchange
++  units = s
++  dimensions = ()
++  type = real
++  kind = kind_phys
++  intent = in
++[dtf]
++  standard_name = timestep_for_dynamics
++  long_name = dtf for shared ice LW exchange
++  units = s
++  dimensions = ()
++  type = real
++  kind = kind_phys
++  intent = in
++[lssav]
++  standard_name = flag_for_diagnostics
++  long_name = lssav for shared ice LW exchange
++  units = flag
++  dimensions = ()
++  type = logical
++  intent = in
++[ldiag3d]
++  standard_name = flag_for_diagnostics_3D
++  long_name = ldiag3d for shared ice LW exchange
++  units = flag
++  dimensions = ()
++  type = logical
++  intent = in
++[lsidea]
++  standard_name = flag_for_integrated_dynamics_through_earths_atmosphere
++  long_name = lsidea for shared ice LW exchange
++  units = flag
++  dimensions = ()
++  type = logical
++  intent = in
++[index_of_temperature]
++  standard_name = index_of_temperature_in_cumulative_change_index
++  long_name = index_of_temperature for shared ice LW exchange
++  units = index
++  dimensions = ()
++  type = integer
++  intent = in
++[index_of_process_longwave]
++  standard_name = index_of_longwave_heating_process_in_cumulative_change_index
++  long_name = index_of_process_longwave for shared ice LW exchange
++  units = index
++  dimensions = ()
++  type = integer
++  intent = in
++[dtidx]
++  standard_name = cumulative_change_of_state_variables_outer_index
++  long_name = dtidx for shared ice LW exchange
++  units = index
++  dimensions = (number_of_tracers_plus_one_hundred,number_of_cumulative_change_processes)
++  type = integer
++  intent = in
++[gt0]
++  standard_name = air_temperature
++  long_name = gt0 for shared ice LW exchange
++  units = K
++  dimensions = (horizontal_loop_extent,vertical_layer_dimension)
++  type = real
++  kind = kind_phys
++  intent = inout
++[dtdt]
++  standard_name = process_split_cumulative_tendency_of_air_temperature
++  long_name = dtdt for shared ice LW exchange
++  units = K s-1
++  dimensions = (horizontal_loop_extent,vertical_layer_dimension)
++  type = real
++  kind = kind_phys
++  intent = inout
++[ten_t]
++  standard_name = tendency_of_air_temperature
++  long_name = ten_t for shared ice LW exchange
++  units = K s-1
++  dimensions = (horizontal_loop_extent,vertical_layer_dimension)
++  type = real
++  kind = kind_phys
++  intent = inout
++[htrlwu]
++  standard_name = updated_tendency_of_air_temperature_due_to_longwave_heating_on_physics_timestep
++  long_name = htrlwu for shared ice LW exchange
++  units = K s-1
++  dimensions = (horizontal_loop_extent,vertical_layer_dimension)
++  type = real
++  kind = kind_phys
++  intent = inout
++[ulwsfci]
++  standard_name = surface_upwelling_longwave_flux
++  long_name = ulwsfci for shared ice LW exchange
++  units = W m-2
++  dimensions = (horizontal_loop_extent)
++  type = real
++  kind = kind_phys
++  intent = inout
++[dlwsfci]
++  standard_name = surface_downwelling_longwave_flux
++  long_name = dlwsfci for shared ice LW exchange
++  units = W m-2
++  dimensions = (horizontal_loop_extent)
++  type = real
++  kind = kind_phys
++  intent = inout
++[ulwsfc]
++  standard_name = cumulative_surface_upwelling_longwave_flux_multiplied_by_timestep
++  long_name = ulwsfc for shared ice LW exchange
++  units = W m-2 s
++  dimensions = (horizontal_loop_extent)
++  type = real
++  kind = kind_phys
++  intent = inout
++[dlwsfc]
++  standard_name = cumulative_surface_downwelling_longwave_flux_multiplied_by_timestep
++  long_name = dlwsfc for shared ice LW exchange
++  units = W m-2 s
++  dimensions = (horizontal_loop_extent)
++  type = real
++  kind = kind_phys
++  intent = inout
++[topflw]
++  standard_name = lw_fluxes_top_atmosphere
++  long_name = topflw for shared ice LW exchange
++  units = W m-2
++  dimensions = (horizontal_loop_extent)
++  type = topflw_type
++  intent = inout
++[gabsice]
++  standard_name = surface_downwelling_longwave_flux_absorbed_by_ground_over_ice
++  long_name = gabsice for shared ice LW exchange
++  units = W m-2
++  dimensions = (horizontal_loop_extent)
++  type = real
++  kind = kind_phys
++  intent = inout
++[gabswat]
++  standard_name = surface_downwelling_longwave_flux_absorbed_by_ground_over_water
++  long_name = gabswat for shared ice LW exchange
++  units = W m-2
++  dimensions = (horizontal_loop_extent)
++  type = real
++  kind = kind_phys
++  intent = inout
++[dtend]
++  standard_name = cumulative_change_of_state_variables
++  long_name = dtend for shared ice LW exchange
++  units = mixed
++  dimensions = (horizontal_loop_extent,vertical_layer_dimension,cumulative_change_of_state_variables_outer_index_max)
++  type = real
++  kind = kind_phys
++  intent = inout
++  optional = True
+ [im]
+   standard_name = horizontal_loop_extent
+   long_name = horizontal loop extent
+diff --git a/physics/Interstitials/UFS_SCM_NEPTUNE/dcyc2t3.f b/physics/Interstitials/UFS_SCM_NEPTUNE/dcyc2t3.f
+index 023b61d..f467b43 100644
+--- a/physics/Interstitials/UFS_SCM_NEPTUNE/dcyc2t3.f
++++ b/physics/Interstitials/UFS_SCM_NEPTUNE/dcyc2t3.f
+@@ -180,7 +180,7 @@
+      &       fluxlwUP_jac, p_lay, p_lev, flux2D_lwUP,                   &
+      &       flux2D_lwDOWN,pert_radtend,do_sppt,ca_global,tsfc_radtime, &
+      &       dtidx,index_of_process_longwave,index_of_process_shortwave,&
+-     &       index_of_temperature,                                      &
++     &       index_of_temperature, radiation_dp,                        &
+ !    &       dry, icy, wet, lprnt, ipr,                                 &
+ !  ---  input/output:
+      &       dtdtnp,htrlw,dtend,                                        &
+@@ -192,6 +192,7 @@
+      &       gu0, gv0, gt0, gq0, dudt, dvdt, dtdt, dqdt, ten_t, ten_u,  &
+      &       ten_v, ten_q, errmsg,errflg)
+ !
++      use, intrinsic :: ieee_arithmetic, only : ieee_is_finite
+       use machine,         only : kind_phys
+ 
+       implicit none
+@@ -235,6 +236,8 @@
+ 
+       real(kind=kind_phys), dimension(:,:), intent(in) :: p_lev
+       real(kind=kind_phys), dimension(:,:), intent(in), optional ::     &
++     &     radiation_dp
++      real(kind=kind_phys), dimension(:,:), intent(in), optional ::     &
+      &     flux2D_lwUP, flux2D_lwDOWN, fluxlwUP_jac
+ 
+       real(kind_phys),           intent(in   ) :: con_g, con_cp,        &
+@@ -280,6 +283,8 @@
+      &     flxlwdn_adj
+       real(kind=kind_phys) :: fluxlwnet_adj,fluxlwnet,dT_sfc,           &
+      &fluxlwDOWN_jac,lfnc,c1
++      real(kind=kind_phys) :: mass_ratio(im,levs), swh_mass(im,levs),   &
++     &     hlw_mass(im,levs), swhc_mass(im,levs), hlwc_mass(im,levs)
+       ! Length scale for flux-adjustment scaling
+       real(kind=kind_phys), parameter ::                                &
+      &     L = 1.
+@@ -412,6 +417,33 @@
+       ! For LW, optionally scale using the Jacobian of the upward LW 
+       ! flux. *RRTMGP ONLY* For SW, adjust heating rates with zenith 
+       ! angle change.
++      mass_ratio = one
++      if (present(radiation_dp)) then
++        if (use_LW_jacobian) then
++          errmsg = 'Held radiation mass correction excludes LW Jacobian'
++          errflg = 1
++          return
++        endif
++        do k=1,levs
++          do i=1,im
++            if (.not.ieee_is_finite(radiation_dp(i,k)) .or.             &
++     &          radiation_dp(i,k) <= zero .or.                          &
++     &          .not.ieee_is_finite(p_lev(i,k)-p_lev(i,k+1)) .or.       &
++     &          p_lev(i,k)-p_lev(i,k+1) <= zero) then
++              errmsg = 'Invalid held radiation pressure thickness'
++              errflg = 1
++              return
++            endif
++            mass_ratio(i,k) = radiation_dp(i,k)/                        &
++     &                        (p_lev(i,k)-p_lev(i,k+1))
++          enddo
++        enddo
++      endif
++      swh_mass = swh*mass_ratio
++      hlw_mass = hlw*mass_ratio
++      swhc_mass = swhc*mass_ratio
++      hlwc_mass = hlwc*mass_ratio
++      if (present(radiation_dp) .and. present(htrlw)) htrlw = hlw_mass
+       if (use_LW_jacobian) then
+          ! Compute adjusted net LW flux following Hogan and Bozzo 2015
+          ! (10.1002/2015MS000455)
+@@ -455,14 +487,14 @@
+                else
+                   lfnc = 1.
+                endif
+-               ten_t(i,k) = swh(i,k)*xmu(i) +                           &
+-     &              htrlw(i,k)*lfnc + (1.-lfnc)*hlw(i,k)
++               ten_t(i,k) = swh_mass(i,k)*xmu(i) +                      &
++     &              htrlw(i,k)*lfnc + (1.-lfnc)*hlw_mass(i,k)
+             enddo
+          enddo
+       else
+          do k = 1, levs
+             do i = 1, im
+-               ten_t(i,k)  = swh(i,k)*xmu(i)  + hlw(i,k)
++               ten_t(i,k)  = swh_mass(i,k)*xmu(i) + hlw_mass(i,k)
+             enddo
+          enddo
+       endif
+@@ -472,14 +504,16 @@
+ ! clear sky
+            do k = 1, levs
+              do i = 1, im
+-               dtdtnp(i,k) = dtdtnp(i,k) + swhc(i,k)*xmu(i) + hlwc(i,k)  
++               dtdtnp(i,k) = dtdtnp(i,k) + swhc_mass(i,k)*xmu(i)        &
++     &                                + hlwc_mass(i,k)
+              enddo
+            enddo
+          else
+ ! all sky
+            do k = 1, levs
+              do i = 1, im
+-               dtdtnp(i,k) = dtdtnp(i,k) + swh(i,k)*xmu(i) + hlw(i,k)
++               dtdtnp(i,k) = dtdtnp(i,k) + swh_mass(i,k)*xmu(i)         &
++     &                                + hlw_mass(i,k)
+              enddo
+            enddo
+          endif
+@@ -550,11 +584,11 @@
+             do k=1,levs
+                do i=1,im
+                  dtend(i,k,idtend) = dtend(i,k,idtend) + (ten_t(i,k) -  &
+-     &                               swh(i,k)*xmu(i))*deltim
++     &                               swh_mass(i,k)*xmu(i))*deltim
+                end do
+             end do
+           else
+-            dtend(:,:,idtend) = dtend(:,:,idtend) + hlw(:,:)*deltim
++            dtend(:,:,idtend) = dtend(:,:,idtend) + hlw_mass*deltim
+           endif
+         endif
+ 
+@@ -563,7 +597,7 @@
+            do k=1,levs
+               do i=1,im
+                  dtend(i,k,idtend) = dtend(i,k,idtend)                  &
+-     &                               + swh(i,k)*xmu(i)*deltim
++     &                               + swh_mass(i,k)*xmu(i)*deltim
+               enddo
+            enddo
+         endif
+diff --git a/physics/Interstitials/UFS_SCM_NEPTUNE/dcyc2t3.meta b/physics/Interstitials/UFS_SCM_NEPTUNE/dcyc2t3.meta
+index c43c809..332eb4d 100644
+--- a/physics/Interstitials/UFS_SCM_NEPTUNE/dcyc2t3.meta
++++ b/physics/Interstitials/UFS_SCM_NEPTUNE/dcyc2t3.meta
+@@ -7,6 +7,15 @@
+ [ccpp-arg-table]
+   name = dcyc2t3_run
+   type = scheme
++[radiation_dp]
++  standard_name = layer_pressure_thickness_on_radiation_timestep
++  long_name = native pressure thickness used by held radiation heating
++  units = Pa
++  dimensions = (horizontal_loop_extent,vertical_layer_dimension)
++  type = real
++  kind = kind_phys
++  intent = in
++  optional = True
+ [lssav]
+   standard_name = flag_for_diagnostics
+   long_name = logical flag for storing diagnostics
+diff --git a/physics/Radiation/RRTMGP/rrtmgp_lw_main.F90 b/physics/Radiation/RRTMGP/rrtmgp_lw_main.F90
+index b095d7c..ae71a32 100644
+--- a/physics/Radiation/RRTMGP/rrtmgp_lw_main.F90
++++ b/physics/Radiation/RRTMGP/rrtmgp_lw_main.F90
+@@ -24,6 +24,7 @@ module rrtmgp_lw_main
+   implicit none
+ 
+   public rrtmgp_lw_main_init, rrtmgp_lw_main_run
++  private :: lw_frozen_source_response
+ contains
+ 
+ !> \section arg_table_rrtmgp_lw_main_init Argument Table
+@@ -88,7 +89,8 @@ contains
+        cld_cnv_reice, cld_pbl_lwp, cld_pbl_reliq, cld_pbl_iwp, cld_pbl_reice,            &
+        cloud_overlap_param, active_gases_array, aerlw_tau, aerlw_ssa, aerlw_g,           &
+        fluxlwUP_allsky, fluxlwDOWN_allsky, fluxlwUP_clrsky, fluxlwDOWN_clrsky,           &
+-       fluxlwUP_radtime, fluxlwDOWN_radtime, fluxlwUP_jac, errmsg, errflg)
++       fluxlwUP_radtime, fluxlwDOWN_radtime, fluxlwUP_response, fluxlwDOWN_response, &
++       lw_emission_radtime, fluxlwUP_jac, errmsg, errflg)
+ 
+     ! Inputs
+     logical, intent(in) :: &
+@@ -164,7 +166,10 @@ contains
+          fluxlwUP_clrsky,     & ! Clear-sky flux (W/m2)
+          fluxlwDOWN_clrsky,   & ! All-sky flux (W/m2)
+          fluxlwUP_radtime,    & ! Copy of fluxes (Used for coupling)
+-         fluxlwDOWN_radtime     !
++         fluxlwDOWN_radtime,  & !
++         fluxlwUP_response,   & ! Frozen surface-source amplitude response
++         fluxlwDOWN_response    ! Frozen surface-source amplitude response
++    real(kind_phys), dimension(:), intent(inout) :: lw_emission_radtime
+     character(len=*), intent(out) :: & 
+          errmsg                 ! CCPP error message
+     integer, intent(out) :: & 
+@@ -200,6 +205,11 @@ contains
+     errflg = 0
+ 
+     if (.not. doLWrad) return
++    if (top_at_1 .or. nGauss_angles /= 1 .or. .not. doGP_lwscat) then
++       errflg = 1
++       errmsg = 'LW source response requires bottom-up, one-angle rescaled scattering'
++       return
++    endif
+ 
+     ! Do we have convective cloud properties?
+     doGP_sgs_cnv = .false.
+@@ -607,8 +617,71 @@ contains
+        endif
+        fluxlwUP_radtime(iCol:iCol2,:)   = fluxlwUP_allsky(iCol:iCol2,:)
+        fluxlwDOWN_radtime(iCol:iCol2,:) = fluxlwDOWN_allsky(iCol:iCol2,:)
++       call lw_frozen_source_response(rrtmgp_phys_blksz, nLay, lw_gas_props%get_ngpt(), &
++            lw_gas_props%get_nband(), lw_gas_props%get_band_lims_gpoint(), &
++            lw_optical_props_clouds%tau, lw_optical_props_clouds%ssa, lw_optical_props_clouds%g, &
++            sfc_emiss_byband(1,:), sources%sfc_source, fluxlwUP_response(iCol:iCol2,:), &
++            fluxlwDOWN_response(iCol:iCol2,:), lw_emission_radtime(iCol:iCol2))
+ 
+     enddo
+ 
+   end subroutine rrtmgp_lw_main_run
++
++  subroutine lw_frozen_source_response(ncol, nlay, ngpt, nband, limits, tau, ssa, g, &
++                                       emissivity, source, flux_up, flux_dn, emission)
++    integer, intent(in) :: ncol, nlay, ngpt, nband, limits(2,nband)
++    real(rte_wp), intent(in) :: tau(ncol,nlay,ngpt), ssa(ncol,nlay,ngpt), g(ncol,nlay,ngpt)
++    real(rte_wp), intent(in) :: emissivity(ncol), source(ncol,ngpt)
++    real(rte_wp), intent(out) :: flux_up(ncol,nlay+1), flux_dn(ncol,nlay+1), emission(ncol)
++    real(rte_wp) :: trans(ncol,nlay), cn(ncol,nlay), wb(ncol,nlay), scale_tau(ncol,nlay)
++    real(rte_wp) :: product(ncol), reflectivity(ncol), denominator(ncol)
++    real(rte_wp) :: up(ncol,nlay+1), dn(ncol,nlay+1), band_up(ncol,nlay+1), band_dn(ncol,nlay+1)
++    real(rte_wp) :: band_emission(ncol), emitted(ncol)
++    real(rte_wp), parameter :: pi = acos(-1._rte_wp), secant = 1._rte_wp/0.6096748751_rte_wp
++    integer :: b, igpt, k
++    do b = 1, nband
++      do igpt = limits(1,b), limits(2,b)
++        wb = ssa(:,:,igpt)*(1._rte_wp-g(:,:,igpt))*0.5_rte_wp
++        scale_tau = 1._rte_wp-ssa(:,:,igpt)+wb
++        cn = 0.4_rte_wp*wb/scale_tau
++        trans = exp((-(tau(:,:,igpt)*secant))*scale_tau)
++        product = 1._rte_wp
++        reflectivity = 0._rte_wp
++        do k = 1, nlay
++          reflectivity = reflectivity+((product*cn(:,k))*(1._rte_wp-trans(:,k)*trans(:,k)))*product
++          product = trans(:,k)*product
++        enddo
++        denominator = 1._rte_wp-(1._rte_wp-emissivity)*reflectivity
++        up(:,1) = emissivity*source(:,igpt)/denominator
++        do k = 1, nlay
++          up(:,k+1) = trans(:,k)*up(:,k)
++        enddo
++        dn(:,nlay+1) = 0._rte_wp
++        do k = nlay, 1, -1
++          dn(:,k) = trans(:,k)*dn(:,k+1)+(cn(:,k)*(1._rte_wp-trans(:,k)*trans(:,k)))*up(:,k)
++        enddo
++        up = pi*up
++        dn = pi*dn
++        emitted = (pi*emissivity)*source(:,igpt)
++        if (igpt == limits(1,b)) then
++          band_up = up
++          band_dn = dn
++          band_emission = emitted
++        else
++          band_up = band_up+up
++          band_dn = band_dn+dn
++          band_emission = band_emission+emitted
++        endif
++      enddo
++      if (b == 1) then
++        flux_up = band_up
++        flux_dn = band_dn
++        emission = band_emission
++      else
++        flux_up = flux_up+band_up
++        flux_dn = flux_dn+band_dn
++        emission = emission+band_emission
++      endif
++    enddo
++  end subroutine lw_frozen_source_response
+ end module rrtmgp_lw_main
+diff --git a/physics/Radiation/RRTMGP/rrtmgp_lw_main.meta b/physics/Radiation/RRTMGP/rrtmgp_lw_main.meta
+index 3503821..d95be4b 100644
+--- a/physics/Radiation/RRTMGP/rrtmgp_lw_main.meta
++++ b/physics/Radiation/RRTMGP/rrtmgp_lw_main.meta
+@@ -602,6 +602,30 @@
+   kind = kind_phys
+   intent = inout
+   optional = True
++[fluxlwUP_response]
++  standard_name = RRTMGP_lw_surface_source_amplitude_response_upward
++  long_name = upward LW response to multiplicative surface source change
++  units = W m-2
++  dimensions = (horizontal_loop_extent,vertical_interface_dimension)
++  type = real
++  kind = kind_phys
++  intent = inout
++[fluxlwDOWN_response]
++  standard_name = RRTMGP_lw_surface_source_amplitude_response_downward
++  long_name = downward LW response to multiplicative surface source change
++  units = W m-2
++  dimensions = (horizontal_loop_extent,vertical_interface_dimension)
++  type = real
++  kind = kind_phys
++  intent = inout
++[lw_emission_radtime]
++  standard_name = RRTMGP_lw_surface_emitted_power_on_radiation_timestep
++  long_name = reference broadband emitted LW power
++  units = W m-2
++  dimensions = (horizontal_loop_extent)
++  type = real
++  kind = kind_phys
++  intent = inout
+ [errmsg]
+   standard_name = ccpp_error_message
+   long_name = error message for error handling in CCPP
+diff --git a/physics/SFC_Layer/UFS/sfc_nst.f90 b/physics/SFC_Layer/UFS/sfc_nst.f90
+index d6b0e33..14ffe00 100644
+--- a/physics/SFC_Layer/UFS/sfc_nst.f90
++++ b/physics/SFC_Layer/UFS/sfc_nst.f90
+@@ -4,6 +4,7 @@
+ !> This module contains the CCPP-compliant GFS near-surface sea temperature scheme.
+ module sfc_nst
+ 
++  use, intrinsic :: ieee_arithmetic, only : ieee_is_finite
+   use machine ,               only : kind_phys, kp => kind_phys
+   use funcphys ,              only : fpvs
+   use module_nst_parameters , only : one, zero, half
+@@ -35,7 +36,9 @@ contains
+        nstf_name5, lprnt, ipr, thsfc_loc,                         &
+        tskin, tsurf, xt, xs, xu, xv, xz, zm, xtts, xzts, dt_cool, &  ! --- input/output:
+        z_c,   c_0,   c_d,   w_0, w_d, d_conv, ifd, qrain,         &
+-       qsurf, gflux, cmm, chh, evap, hflx, ep, errmsg, errflg     &  ! --- outputs:
++       qsurf, gflux, cmm, chh, evap, hflx, ep,                    &
++       islmsk, landfrac, tsflw, lwup, lwdn, lwjup, lwjdn,         &
++       water_lw_emission, water_lw_down, errmsg, errflg           &
+        )
+     !
+     ! ===================================================================== !
+@@ -203,6 +206,10 @@ contains
+ 
+     character(len=*), intent(out) :: errmsg
+     integer,          intent(out) :: errflg
++    integer, intent(in) :: islmsk(:)
++    real(kind_phys), intent(in) :: landfrac(:), tsflw(:), lwup(:,:), lwdn(:,:), lwjup(:,:), lwjdn(:,:)
++    real(kind_phys), intent(inout) :: water_lw_emission(:),water_lw_down(:)
++    real(kind_phys) :: dlw_shared(im), ratio, scale, reflect, denominator, shared_down
+ 
+     !
+     !     locals
+@@ -249,6 +256,7 @@ contains
+     ! Initialize CCPP error handling variables
+     errmsg = ''
+     errflg = 0
++    dlw_shared = dlwflx
+ 
+     if (nstf_name1 == 0) return ! No NSST model used
+ 
+@@ -361,6 +369,35 @@ contains
+           tsea      = tsurf(i)
+           t12       = tsea*tsea
+           ulwflx(i) = sfcemis(i) * sbc * t12 * t12
++          if (islmsk(i) == 0) then
++            if (landfrac(i) /= zero) then
++              errmsg = 'Shared NSST LW solve requires nonfractional ocean columns'
++              errflg = 1
++              return
++            endif
++            ratio = t1(i)/tsflw(i)
++            ratio = ratio*ratio
++            scale = ratio*ratio
++            if (lwjup(i,1) <= zero .or. .not.ieee_is_finite(lwjup(i,1))) then
++              errmsg = 'Invalid held LW surface response'
++              errflg = 1
++              return
++            endif
++            reflect = lwjdn(i,1)/lwjup(i,1)
++            denominator = one-(one-sfcemis(i))*reflect
++            if (.not.ieee_is_finite(reflect) .or. reflect < zero .or. reflect >= one .or. &
++                denominator <= zero .or. sfcemis(i) <= zero .or. sfcemis(i) > one) then
++              errmsg = 'Invalid held LW surface response'
++              errflg = 1
++              return
++            endif
++            shared_down = (scale*(lwdn(i,1)-reflect*lwup(i,1))+reflect*ulwflx(i))/denominator
++            dlw_shared(i) = sfcemis(i)*shared_down
++            if (.not.flag_guess(i)) then
++              water_lw_emission(i) = ulwflx(i)
++              water_lw_down(i) = shared_down
++            endif
++          endif
+           alon      = xlon(i)*rad2deg
+           grav      = grv(sinlat(i))
+           soltim    = mod(alon/15.0_kp + solhr, 24.0_kp)*3600.0_kp
+@@ -380,7 +417,7 @@ contains
+ 
+           !> - Calculate input non solar heat flux as upward = positive to models here
+ 
+-          f_nsol   = hflx(i) + evap(i) + ulwflx(i) - dlwflx(i) + omg_sh*qrain(i)
++          f_nsol   = hflx(i) + evap(i) + ulwflx(i) - dlw_shared(i) + omg_sh*qrain(i)
+ 
+           !     if (lprnt .and. i == ipr) print *,' f_nsol=',f_nsol,' hflx=',
+           !    &hflx(i),' evap=',evap(i),' ulwflx=',ulwflx(i),' dlwflx=',dlwflx(i)
+diff --git a/physics/SFC_Layer/UFS/sfc_nst.meta b/physics/SFC_Layer/UFS/sfc_nst.meta
+index 1133246..22e1505 100644
+--- a/physics/SFC_Layer/UFS/sfc_nst.meta
++++ b/physics/SFC_Layer/UFS/sfc_nst.meta
+@@ -7,6 +7,77 @@
+ [ccpp-arg-table]
+   name = sfc_nst_run
+   type = scheme
++[islmsk]
++  standard_name = sea_land_ice_mask
++  long_name = islmsk for shared NSST LW exchange
++  units = flag
++  dimensions = (horizontal_loop_extent)
++  type = integer
++  intent = in
++[landfrac]
++  standard_name = land_area_fraction
++  long_name = landfrac for shared NSST LW exchange
++  units = frac
++  dimensions = (horizontal_loop_extent)
++  type = real
++  kind = kind_phys
++  intent = in
++[tsflw]
++  standard_name = air_temperature_at_surface_adjacent_layer_on_radiation_timestep
++  long_name = tsflw for shared NSST LW exchange
++  units = K
++  dimensions = (horizontal_loop_extent)
++  type = real
++  kind = kind_phys
++  intent = in
++[lwup]
++  standard_name = RRTMGP_lw_flux_profile_upward_allsky_on_radiation_timestep
++  long_name = lwup for shared NSST LW exchange
++  units = W m-2
++  dimensions = (horizontal_loop_extent,vertical_interface_dimension)
++  type = real
++  kind = kind_phys
++  intent = in
++[lwdn]
++  standard_name = RRTMGP_lw_flux_profile_downward_allsky_on_radiation_timestep
++  long_name = lwdn for shared NSST LW exchange
++  units = W m-2
++  dimensions = (horizontal_loop_extent,vertical_interface_dimension)
++  type = real
++  kind = kind_phys
++  intent = in
++[lwjup]
++  standard_name = RRTMGP_lw_surface_source_amplitude_response_upward
++  long_name = lwjup for shared NSST LW exchange
++  units = W m-2
++  dimensions = (horizontal_loop_extent,vertical_interface_dimension)
++  type = real
++  kind = kind_phys
++  intent = in
++[lwjdn]
++  standard_name = RRTMGP_lw_surface_source_amplitude_response_downward
++  long_name = lwjdn for shared NSST LW exchange
++  units = W m-2
++  dimensions = (horizontal_loop_extent,vertical_interface_dimension)
++  type = real
++  kind = kind_phys
++  intent = in
++[water_lw_emission]
++  standard_name = water_surface_consumed_emitted_longwave_flux
++  long_name = emitted LW used by committed NSST pass
++  units = W m-2
++  dimensions = (horizontal_loop_extent)
++  type = real
++  kind = kind_phys
++  intent = inout
++[water_lw_down]
++  standard_name = water_surface_consumed_downward_longwave_flux
++  long_name = downward LW used by committed NSST pass
++  units = W m-2
++  dimensions = (horizontal_loop_extent)
++  type = real
++  kind = kind_phys
++  intent = inout
+ [im]
+   standard_name = horizontal_loop_extent
+   long_name = horizontal loop extent

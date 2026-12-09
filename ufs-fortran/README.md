@@ -31,14 +31,14 @@ cd run60 && mpiexec -n 1 BUILD/ufs_model
 ```
 
 `setup_run.sh` writes `model_configure`, `ufs.configure`, `streams.atmosphere`, the stream lists and the tracer
-table, and a copy of the case `input.nml` with two changes for the Fortran setup: UFS blocks of 32 columns
-(the case runs the mesh as one block) and the heating-rate outputs on (`swhtr`, `lwhtr`), which the RRTMGP setup
-requires and which do not change the forecast. The aerosol setup needs all twelve monthly files, hence
+table, and a copy of the case `input.nml` with the heating-rate outputs on (`swhtr`, `lwhtr`), which the RRTMGP
+setup requires and which do not change the forecast. The copy keeps the case `blocksize`, one block per rank: the
+Noah-MP canopy exchange needs all columns of the rank in one call. The aerosol setup needs all twelve monthly files, hence
 `--all-aerosol-months` (about 7 GB more). The model writes `history.<time>.nc` every `OUTPUT_HOURS` hours (the
 fifth argument; without it, once at the end of the forecast). The history holds the state at the end of a model
 step, after microphysics, as the history of ufs-ms-torch does.
 
-The 60 km case needs about 35 GB of memory on one rank. A run on more ranks needs the MPAS graph partition file
+The 60 km case needs about 75 GB of memory on one rank. A run on more ranks needs the MPAS graph partition file
 `x1.<cells>.graph.info.part.<ranks>` in the run folder.
 
 ## What the patches change
@@ -49,11 +49,28 @@ The 60 km case needs about 35 GB of memory on one rank. A run on more ranks need
 | `ufsatm/0001` | The suite, MPAS build and setup, surface and orography input |
 | `ufsatm/0002` | One physics call per MPAS step: physics as Runge-Kutta forcing, heat applied as internal energy |
 | `ufsatm/0003` | History and restart written at the end of the model step, after microphysics, not before it |
+| `ufsatm/0004` | Physics heat as thermal power for each Runge-Kutta stage; wind increment by virtual work; cold-start sea-ice profile; new land and radiation host state |
+| `ufsatm/0005` | Work of lifting the water that the physics moves, taken from the layer heat |
 | `ccpp-physics/0001` | GFS v17 physics with TEMPO and RRTMGP on the MPAS host |
-| `ccpp-physics/0002` | Water and energy closure of SAMF, TEMPO, Noah-MP and drag |
+| `ccpp-physics/0002` | Water and energy closure of SAMF, TEMPO and Noah-MP; non-negative tracers after the drag |
 | `ccpp-physics/0003` | Radiation and drag edge cases: CO2 table index, shortwave radius bounds, aerosol pressure |
+| `ccpp-physics/0004` | SAMF energy budget: vapour and condensate enthalpy, transport work, precipitation enthalpy |
+| `ccpp-physics/0005` | Kinetic energy of SAMF momentum transport returned as heat |
+| `ccpp-physics/0006` | SA-TKE-EDMF energy and water budgets |
+| `ccpp-physics/0007` | Kinetic energy of the PBL momentum solve returned as heat |
+| `ccpp-physics/0008` | PBL saturation vapour pressure capped at the layer pressure |
+| `ccpp-physics/0009` | TEMPO dry density and precipitation enthalpy through the host |
+| `ccpp-physics/0010` | Noah-MP energy and water budgets |
+| `ccpp-physics/0011` | Sea-ice enthalpy |
+| `ccpp-physics/0012` | Work of the orographic drag as heat; UGWP v1 units and boundary fluxes |
+| `ccpp-physics/0013` | Held longwave coupled to land, water and sea ice; held radiation on the current layer mass |
+| `ccpp-physics/0014` | 2015 ozone photochemistry floored at zero |
 | `TEMPO/0001` | Heat of phase changes and sedimentation on a fixed mass and reference |
+| `TEMPO/0002` | Water and energy of TEMPO transfers and sedimentation |
+| `rte-rrtmgp/0001` | Longwave surface reflection, shortwave divided exponentials, interface heating rates |
 | `MPAS-Model/0001` | MPAS core without MPAS physics, for the CCPP host |
+| `MPAS-Model/0002` | Physics heat converted with the equation of state of each Runge-Kutta stage |
+| `MPAS-Model/0003` | Kinetic energy of the momentum mixing returned as heat |
 
 Each patch message lists its changes and the reasons. The physics changes correspond to "Changes from the GFS v17
 physics" in the [main README](../README.md); the messages also list a few safeguards, for example the aerosol
@@ -84,8 +101,10 @@ The Fortran history holds `theta` and each tracer by name; the ufs-ms-torch hist
 `theta_m / (1 + rvord * qv)` with `rvord = 461.50 / 287.05`, prints for each field the number of values that
 differ and the largest difference, and exits with 0 only if no value differs.
 
-We checked this on the 240 km mesh (x1.10242, initial condition 2024-05-21 00Z, one rank, macOS arm64): no value
-differs at 1 h with time steps of 5, 12 and 20 minutes, or after each step of the 20-minute run.
+We checked this with release 0.4.1 on the 240 km mesh (x1.10242, initial condition 2024-05-21 00Z, one rank, macOS
+arm64): no value differs at 1 h with time steps of 5, 12 and 20 minutes, or after each step of the 20-minute run. We
+checked release 0.6.0 on the 60 km mesh (x1.163842, initial condition 2024-05-21 00Z, one rank, macOS arm64): no
+value differs at 1 h.
 
 ### A PyTorch that uses the system math library
 

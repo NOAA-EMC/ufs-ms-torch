@@ -143,6 +143,8 @@ def allocate_physics_prefix_scratch(
             "pah",
             "ecan",
             "etran",
+            "land_vapor_heat_flux",
+            "land_vapor_flux",
             "edir",
             "snowc",
             "snohf",
@@ -256,6 +258,11 @@ def allocate_physics_prefix_scratch(
     scratch["kpbl"] = torch.zeros(ncol, dtype=torch.int32, device=device)
     for name in ("dusfc1", "dvsfc1", "dtsfc1", "dqsfc1"):
         scratch[name] = zeros(ncol)
+    # CCPP_Interstitial reset initializes these before either GWD cap runs.
+    for name in ("tau_mtb", "tau_tofd", "zmtb", "zlwb", "zogw"):
+        scratch[name] = zeros(ncol)
+    for name in ("dudt_mtb", "dudt_tms"):
+        scratch[name] = _zero_like(statein.tgrs)
     return scratch
 
 

@@ -1,0 +1,234 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Xiaoxu Tian <ianicweather@gmail.com>
+Date: Wed, 9 Dec 2026 10:09:38 -0500
+Subject: [PATCH] Pass TEMPO's dry density and precipitation heat through the
+ host
+
+- mp_tempo: give TEMPO the dry density of the fixed physics-entry layer mass,
+  (prsi(k)-prsi(k+1))*(1-q_entry)/(g*dz), instead of a density from the gas
+  law at the updated temperature; return the enthalpy of the precipitation
+  that leaves the column (precipitation_enthalpy); count the snow
+  accumulation from snow alone, as ice has its own category.
+- GFS_MP_generic_post: sum the precipitation enthalpy of microphysics, deep
+  and shallow convection into a flux for the land surface,
+  precipheatprv = frain*(pheatmp + (pheatdeep + pheatshal))/dtp; with TEMPO,
+  form the previous-step rain from the emitted phases, so that frozen fallout
+  never exceeds the total by a rounding unit.
+---
+ .../UFS_SCM_NEPTUNE/GFS_MP_generic_post.F90   | 11 ++++++-
+ .../UFS_SCM_NEPTUNE/GFS_MP_generic_post.meta  | 32 +++++++++++++++++++
+ physics/MP/TEMPO/mp_tempo.F90                 | 29 +++++++++++++----
+ physics/MP/TEMPO/mp_tempo.meta                | 17 ++++++++++
+ 4 files changed, 81 insertions(+), 8 deletions(-)
+
+diff --git a/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_MP_generic_post.F90 b/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_MP_generic_post.F90
+index b013ce8..12ed481 100644
+--- a/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_MP_generic_post.F90
++++ b/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_MP_generic_post.F90
+@@ -28,7 +28,8 @@
+         graupelprv, draincprv, drainncprv, diceprv, dsnowprv, dgraupelprv, dtp, num_diag_buckets,                         &
+         dtend, dtidx, index_of_temperature, index_of_process_mp,ldiag3d, qdiag3d,dqdt_qmicro, lssav, num_dfi_radar,       &
+         fh_dfi_radar,index_of_process_dfi_radar, ix_dfi_radar, dfi_radar_tten, radar_tten_limits, fhour, prevsq,      &
+-        iopt_lake, iopt_lake_clm, lkm, use_lake_model, errmsg, errflg)
++        iopt_lake, iopt_lake_clm, lkm, use_lake_model, errmsg, errflg, &
++        pheatmp,pheatdeep,pheatshal,precipheatprv)
+ !
+       use machine, only: kind_phys
+       use calpreciptype_mod, only: calpreciptype
+@@ -76,6 +77,8 @@
+       real(kind=kind_phys), dimension(:),      intent(inout), optional :: drain_cpl, dsnow_cpl
+ 
+       ! Rainfall variables previous time step
++      real(kind_phys), intent(in) :: pheatmp(:),pheatdeep(:),pheatshal(:)
++      real(kind_phys), intent(out) :: precipheatprv(:)
+       integer, intent(in) :: lsm, lsm_ruc, lsm_noahmp
+       real(kind=kind_phys), dimension(:),      intent(inout), optional :: raincprv
+       real(kind=kind_phys), dimension(:),      intent(inout), optional :: rainncprv
+@@ -332,6 +335,7 @@
+         ice     = frain*rain1*sr                  ! time-step ice
+       end if
+       
++      precipheatprv=frain*(pheatmp+(pheatdeep+pheatshal))/dtp
+       if (lsm==lsm_ruc .or. lsm==lsm_noahmp) then
+         raincprv(:)   = rainc(:)
+         rainncprv(:)  = frain * rain1(:)
+@@ -348,6 +352,11 @@
+           dsnowprv(:)    = tem * snowprv(:)
+           dgraupelprv(:) = tem * graupelprv(:)
+           diceprv(:)     = tem * iceprv(:)
++          ! Use the emitted phases: independent depth conversion can make
++          ! all-frozen fallout exceed the total by one rounding unit.
++          if (imp_physics == imp_physics_tempo) then
++            drainncprv(:)=((dsnowprv(:)+dgraupelprv(:))+diceprv(:))+tem*(frain*rain0(:))
++          end if
+         end if
+       else if(lkm>0 .and. iopt_lake==iopt_lake_clm) then
+         do i=1,im
+diff --git a/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_MP_generic_post.meta b/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_MP_generic_post.meta
+index 8aecfb2..f0e772c 100644
+--- a/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_MP_generic_post.meta
++++ b/physics/Interstitials/UFS_SCM_NEPTUNE/GFS_MP_generic_post.meta
+@@ -771,6 +771,38 @@
+   dimensions = ()
+   type = integer
+   intent = in
++[pheatmp]
++  standard_name = microphysics_precipitation_enthalpy_amount
++  long_name = outgoing microphysics precipitation enthalpy
++  units = J m-2
++  dimensions = (horizontal_loop_extent)
++  type = real
++  kind = kind_phys
++  intent = in
++[pheatdeep]
++  standard_name = deep_convection_precipitation_enthalpy_amount
++  long_name = outgoing deep convection precipitation enthalpy
++  units = J m-2
++  dimensions = (horizontal_loop_extent)
++  type = real
++  kind = kind_phys
++  intent = in
++[pheatshal]
++  standard_name = shallow_convection_precipitation_enthalpy_amount
++  long_name = outgoing shallow convection precipitation enthalpy
++  units = J m-2
++  dimensions = (horizontal_loop_extent)
++  type = real
++  kind = kind_phys
++  intent = in
++[precipheatprv]
++  standard_name = precipitation_enthalpy_flux_on_previous_timestep
++  long_name = paired outgoing liquid and solid precipitation enthalpy flux
++  units = W m-2
++  dimensions = (horizontal_loop_extent)
++  type = real
++  kind = kind_phys
++  intent = out
+ [raincprv]
+   standard_name = lwe_thickness_of_convective_precipitation_amount_on_previous_timestep
+   long_name = convective_precipitation_amount from previous timestep
+diff --git a/physics/MP/TEMPO/mp_tempo.F90 b/physics/MP/TEMPO/mp_tempo.F90
+index 207e8aa..052297e 100644
+--- a/physics/MP/TEMPO/mp_tempo.F90
++++ b/physics/MP/TEMPO/mp_tempo.F90
+@@ -250,13 +250,13 @@ module mp_tempo
+         spechum, spechum_entry, qc, qr, qi, qs, qg, ni, nr, &
+         nc, nwfa, nifa, nwfa2d, nifa2d, ng, volg, &
+         con_g, first_time_step, &
+-        tgrs, tgrs_entry, prsl, phii, omega, &
++        tgrs, tgrs_entry, prsl, prsi, phii, omega, &
+         is_aerosol_aware, is_hail_aware, &
+         prcp, rain, graupel, ice, snow, sr, refl_10cm, &
+         do_radar_ref, &
+         is_initialized, tempo_cfgs, ten_q, ten_t, ten_u, ten_v, &
+         dspechum, dqc, dqr, dqi, dqs, dqg, dni, dnr, dnc, dnwfa, &
+-        dnifa, dng, dvolg, errmsg, errflg)
++        dnifa, dng, dvolg, errmsg, errflg, precipitation_enthalpy)
+ 
+ 
+          ! Interface variables
+@@ -289,6 +289,7 @@ module mp_tempo
+          ! Precip/rain/snow/graupel fall amounts and fraction of frozen precip
+          real(kind_phys),           intent(inout) :: prcp(:)
+          real(kind_phys),           intent(inout) :: rain(:)
++         real(kind_phys),           intent(out) :: precipitation_enthalpy(:)
+          real(kind_phys),           intent(inout) :: graupel(:)
+          real(kind_phys),           intent(inout) :: ice(:)
+          real(kind_phys),           intent(inout) :: snow(:)
+@@ -299,6 +300,7 @@ module mp_tempo
+          real(kind_phys),           intent(in   ) :: tgrs(:,:)
+          real(kind_phys),           intent(in   ) :: tgrs_entry(:,:)
+          real(kind_phys),           intent(in   ) :: prsl(:,:)
++         real(kind_phys), optional, intent(in   ) :: prsi(:,:)
+          real(kind_phys),           intent(in   ) :: phii(:,:)
+          real(kind_phys),           intent(in   ) :: omega(:,:)
+          real(kind_phys),           intent(in   ) :: dtp
+@@ -459,6 +461,20 @@ module mp_tempo
+ 
+          !> - Layer width in m from geopotential in m2 s-2
+          dz = (phii(:,2:nlev+1) - phii(:,1:nlev)) / con_g
++         rho = roverrv*prsl/(rdry*tgrs*(qv+roverrv))
++         if (present(prsi)) then
++            if (size(prsi,1) /= ncol .or. size(prsi,2) /= nlev+1) then
++               errmsg = 'TEMPO interface pressure has invalid dimensions'
++               errflg = 1
++               return
++            endif
++            rho = (prsi(:,1:nlev)-prsi(:,2:nlev+1))*(1.0_kind_phys-spechum_entry)/(con_g*dz)
++         endif
++         if (any(rho <= 0.0_kind_phys)) then
++            errmsg = 'TEMPO dry density must be positive'
++            errflg = 1
++            return
++         endif
+ 
+          ! Set internal dimensions
+          ids = 1
+@@ -481,11 +497,9 @@ module mp_tempo
+          kte = nlev
+ 
+          ! handle dt_inner < dtp
++         precipitation_enthalpy=0._kind_phys
+          do it = 1, ndt
+ 
+-            !> - Density of air in kg m-3
+-            rho = roverrv*prsl/(rdry*new_tgrs*(qv+roverrv))
+-
+             !> - Convert omega in Pa s-1 to vertical velocity w in m s-1
+             w = -omega/(rho*con_g)
+ 
+@@ -501,6 +515,7 @@ module mp_tempo
+                  dt=dt, itimestep=itimestep , &
+                  terminal_heat_mass_scale=1.0_kind_phys/(1.0_kind_phys-spechum_entry), &
+                  phase_heat_reference_temperature=tgrs_entry, &
++                 dry_density=rho, &
+                  qv=qv, qc=new_qc, qr=new_qr, qi=new_qi, qs=new_qs, qg=new_qg, ni=new_ni, nr=new_nr, &
+                  nc=new_nc, nwfa=new_nwfa, nifa=new_nifa, &
+                  ng=new_ng, qb=new_volg, &
+@@ -510,9 +525,9 @@ module mp_tempo
+                  its = its , ite = ite , jts = jts , jte = jte , kts = kts , kte = kte , &
+                  tempo_diags=tempo_driver_diags)
+             
++            precipitation_enthalpy=precipitation_enthalpy+tempo_driver_diags%precipitation_enthalpy(:,1)
+             ice = ice + max(0.0, tempo_driver_diags%ice_liquid_equiv_precip(:,1)/1000.0_kind_phys)
+-            snow = snow + (max(0.0, tempo_driver_diags%ice_liquid_equiv_precip(:,1)) + &
+-                 max(0.0, tempo_driver_diags%snow_liquid_equiv_precip(:,1)))/1000.0_kind_phys
++            snow = snow + max(0.0, tempo_driver_diags%snow_liquid_equiv_precip(:,1)/1000.0_kind_phys)
+             graupel = graupel + max(0.0, tempo_driver_diags%graupel_liquid_equiv_precip(:,1)/1000.0_kind_phys)
+             rain = rain + max(0.0, tempo_driver_diags%rain_precip(:,1)/1000.0_kind_phys)
+             prcp = prcp + (max(0.0, tempo_driver_diags%ice_liquid_equiv_precip(:,1)) + &
+diff --git a/physics/MP/TEMPO/mp_tempo.meta b/physics/MP/TEMPO/mp_tempo.meta
+index e3494d7..a8c7192 100644
+--- a/physics/MP/TEMPO/mp_tempo.meta
++++ b/physics/MP/TEMPO/mp_tempo.meta
+@@ -492,6 +492,15 @@
+   type = real
+   kind = kind_phys
+   intent = in
++[prsi]
++  standard_name = air_pressure_at_interface
++  long_name = group-entry layer interface pressure
++  units = Pa
++  dimensions = (horizontal_loop_extent,vertical_interface_dimension)
++  type = real
++  kind = kind_phys
++  intent = in
++  optional = True
+ [phii]
+   standard_name = geopotential_at_interface
+   long_name = geopotential at model layer interfaces
+@@ -757,6 +766,14 @@
+   intent = out 
+   
+ ########################################################################
++[precipitation_enthalpy]
++  standard_name = microphysics_precipitation_enthalpy_amount
++  long_name = paired outgoing liquid and solid precipitation enthalpy
++  units = J m-2
++  dimensions = (horizontal_loop_extent)
++  type = real
++  kind = kind_phys
++  intent = out
+ [ccpp-arg-table]
+   name = mp_tempo_final
+   type = scheme

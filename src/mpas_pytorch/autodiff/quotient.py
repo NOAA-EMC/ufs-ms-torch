@@ -10,8 +10,7 @@ although the product with a cotangent as small as the operands is O(1), and the 
 ``|d * s|`` into [1, 2) (``s = 1`` otherwise): every intermediate of autograd's rules is then as large as the
 quotient itself. ``s`` is read from the exponent bits of ``d`` with integer operations (no ``frexp``, which MPS
 lacks), so it carries no derivative and needs no custom rule. Scaling up by a power of two is exact, so the quotient
-has the bits of ``n / d`` for every finite quotient below half the largest value, subnormal ones included
-(``checks/test_derivatives.py``).
+has the bits of ``n / d`` for every finite quotient below half the largest value, subnormal ones included.
 """
 
 from __future__ import annotations

@@ -559,13 +559,18 @@ def _exact_checkpoint_boundary(
 
 
 def _own_continuation_buffers(state: dict[str, Any]) -> dict[str, Any]:
-    """Own writable restart fields without copying immutable mesh support."""
+    """Own writable restart fields without copying immutable mesh support.
+
+    Integer scalars (dimensions such as ``nCells``, land-use codes) are immutable too. A copy would also be a
+    new tensor that ``_dimension_int`` reads on the host again at every call.
+    """
     copies: dict[int, torch.Tensor] = {}
     result = dict(state)
     for key, value in state.items():
         if (
             isinstance(value, torch.Tensor)
             and key not in _FORWARD_INTERSTEP_STATIC_KEYS
+            and (value.dim() > 0 or value.is_floating_point() or value.is_complex())
         ):
             identity = id(value)
             if identity not in copies:
@@ -784,6 +789,14 @@ def _check_device_available(
                 f"Install PyTorch with CUDA support, or pass device='cpu'."
             ),
         )
+    if requested.type == "xpu" and not torch.xpu.is_available():
+        raise MpasDeviceError(
+            requested=str(device),
+            message=(
+                f"XPU requested (device={str(device)!r}) but torch.xpu.is_available() is False. "
+                f"Install PyTorch with XPU support, or pass device='cpu'."
+            ),
+        )
     if requested.type == "mps":
         mps_available = (
             hasattr(torch.backends, "mps") and torch.backends.mps.is_available()
@@ -814,7 +827,7 @@ def _restore_padding_sentinels(state: dict[str, Any]) -> dict[str, Any]:
     n_cells = state.get("nCells")
     if not isinstance(rho_zz, torch.Tensor) or n_cells is None:
         return state
-    n_cells_int = int(n_cells)
+    n_cells_int = _dimension_int(n_cells, 0)  # cached: no host read for a dimension already read
     if rho_zz.ndim < 2 or rho_zz.shape[0] <= n_cells_int:
         return state
     # Never stamp the sentinel row in place on a caller-owned tensor. This
@@ -3289,10 +3302,40 @@ def _run_simulation_vjp(
     if loss.ndim != 0:
         raise MpasConfigError("objective must return a scalar tensor")
     _require_tensor_predicate(torch.isfinite(loss), "objective must be finite")
-    grads = torch.autograd.grad(loss, list(tracked.values()), allow_unused=True)
+    if _distributed(kwargs):
+        # A scalar root's seed None is the implicit 1 of torch.autograd.grad(loss, ...).
+        roots, seeds = _participating_roots(out, *(([loss], [None]) if loss.requires_grad else ([], [])))
+        grads = torch.autograd.grad(roots, list(tracked.values()), seeds, allow_unused=True)
+    else:
+        grads = torch.autograd.grad(loss, list(tracked.values()), allow_unused=True)
     result = {key: grad for key, grad in zip(tracked.keys(), grads) if grad is not None}
     _require_finite_model_fields(result, "VJP result", fields=result)
     return result
+
+
+def _distributed(kwargs: Mapping[str, Any]) -> bool:
+    return (kwargs.get("config") or {}).get("_halo_exchanger") is not None
+
+
+def _participating_roots(
+    out: Mapping[str, Any], roots: list[torch.Tensor], seeds: list[torch.Tensor | None]
+) -> tuple[list[torch.Tensor], list[torch.Tensor | None]]:
+    """``roots`` and ``seeds`` with every other differentiable output seeded by zeros.
+
+    A reverse halo exchange completes only when every rank runs it. A rank whose objective or cotangents do not
+    reach an exchange (no observations, or an output another rank uses) would leave the others waiting in it,
+    and its own gradient would lack their halo contributions. Seeding every differentiable output on every rank
+    makes the backward of each rank reach the same exchanges; a zero seed adds nothing but the sign of a zero.
+    """
+    seeded = {id(root) for root in roots}
+    roots, seeds = list(roots), list(seeds)
+    for key in sorted(out):
+        value = out[key]
+        if isinstance(value, torch.Tensor) and value.grad_fn is not None and id(value) not in seeded:
+            seeded.add(id(value))
+            roots.append(value)
+            seeds.append(torch.zeros_like(value))
+    return roots, seeds
 
 
 def _run_simulation_linearize(
@@ -3313,26 +3356,43 @@ def _run_simulation_linearize(
     clone_state, tracked = _vjp_leaves(state, track_keys)
     with boundary_guard("stamps"):
         out = run_simulation(clone_state, mesh, **kwargs)
-    leaves = list(tracked.values())
+    distributed = _distributed(kwargs)
 
     def pullback(cotangents: Mapping[str, torch.Tensor]) -> dict[str, Any]:
-        outputs, seeds = [], []
-        for key, cotangent in cotangents.items():
-            value = out.get(key)
-            if not isinstance(value, torch.Tensor) or value.grad_fn is None:
-                raise KeyError(f"Cotangent key '{key}' is not a differentiable output")
-            if cotangent.shape != value.shape or cotangent.dtype != value.dtype:
-                raise MpasConfigError(f"Cotangent '{key}' must match the output's shape and dtype")
-            outputs.append(value)
-            seeds.append(cotangent)
-        if not outputs:
-            raise MpasConfigError("pullback needs at least one cotangent")
-        grads = torch.autograd.grad(outputs, leaves, seeds, retain_graph=True, allow_unused=True)
-        result = {key: grad for key, grad in zip(tracked.keys(), grads) if grad is not None}
+        result = _seeded_gradients(out, tracked, cotangents, distributed=distributed, retain_graph=True)
         _require_finite_model_fields(result, "pullback result", fields=result)
         return result
 
     return out, pullback
+
+
+def _seeded_gradients(
+    out: Mapping[str, Any],
+    tracked: Mapping[str, torch.Tensor],
+    cotangents: Mapping[str, torch.Tensor],
+    *,
+    distributed: bool,
+    retain_graph: bool = False,
+) -> dict[str, torch.Tensor]:
+    """The gradient of ``sum_k <cotangents[k], out[k]>`` with respect to each tracked leaf that reaches it."""
+    outputs: list[torch.Tensor] = []
+    seeds: list[torch.Tensor | None] = []
+    for key, cotangent in cotangents.items():
+        value = out.get(key)
+        if not isinstance(value, torch.Tensor) or value.grad_fn is None:
+            raise KeyError(f"Cotangent key '{key}' is not a differentiable output")
+        if cotangent.shape != value.shape or cotangent.dtype != value.dtype:
+            raise MpasConfigError(f"Cotangent '{key}' must match the output's shape and dtype")
+        outputs.append(value)
+        seeds.append(cotangent)
+    if not outputs:
+        raise MpasConfigError("pullback needs at least one cotangent")
+    if distributed:
+        outputs, seeds = _participating_roots(out, outputs, seeds)
+    grads = torch.autograd.grad(
+        outputs, list(tracked.values()), seeds, retain_graph=retain_graph, allow_unused=True
+    )
+    return {key: grad for key, grad in zip(tracked.keys(), grads) if grad is not None}
 
 
 run_simulation.jvp = _run_simulation_jvp  # type: ignore[attr-defined]

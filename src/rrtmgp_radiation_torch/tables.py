@@ -14,7 +14,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 from pathlib import Path
-from typing import Mapping
+from typing import ClassVar, Mapping
 
 import torch
 
@@ -33,6 +33,8 @@ class RrtmgpTableFile:
     dimensions: Mapping[str, int]
     tensors: Mapping[str, torch.Tensor]
     strings: Mapping[str, tuple[str, ...]]
+    # Prepared data belongs to an instance, outside its serialized coefficient fields.
+    _cloud_inputs: ClassVar[dict[int, tuple[object, ...]] | None] = None
 
 
 @dataclass(frozen=True)
@@ -42,6 +44,7 @@ class RrtmgpTableBundle:
     files: Mapping[str, RrtmgpTableFile]
     device: torch.device
     runtime_kind: str = "torch_rrtmgp_frozen_table_bundle"
+    _metadata: ClassVar[dict[str, object] | None] = None
 
     @property
     def tensor_count(self) -> int:

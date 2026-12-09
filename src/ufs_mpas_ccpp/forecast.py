@@ -50,15 +50,18 @@ import argparse
 import dataclasses
 import datetime as dt_
 import hashlib
+import io
 import json
 import queue
 import threading
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 
 import torch
 from mpas_pytorch import _torch_compat as torch_compat
+from mpas_pytorch import devices
 from mpas_pytorch.utils.atomic_output import atomic_output
+from ufs_physics_common import compile_policy
 
 from . import cycle, runtime_policy
 from .precision import move_tree, prepare_case
@@ -144,7 +147,7 @@ def _storages(obj: Any, found: set[int] | None = None, seen: set[int] | None = N
 
 
 def operational_profile(state: CoupledCycleState, *, duration_seconds: int, arguments: Mapping[str, Any],
-                        scheme_compile: bool = False) -> dict[str, Any]:
+                        scheme_compile: bool | Iterable[str] = False) -> dict[str, Any]:
     """Set the forecast's runtime switches (module docstring); return the previous values."""
     share = sw_daylit_bound(state, duration_seconds=duration_seconds, **arguments)
     return {
@@ -696,15 +699,14 @@ def validate_complete_cycle(output_dir: str | Path) -> dict[str, Any]:
 class StreamWriter:
     """Writes output streams from one background thread (``write_stream`` per file, in submit order).
 
-    ``submit`` stages the fields to host memory first (pinned and non-blocking on CUDA, with an event
+    ``submit`` stages the fields to host memory first (pinned and non-blocking on CUDA and XPU, with an event
     the writer waits for), so the caller may advance the state at once. At most one staged file waits
     while another is written. A write error is kept and raised by the next ``submit`` or by ``close``.
     """
 
     def __init__(self, device: torch.device, write: Any = None, *, name: str = "forecast-stream-writer"):
-        self._pinned = device.type == "cuda"
-        self._device = (torch.device("cuda", torch.cuda.current_device())
-                        if self._pinned and device.index is None else device)
+        self._pinned = devices.is_accelerator(device)
+        self._device = devices.indexed(device)
         self._write = write_stream if write is None else write
         self._queue: queue.Queue = queue.Queue(maxsize=1)
         self._closed = False
@@ -738,15 +740,15 @@ class StreamWriter:
         self.raise_error()
         if self._closed:
             raise RuntimeError("forecast output writer is closed")
-        if self._pinned and any(value.device.type == "cuda" and value.device != self._device
+        if self._pinned and any(value.device.type == self._device.type and value.device != self._device
                                 for value in fields.values()):
-            raise ValueError("forecast output fields must use the writer's CUDA device")
+            raise ValueError("forecast output fields must use the writer's accelerator device")
         staged = {name: torch.empty(value.shape, dtype=value.dtype, device="cpu", pin_memory=self._pinned)
                   .copy_(value, non_blocking=self._pinned) for name, value in fields.items()}
         event = None
         if self._pinned:
-            event = torch.cuda.Event()
-            event.record(torch.cuda.current_stream(self._device))
+            event = devices.module(self._device).Event()
+            event.record(devices.current_stream(self._device))
         self._queue.put((path, staged, dict(attributes), event))
 
     def submit_bytes(self, path: Path, snapshot: bytes, *, attributes: Mapping[str, Any]) -> None:
@@ -774,13 +776,12 @@ class StreamWriter:
 
 
 def _write_checkpoint(path: Path, snapshot: bytes, *, attributes: Mapping[str, Any]) -> None:
-    """Write, admit against prepared arguments in ``attributes``, then retire older checkpoints."""
-    from scripts.coupled_restart import read_coupled_restart
-
+    """Install owner-admitted bytes without entering the accelerator from the I/O thread."""
     with atomic_output(path, clobber=False) as temporary:
         temporary.write_bytes(snapshot)
-    verified = read_coupled_restart(path, arguments=attributes)
-    del verified
+        with temporary.open("rb") as written:
+            if hashlib.file_digest(written, "sha256").digest() != hashlib.sha256(snapshot).digest():
+                raise ValueError("coupled checkpoint file differs from the admitted snapshot")
     for obsolete in sorted(path.parent.glob("restart.*.pt"))[:-2]:
         obsolete.unlink()
 
@@ -823,7 +824,7 @@ def _prepare_output(output_dir: Path, *, start: dt_.datetime, total: int, interv
 
 
 def run_forecast(case: Mapping[str, Any] | str | Path, output_dir: str | Path, *, hours: float,
-                 output_hours: float = 1.0, device: str = "cpu", scheme_compile: bool = False,
+                 output_hours: float = 1.0, device: str = "cpu", scheme_compile: bool | Iterable[str] = False,
                  dycore_compile: bool = False, step_graphs: bool = True,
                  dtype: torch.dtype | str | None = None, setup_group=None,
                  partition_path: str | Path | None = None, owned_order: str = "hilbert", history: bool = True,
@@ -854,8 +855,11 @@ def run_forecast(case: Mapping[str, Any] | str | Path, output_dir: str | Path, *
 
     owned = not isinstance(case, Mapping)
     parallel = dist.is_initialized() and dist.get_world_size() > 1
-    if parallel and step_graphs:
-        raise ValueError("distributed runs do not support step graphs (CUDA Graph replay); use --no-step-graphs")
+    # Several ranks replay step windows with the emulated recorder (an eager rerun per step; the window's overflow
+    # and finite decisions are consensus over the ranks). A CUDA Graph capture of the NCCL halo transport is not
+    # supported.
+    if parallel and step_graphs and target.type == "cuda":
+        raise ValueError("distributed CUDA runs do not support step graphs (CUDA Graph replay); use --no-step-graphs")
     if complete_cycle and (parallel or history):
         raise ValueError("complete-cycle publication requires one rank and --no-history")
     if complete_cycle and owned_order != "global":
@@ -887,8 +891,8 @@ def run_forecast(case: Mapping[str, Any] | str | Path, output_dir: str | Path, *
     exchanger = config.get("_halo_exchanger")
     if parallel and exchanger is None:
         raise ValueError("distributed mapping cases must already have a spatial halo exchanger")
-    if parallel and dist.get_backend() != ("nccl" if target.type == "cuda" else "gloo"):
-        raise ValueError("the numerical backend must match CPU/Gloo or CUDA/NCCL")
+    if parallel and dist.get_backend() != devices.distributed_backend(target):
+        raise ValueError("the numerical backend must match CPU/Gloo, CUDA/NCCL or XPU/XCCL")
     if exchanger is not None and (not parallel or exchanger.transport.device != native["u"].device):
         raise ValueError("the halo exchanger must match the active process group and case device")
     partition = exchanger.partition if exchanger is not None else renumbered
@@ -911,10 +915,8 @@ def run_forecast(case: Mapping[str, Any] | str | Path, output_dir: str | Path, *
         raise ValueError("checkpoint_hours must be a whole positive multiple of output_hours")
     if resume is not None and resume_latest:
         raise ValueError("resume and resume_latest are mutually exclusive")
-    if (resume is not None or resume_latest or checkpoint_interval is not None) and (
-        parallel or target.type != "cpu" or step_graphs
-    ):
-        raise ValueError("forecast checkpoints require one-rank CPU execution with --no-step-graphs")
+    if (resume is not None or resume_latest or checkpoint_interval is not None) and parallel:
+        raise ValueError("forecast checkpoints require one-rank execution")
     output_dir = Path(output_dir)
     if parallel:
         output_dir /= f"rank{partition.rank:05d}"
@@ -969,6 +971,7 @@ def run_forecast(case: Mapping[str, Any] | str | Path, output_dir: str | Path, *
     if complete_cycle and completed:
         _cycle_products(output_dir, **{**contract, "total_seconds": completed}, allow_later=True)
     previous = {}
+    previous_asserts = compile_policy.set_compiled_asserts(True)
     try:
         with torch.no_grad():
             state = restored
@@ -980,6 +983,8 @@ def run_forecast(case: Mapping[str, Any] | str | Path, output_dir: str | Path, *
                 native = case = None
             previous = operational_profile(state, duration_seconds=total - completed, arguments=arguments,
                                            scheme_compile=scheme_compile)
+            runtime_policy.prime_tempo_forecast(n_cells=sizes["nCells"], n_levels=sizes["nVertLevels"], dt=dt,
+                device=target.type, compiled=runtime_policy.scheme_compile_selected("apply_tempo"))
             runtime_policy.set_step_graphs(step_graphs)
             # One runner: each step variant records once per forecast. The cold state's own tensors are handed
             # over; those sharing storage with what the driver still holds (the caller's case, mesh,
@@ -1020,7 +1025,7 @@ def run_forecast(case: Mapping[str, Any] | str | Path, output_dir: str | Path, *
                                                       order=order, elapsed=elapsed, flux_seconds=flux_seconds)
                     writer.submit(output_dir / f"diag.{stamp}.nc", diagnostics, attributes=attributes)
                     if checkpoint_interval is not None and elapsed % checkpoint_interval == 0:
-                        from scripts.coupled_restart import serialize_coupled_restart
+                        from scripts.coupled_restart import read_coupled_restart, serialize_coupled_restart
 
                         writer.flush()
                         # Bound snapshot memory and preserve ordered verification before the next capture.
@@ -1029,7 +1034,10 @@ def run_forecast(case: Mapping[str, Any] | str | Path, output_dir: str | Path, *
                         folder.mkdir(exist_ok=True)
                         checkpoint = folder / f"restart.{elapsed:09d}.pt"
                         snapshot = serialize_coupled_restart(state, arguments=arguments)
-                        checkpoint_writer.submit_bytes(checkpoint, snapshot, attributes=arguments)
+                        # MPS admission and model kernels must not contend for the GIL and stream.
+                        verified = read_coupled_restart(io.BytesIO(snapshot), arguments=arguments)
+                        del verified
+                        checkpoint_writer.submit_bytes(checkpoint, snapshot, attributes={})
                     if on_output is not None:
                         on_output(elapsed)
 
@@ -1071,6 +1079,7 @@ def run_forecast(case: Mapping[str, Any] | str | Path, output_dir: str | Path, *
                 if complete_cycle:
                     _publish_complete_cycle(output_dir, **contract)
     finally:
+        compile_policy.set_compiled_asserts(previous_asserts)
         if previous:
             runtime_policy.set_cycle_observers(previous["cycle_observers"])
             runtime_policy.set_step_graphs(previous["step_graphs"])
@@ -1086,6 +1095,7 @@ def _versions() -> dict[str, str | None]:
 
     names = metadata.packages_distributions().get(__package__, [])
     return {"python": platform.python_version(), "torch": torch.__version__, "cuda": torch.version.cuda,
+            "xpu": getattr(torch.version, "xpu", None),
             **{name: metadata.version(name) for name in names}}
 
 
@@ -1095,8 +1105,8 @@ def _peak_memory(device: torch.device) -> dict[str, int]:
 
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss  # bytes on macOS, KiB on Linux
     peak = {"host_peak_rss_bytes": rss if sys.platform == "darwin" else rss * 1024}
-    if device.type == "cuda":
-        peak["device_peak_allocated_bytes"] = torch.cuda.max_memory_allocated(device)
+    if devices.is_accelerator(device):
+        peak["device_peak_allocated_bytes"] = devices.module(device).max_memory_allocated(device)
     return peak
 
 
@@ -1125,6 +1135,8 @@ def command_parser() -> argparse.ArgumentParser:
                              "hold the owned rows in ascending global ID either way")
     parser.add_argument("--threads", type=int, default=None)
     parser.add_argument("--scheme-compile", action="store_true")
+    parser.add_argument("--radiation-compile", action="store_true",
+                        help="compile radiation only; leave the other physics schemes eager")
     parser.add_argument("--dycore-compile", action="store_true")
     parser.add_argument("--compile", action="store_true", help="compile both physics and dycore regions")
     parser.add_argument("--no-step-graphs", dest="step_graphs", action="store_false",
@@ -1137,7 +1149,10 @@ def command_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None, *, parser: argparse.ArgumentParser | None = None,
          run_options: tuple[str, ...] = ()) -> None:
     """Run the forecast command; ``run_options`` names options of ``parser`` passed on to ``run_forecast``."""
-    options = (parser or command_parser()).parse_args(argv)
+    parser = parser or command_parser()
+    options = parser.parse_args(argv)
+    if options.radiation_compile and (options.scheme_compile or options.compile):
+        parser.error("--radiation-compile conflicts with --scheme-compile and --compile")
     if torch.get_num_interop_threads() != 1:
         torch.set_num_interop_threads(1)
     if options.threads:
@@ -1156,17 +1171,17 @@ def main(argv: list[str] | None = None, *, parser: argparse.ArgumentParser | Non
                   "command": [sys.executable, "-m", __name__, *(sys.argv[1:] if argv is None else argv)],
                   "options": vars(options), "versions": _versions(), "rank": rank, "world_size": world,
                   "device": str(target), "host": platform.platform(),
-                  "device_name": torch.cuda.get_device_name(target) if target.type == "cuda" else platform.processor()}
+                  "device_name": devices.device_name(target) or platform.processor()}
         clock = time.perf_counter()
         record["outputs"] = []
 
         def progress(lead_seconds):  # the device finishes the step first: one synchronization per output time
-            if target.type == "cuda":
-                torch.cuda.synchronize(target)
+            if devices.is_accelerator(target):
+                devices.synchronize(target)
             entry = {"lead_hours": lead_seconds / 3600, "wall_seconds": round(time.perf_counter() - clock, 3)}
-            if target.type == "cuda":
-                entry["device_peak_allocated_bytes"] = torch.cuda.max_memory_allocated(target)
-                entry["device_reserved_bytes"] = torch.cuda.memory_reserved(target)
+            if devices.is_accelerator(target):
+                entry["device_peak_allocated_bytes"] = devices.module(target).max_memory_allocated(target)
+                entry["device_reserved_bytes"] = devices.module(target).memory_reserved(target)
             record["outputs"].append(entry)
             if rank == 0:
                 print(f"lead {entry['lead_hours']:g} h written at {entry['wall_seconds']:.1f} s", flush=True)
@@ -1174,7 +1189,8 @@ def main(argv: list[str] | None = None, *, parser: argparse.ArgumentParser | Non
         try:
             run_forecast(options.case, options.output_dir, hours=options.hours, output_hours=options.output_hours,
                          device=device, dtype=options.dtype, setup_group=setup_group,
-                         scheme_compile=options.scheme_compile or options.compile,
+                         scheme_compile=(("run_native_radiation",) if options.radiation_compile else
+                                         options.scheme_compile or options.compile),
                          dycore_compile=options.dycore_compile or options.compile, step_graphs=options.step_graphs,
                          partition_path=options.partition, owned_order=options.owned_order, history=options.history,
                          on_output=progress, **{name: getattr(options, name) for name in run_options})

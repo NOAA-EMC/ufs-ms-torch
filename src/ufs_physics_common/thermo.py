@@ -8,15 +8,52 @@ from __future__ import annotations
 import functools
 import math
 
+CP_VAPOR = 1846.0
+CP_LIQUID = 4185.5
+CP_ICE = 2106.0
+REFERENCE_TEMPERATURE = 273.16
+VAPORIZATION_HEAT = 2.5e6
+FUSION_HEAT = 333580.0
+
+
+def water_heat_capacities(*, cp=1004.6, rd=287.05, rv=461.5):
+    """Constant-kappa atmospheric water Cv; land storage keeps physical constants."""
+    return (cp - rd) * (rv / rd), 0.0, 0.0
+
+
+def water_internal_energies(temperature, *, cp=1004.6, rd=287.05, rv=461.5, l0=VAPORIZATION_HEAT,
+                            lf=FUSION_HEAT, ttp=REFERENCE_TEMPERATURE):
+    """Constant-kappa species energies per kg; condensates have zero heat capacity."""
+    offset = temperature - ttp
+    cv_vapor, cv_liquid, cv_ice = water_heat_capacities(cp=cp, rd=rd, rv=rv)
+    return (cv_vapor * offset + l0 - rv * ttp,
+            cv_liquid * offset, cv_ice * offset - lf)
+
+
+def moist_heat_capacity(vapor, liquid, ice, *, cp=1004.6, rd=287.05, rv=461.5):
+    """Constant-kappa mixture Cv per kg dry air, in the native EOS factorization."""
+    return (cp - rd) * (1.0 + (rv / rd) * vapor)
+
+
+def precipitation_enthalpy(liquid_flux, ice_flux, temperature,
+                            *, lf=FUSION_HEAT, ttp=REFERENCE_TEMPERATURE):
+    """Constant-kappa precipitation energy; only frozen mass carries reference heat."""
+    return 0.0 * liquid_flux * (temperature - ttp) - lf * ice_flux
+
+
+def precipitation_temperature(heat_flux, liquid_flux, ice_flux,
+                              *, lf=FUSION_HEAT, ttp=REFERENCE_TEMPERATURE):
+    """Map received enthalpy onto Noah's physical liquid/ice storage capacity."""
+    import torch
+
+    capacity_flux = CP_LIQUID * liquid_flux + CP_ICE * ice_flux
+    wet = capacity_flux > 0.
+    return ttp + torch.where(wet, (heat_flux + lf * ice_flux)
+                            / torch.where(wet, capacity_flux, 1.), 0.)
+
 
 def phase_latent_heat(l0, temperature, cp, rd, rv, ttp):
-    """Vapour-liquid latent heat at ``temperature`` in MPAS moist thermodynamics.
-
-    ``l0 - rv*ttp + (cp - rd)*(rv/rd)*(temperature - ttp)``: the internal-energy latent heat at the triple point
-    ``ttp`` (``l0`` is the scheme's reference latent heat), plus the vapour heat capacity at constant volume that
-    one kappa for moist air implies, ``(cp - rd)*rv/rd``, times ``temperature - ttp``. Each caller keeps its own
-    operand kinds (Python floats or 0-d tensors), so its operations and their rounding do not change.
-    """
+    """Vapour-minus-liquid internal energy in the constant-kappa atmosphere."""
     return l0 - rv * ttp + (cp - rd) * (rv / rd) * (temperature - ttp)
 
 

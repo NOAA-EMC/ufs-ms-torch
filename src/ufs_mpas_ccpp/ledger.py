@@ -9,6 +9,7 @@ from dataclasses import dataclass
 
 import torch
 from mpas_pytorch import _torch_compat as torch_compat
+from mpas_pytorch import devices
 
 from .containers import NativeAtmosphere, assert_all_finite, static_tensor
 from .distributed import global_rows, rank_values
@@ -52,19 +53,72 @@ class CommitLedgers:
 
 
 def _ordered_totals(values: torch.Tensor, initial: torch.Tensor) -> torch.Tensor:
-    # Prefix the source accumulator, including positive zero and restart carries. CPU only (_observer_totals):
-    # the CPU scan adds rows in order, and a level loop over every cell's rows would cost one op per row.
+    """Column totals of ``values`` (rows of ``initial.numel()``) after the carry ``initial``.
+
+    Float64: the source accumulator, including positive zero and restart carries, adds the
+    rows in order; the CPU scan does (``_observer_totals`` runs it on the CPU only), and a level loop over every
+    cell's rows would cost one op per row. Float32: the exact fixed-point total rounded once (``_fixed_point_totals``),
+    on every device and in any row order; an FP32 accumulator in source order would carry ~n*eps of the total.
+    """
     rows = values.reshape(-1, initial.numel())
+    if rows.dtype != torch.float64:
+        return _fixed_point_totals(torch.cat((initial[None, :], rows), dim=0))
     return torch.cumsum(torch.cat((initial[None, :], rows), dim=0), dim=0)[-1]
 
 
-def _observer_totals(values: torch.Tensor, initial: torch.Tensor) -> torch.Tensor:
-    """Source-ordered observer totals; off (NaN) on CUDA.
+def _fixed_point_totals(rows: torch.Tensor) -> torch.Tensor:
+    """The float32 column sums of ``rows [N, k]``: the exact sum rounded once, on every device and in any row order.
 
-    The ordered scan runs serially per column on CUDA (about 5.5 s of a 60 km GPU
+    Each column in units of a power of two 2**shift that puts its largest magnitude near 2**bits
+    (``N * 2**bits <= 2**62``); each value as an int64 whole part and a 24-bit fraction, both summed exactly in int64,
+    then the exact sum rounded once to float32. The fraction of each value is kept to 2**(shift - 24): the sum is
+    exact to N * 2**(shift - 25), about 2**-45 of the column's largest magnitude at x1.10242 (3.4M water terms), so
+    the result is the correctly rounded sum unless the sum lies that close to a rounding boundary. A column whose
+    largest magnitude is below 2**(bits - 102) (shift clamped at -102, about 4e-19) keeps the absolute error
+    N * 2**-127. A nonfinite column is NaN.
+
+    The integer parts carry no derivative (``round``'s is zero, the integers none); the result adds the float32 sum
+    of each value minus its represented part, the bits below 2**(shift - 24) (zero for most values, at most
+    N * 2**(shift - 25) in all), so autograd differentiates the total as the plain sum in both modes.
+    """
+    n = rows.shape[0]
+    bits = 62 - n.bit_length()
+    finite = torch.isfinite(rows).all(dim=0)
+    clean = torch.where(finite, rows, 0.0)
+    peak = clean.abs().amax(dim=0)
+    exponent = torch.ceil(torch.log2(torch.where(peak > 0.0, peak, 1.0))).to(torch.int32)
+    shift = torch.clamp_min(exponent - bits, -102)  # at most 128 - bits <= 126 for N below 2**60: a normal power
+
+    def power(e):  # 2**e (a normal float32 exponent) from its bit pattern: an exact scaling
+        return ((127 + e) << 23).view(torch.float32)
+
+    scaled = clean * power(-shift)  # |scaled| < 2**(bits + 1): exact
+    whole = torch.round(scaled)
+    # scaled - whole is exact (|.| <= 1/2, Sterbenz); its 24-bit fraction is an integer below 2**23.
+    part = torch.round((scaled - whole) * 16777216.0)
+    fraction = part.to(torch.int64).sum(dim=0)
+    carry = torch.div(fraction, 16777216, rounding_mode="floor")
+    remainder = fraction - carry * 16777216  # [0, 2**24)
+    units = whole.to(torch.int64).sum(dim=0) + carry  # the sum is units + remainder / 2**24, times 2**shift
+    # |units| < 2**38: the exact sum as one int64 of 2**(shift - 24) units, rounded once. Above, every float32 and
+    # rounding midpoint at that size is an integer: 2 * units + (remainder > 0) rounds as the exact sum does.
+    small = torch.abs(units) < 2**38
+    fine = (units * 16777216 + remainder).to(torch.float32) * power(shift - 24)
+    coarse = (2 * units + (remainder > 0).to(torch.int64)).to(torch.float32) * power(shift - 1)
+    # The represented part of each value is exact in float32 (scaled has 24 significant bits), so the remainder
+    # clean - represented is exact: the bits the integers dropped.
+    represented = (whole + part * 2.0**-24) * power(shift)
+    total = torch.where(small, fine, coarse) + (clean - represented).sum(dim=0)
+    return torch.where(finite, total, float("nan")).to(rows.dtype)
+
+
+def _observer_totals(values: torch.Tensor, initial: torch.Tensor) -> torch.Tensor:
+    """Source-ordered observer totals; off (NaN) on CUDA and XPU.
+
+    The ordered scan runs serially per column on a GPU (about 5.5 s of a 60 km CUDA
     cycle), and no physics reads these totals.
     """
-    if values.is_cuda:
+    if devices.is_accelerator(values.device):
         return torch.full_like(initial, float("nan"))
     # On a partition: every cell's rows in global-ID order, as one rank sums them.
     return _ordered_totals(global_rows(values), initial)
@@ -166,8 +220,8 @@ def commit_ledgers(
         count > 0, cumulative_added, previous.added_dry_weighted
     )
     water = tuple(i for i, active in enumerate(water_species) if active)
-    if water and mass.is_cuda:
-        water_sums = mass.new_full((3,), float("nan"))  # observer totals are off on CUDA
+    if water and devices.is_accelerator(mass.device):
+        water_sums = mass.new_full((3,), float("nan"))  # observer totals are off on CUDA and XPU
     elif water:
         water_index = static_tensor(water, dtype=torch.int64, device=device)
         water_terms = torch.stack(
@@ -200,12 +254,12 @@ def commit_ledgers(
         delta_sum - ccpp_sum,
         CumulativeLimiter(previous.count + count, cumulative_added),
     )
-    if mass.is_cuda:  # the totals are off; check the operands they would sum instead
+    if devices.is_accelerator(mass.device):  # the totals are off; check the operands they would sum instead
         assert_all_finite(dict(before_terms=before_terms, after_terms=after_terms, weighted=weighted,
                                native_delta=native_delta, ccpp_delta=ccpp_delta, correction=correction,
                                dry_layer_mass=committed.dry_layer_mass), "native commit ledger operand")
-    # On CUDA only the limiter minimum is computed; the ordered totals are off.
-    for value in (minimum,) if mass.is_cuda else (
+    # On CUDA and XPU only the limiter minimum is computed; the ordered totals are off.
+    for value in (minimum,) if devices.is_accelerator(mass.device) else (
         minimum,
         added,
         added_weighted,

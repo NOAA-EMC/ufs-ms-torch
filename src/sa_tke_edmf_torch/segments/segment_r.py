@@ -8,9 +8,14 @@ from __future__ import annotations
 import torch
 
 from sa_tke_edmf_torch.compile import run_compile_island
-from sa_tke_edmf_torch.constants import FV, NTQV, QMIN, RD
+from sa_tke_edmf_torch.constants import CP, FV, GRAV, NTQV, QMIN, RD
 from sa_tke_edmf_torch.state import SaTkeEdmfState, require_float64
 from sa_tke_edmf_torch.diagnostics import diagnostic_slots, add_diagnostic_
+
+
+_MOMENTUM_INPUTS = ("u1", "v1", "del", "prsl", "zi", "rdzt", "dku", "xmf", "xmfd",
+    "ucko", "vcko", "ucdo", "vcdo", "stress", "spd1", "kpbl", "mrad", "krad",
+    "pcnvflg", "scuflg", "delt", "q1", "t1")
 
 
 def _tridi2_momentum(
@@ -66,6 +71,8 @@ def _momentum_system_rhs(
     pcnvflg: torch.Tensor,
     scuflg: torch.Tensor,
     dt2: torch.Tensor,
+    q1: torch.Tensor,
+    t1: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     KM = u1.shape[1]
     dtype = u1.dtype
@@ -73,7 +80,10 @@ def _momentum_system_rhs(
     ncol = u1.shape[0]
     km1 = KM - 1
 
-    dtdz1 = dt2 / (zi[:, 1] - zi[:, 0])
+    qv_surface = torch.clamp_min(q1[:, 0, NTQV - 1], QMIN)
+    rho_a = prsl[:, 0] / (RD * t1[:, 0] * (1.0 + FV * qv_surface))
+    # Match the pressure mass used by every interior momentum transfer.
+    dtdz1 = dt2 * rho_a * GRAV / delp[:, 0]
     dtodsd = dt2 / delp[:, :km1]
     dtodsu = dt2 / delp[:, 1:KM]
     dsig = prsl[:, :km1] - prsl[:, 1:KM]
@@ -124,6 +134,49 @@ def _momentum_system_rhs(
     return lower.t().contiguous(), diagonal, upper.t().contiguous(), rhs_u, rhs_v
 
 
+def prepare_momentum(state: SaTkeEdmfState) -> SaTkeEdmfState:
+    """Solve once before TKE production; segments N--Q do not change these operands."""
+    u1, v1 = state.require("u1"), state.require("v1")
+    arguments = tuple(state.require(name) for name in
+        ("u1", "v1", "del", "prsl", "zi", "rdzt", "dku", "xmf", "xmfd"))
+    for name, wind in (("ucko", u1), ("vcko", v1), ("ucdo", u1), ("vcdo", v1)):
+        value = state.fields.get(name)
+        arguments += (torch.zeros_like(wind) if value is None else value,)
+    arguments += (state.require("stress"), state.require("spd1"))
+    arguments += tuple(state.require(name).to(torch.int64) for name in ("kpbl", "mrad", "krad"))
+    arguments += (state.require("pcnvflg") > 0.5, state.require("scuflg") > 0.5,
+                  state.require("delt")[0], state.require("q1"), state.require("t1"))
+    system = run_compile_island("tridiagonal", "momentum_system_rhs", _momentum_system_rhs, *arguments)
+    solved_u, solved_v = run_compile_island("tridiagonal", "momentum_thomas", _tridi2_momentum, *system)
+    return state.with_updates({"momentum_u_solution":solved_u, "momentum_v_solution":solved_v,
+        **{"_momentum_entry_" + name:state.require(name) for name in _MOMENTUM_INPUTS if name in state.fields}})
+
+
+def _momentum_shear_production(u1, v1, solved_u, solved_v, delp, prsl, rdzt, dku,
+        xmf, xmfd, ucko, vcko, ucdo, vcdo, kpbl, mrad, krad, pcnvflg, scuflg, qv):
+    """Allocate each interior face's finite mean-flow work to its two dry-mass cells."""
+    level = torch.arange(1, u1.shape[1], dtype=torch.int64, device=u1.device)[None]
+    up = pcnvflg[:, None] & (level < kpbl[:, None])
+    down = scuflg[:, None] & (level >= mrad[:, None]) & (level < krad[:, None])
+    dsig = prsl[:, :-1] - prsl[:, 1:]
+    coefficient = dsig * dku[:, :-1] * rdzt * rdzt
+    plume_coefficient = 0.5 * (dsig * rdzt)
+    power = torch.zeros_like(rdzt)
+    for old, new, rising, sinking in ((u1, solved_u, ucko, ucdo), (v1, solved_v, vcko, vcdo)):
+        midpoint = 0.5 * (old + new)
+        flux = -coefficient * (new[:, 1:] - new[:, :-1])
+        delta = (rising[:, :-1] + rising[:, 1:]) - (old[:, :-1] + old[:, 1:])
+        flux = flux + torch.where(up, plume_coefficient * xmf[:, :-1] * delta, 0.)
+        delta = (sinking[:, :-1] + sinking[:, 1:]) - (old[:, :-1] + old[:, 1:])
+        flux = flux - torch.where(down, plume_coefficient * xmfd[:, :-1] * delta, 0.)
+        power = power - (midpoint[:, 1:] - midpoint[:, :-1]) * flux
+    # The missing exterior faces carry no interior shear work, including at the lid.
+    half = 0.5 * power
+    zero = torch.zeros_like(half[:, :1])
+    layer_power = torch.cat((zero, half), 1) + torch.cat((half, zero), 1)
+    return layer_power / (delp * (1.0 - qv))
+
+
 def run(state: SaTkeEdmfState) -> SaTkeEdmfState:
     KM = state.require("q1").shape[1]
     NTRAC = state.require("q1").shape[2]
@@ -158,11 +211,6 @@ def run(state: SaTkeEdmfState) -> SaTkeEdmfState:
     ten_v = state.require("ten_v").clone()
     dtend = state.require("dtend").clone()
     delt = state.require("delt")
-    kpbl = state.require("kpbl").to(torch.int64)
-    krad = state.require("krad").to(torch.int64)
-    mrad = state.require("mrad").to(torch.int64)
-    pcnvflg = state.require("pcnvflg") > 0.5
-    scuflg = state.require("scuflg") > 0.5
     IM = q1.shape[0]
     require_float64("q1", q1, (IM, KM, NTRAC))
     require_float64("t1", t1, (IM, KM))
@@ -192,45 +240,20 @@ def run(state: SaTkeEdmfState) -> SaTkeEdmfState:
     device = u1.device
     dt2 = delt[0]
     rdt = 1.0 / dt2
-    lower, diagonal, upper, rhs_u, rhs_v = run_compile_island(
-        "tridiagonal",
-        "momentum_system_rhs",
-        _momentum_system_rhs,
-        u1,
-        v1,
-        delp,
-        prsl,
-        zi,
-        rdzt,
-        dku,
-        xmf,
-        xmfd,
-        ucko,
-        vcko,
-        ucdo,
-        vcdo,
-        stress,
-        spd1,
-        kpbl,
-        mrad,
-        krad,
-        pcnvflg,
-        scuflg,
-        dt2,
-    )
-
-    solved_u, solved_v = run_compile_island(
-        "tridiagonal",
-        "momentum_thomas",
-        _tridi2_momentum,
-        lower,
-        diagonal,
-        upper,
-        rhs_u,
-        rhs_v,
-    )
+    # Reuse a momentum solution only if it was solved from these same inputs.
+    prepared = "momentum_u_solution" in state.fields and all(
+        state.fields.get("_momentum_entry_" + name) is state.fields.get(name) for name in _MOMENTUM_INPUTS)
+    if not prepared:
+        state = prepare_momentum(state)
+    solved_u = state.require("momentum_u_solution")
+    solved_v = state.require("momentum_v_solution")
     ten_u = (solved_u - u1) * rdt
     ten_v = (solved_v - v1) * rdt
+    # Friction heat: the resolved kinetic energy that the momentum solve removes returns as local heat, as the
+    # GWD schemes return theirs. With dspheat off, as the cases run it, upstream satmedmfvdifq returns none; the
+    # matching Fortran statement follows the momentum tendencies in the same operation order.
+    friction = 0.5 * ((solved_u - u1) * (solved_u + u1) + (solved_v - v1) * (solved_v + v1))
+    ten_t = state.require("ten_t") - friction * rdt / CP
 
     qv_surface = torch.clamp_min(q1[:, 0, NTQV - 1], QMIN)
     rho_a = prsl[:, 0] / (RD * t1[:, 0] * (1.0 + FV * qv_surface))
@@ -239,8 +262,9 @@ def run(state: SaTkeEdmfState) -> SaTkeEdmfState:
         dusfc = -rho_a * stress * (u1[:, 0] - usfco) / spd1_m
         dvsfc = -rho_a * stress * (v1[:, 0] - vsfco) / spd1_m
     else:
-        dusfc = -rho_a * stress * u1[:, 0] / spd1
-        dvsfc = -rho_a * stress * v1[:, 0] / spd1
+        # The implicit boundary applies stress to the solved wind, not the entry wind.
+        dusfc = -rho_a * stress * solved_u[:, 0] / spd1
+        dvsfc = -rho_a * stress * solved_v[:, 0] / spd1
 
     if bool(state.config.get("ldiag3d", False)) and not bool(state.config.get("gen_tend", False)):
         dtend = dtend.clone()
@@ -255,6 +279,7 @@ def run(state: SaTkeEdmfState) -> SaTkeEdmfState:
 
     return state.with_updates(
         {
+            "ten_t": ten_t,
             "ten_u": ten_u,
             "ten_v": ten_v,
             "dusfc": dusfc,

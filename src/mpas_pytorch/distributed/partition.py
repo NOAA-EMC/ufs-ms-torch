@@ -472,3 +472,55 @@ def partition_initial_state(
         return result
 
     return localize(state), localize(mesh)
+
+
+# Grid variables that ``cell_owners`` and ``build_mesh_partition`` read.
+PARTITION_FIELDS = (*_RELATIONS, "xCell", "yCell", "zCell")
+
+
+def read_partition_mesh(grid_path: str | Path) -> dict[str, Any]:
+    """The connectivity and cell centres of a grid file, with its entity counts: enough to partition it."""
+    from mpas_pytorch.utils import load_checkpoint
+
+    mesh = load_checkpoint(str(grid_path), dtype=torch.float64, names=PARTITION_FIELDS)
+    for kind, dimension in _DIMENSIONS.items():
+        source = next(name for name, (entity, _) in _RELATIONS.items() if entity == kind and name in mesh)
+        mesh[dimension] = int(mesh[source].shape[0])
+    return mesh
+
+
+def read_rows(partition: MeshPartition, extra_cell_halos: int, mesh: Mapping[str, Any],
+              cell_owners: torch.Tensor) -> dict[str, torch.Tensor]:
+    """The ascending global rows a rank reads to build ``partition``: its entities plus ``extra_cell_halos`` more
+    cell rings (and their edges and vertices), so that every stencil of a kept row stays inside the rows read."""
+    wide = build_mesh_partition(mesh, cell_owners, rank=partition.rank, world_size=partition.world_size,
+                                num_cell_halos=partition.num_cell_halos + extra_cell_halos)
+    return {dimension: wide.entity(kind).global_ids.sort().values for kind, dimension in _DIMENSIONS.items()}
+
+
+def rebase_partition(partition: MeshPartition, rows: Mapping[str, torch.Tensor]) -> MeshPartition:
+    """``partition`` over the mesh of the rows a rank read (``read_rows``): each global ID becomes its position
+    among them. Applied to that mesh, ``partition_initial_state`` gives the shard it gives on the whole mesh."""
+    entities = {}
+    for kind, dimension in _DIMENSIONS.items():
+        e, ids = partition.entity(kind), rows[dimension]
+        position = torch.searchsorted(ids, e.global_ids)
+        if bool((position >= ids.numel()).any()) or not torch.equal(ids[position], e.global_ids):
+            raise ValueError(f"the rows read do not hold every {kind} of the partition")
+        lookup = torch.full((ids.numel() + 2,), -1, dtype=torch.int64)
+        lookup[0] = 0
+        lookup[1:-1] = e.global_to_local[ids + 1]
+        lookup[-1] = e.global_to_local[-1]
+        entities[kind] = EntityPartition(ids.numel(), position, e.owners, e.layers, lookup, e.owned_count)
+    return MeshPartition(partition.rank, partition.world_size, partition.num_cell_halos,
+                         entities["cell"], entities["edge"], entities["vertex"])
+
+
+def partition_read_rows(state: Mapping[str, Any], mesh: Mapping[str, Any], partition: MeshPartition,
+                        rows: Mapping[str, torch.Tensor]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """``partition_initial_state`` of a rank's own rows (``read_rows``), with the whole mesh's entity counts."""
+    state, mesh = partition_initial_state(state, mesh, rebase_partition(partition, rows))
+    for values in (state, mesh):
+        for kind, dimension in _DIMENSIONS.items():
+            values[f"{dimension}Global"] = partition.entity(kind).global_count
+    return state, mesh

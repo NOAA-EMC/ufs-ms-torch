@@ -7,7 +7,11 @@ from __future__ import annotations
 
 import torch
 
-from sa_sas_deep_convection_torch.samf_interstitials import detrain_cloud_condensate
+from sa_sas_deep_convection_torch.samf_interstitials import (
+    convective_rain_scale,
+    detrain_cloud_condensate,
+    pressure_mass_condensate,
+)
 
 from sa_sas_deep_convection_torch.compile import run_compile_island
 from sa_sas_deep_convection_torch.state import runtime_dimensions, SaSasDeepConvectionState, require_real, tracer_layout
@@ -158,11 +162,13 @@ def run(state: SaSasDeepConvectionState) -> SaSasDeepConvectionState:
         int(state.config.get("ncloud", 0)),
         int(state.config.get("ntc", 0)),
         tracer_layout(state).ntk,
+        state.require("phase_entry_temperature"),
     )
 
     from ..samf_interstitials import rain_host_tracer_tendencies
 
-    ten_q = rain_host_tracer_tendencies(state.require("gq0"), state.require("rain_evaporation_scale"),
+    # Include feedback, evaporation and dry-column rollback for passive host species.
+    ten_q = rain_host_tracer_tendencies(state.require("gq0"), convective_rain_scale(q1, new_q1),
         ten_q[:, :, 0], state.require("delt"))
     return state.with_updates(
         {
@@ -234,6 +240,7 @@ def _final_outputs_block(
     ncloud: int,
     ntc: int,
     ntk: int,
+    phase_entry_temperature: torch.Tensor,
 ) -> tuple[torch.Tensor, ...]:
     KM = q1.shape[1]
     NTR = ctro.shape[2]
@@ -244,14 +251,15 @@ def _final_outputs_block(
 
     cloud = active_rain_levels & (levels >= kbcon[:, None]) & (levels < ktcon[:, None])
     cnvw = torch.where(cloud, cnvwt * xmb[:, None] * delt * cscale, cnvw)
-    cover = 0.04 * torch.log1p(675.0 * eta * xmb[:, None])
+    cover = convective_cloud_cover(eta, xmb[:, None])
     cnvc = torch.where(cloud, torch.clamp(cover, min=0.0, max=0.6), cnvc)
 
     if ncloud > 0:
         cloud_liquid_layer = active_rain_levels & (levels >= kbcon[:, None]) & (levels <= ktcon[:, None])
         tem = dellal * xmb[:, None] * delt
+        tem = pressure_mass_condensate(tem, new_q1, entry_vapor, cloud_liquid_layer)
         qtr0, qtr1, new_t1 = detrain_cloud_condensate(new_qtr[:, :, 0], new_qtr[:, :, 1],
-            new_t1, new_q1, entry_vapor, tem, cloud_liquid_layer, cp)
+            new_t1, new_q1, entry_vapor, tem, cloud_liquid_layer, cp, phase_entry_temperature)
         new_qtr = new_qtr.clone()
         new_qtr[:, :, 0] = qtr0
         new_qtr[:, :, 1] = qtr1
@@ -262,9 +270,7 @@ def _final_outputs_block(
     new_q1 = torch.where(dry_layer, qo, new_q1)
     new_u1 = torch.where(dry_layer, uo, new_u1)
     new_v1 = torch.where(dry_layer, vo, new_v1)
-    if not hwrf_samfdeep:
-        new_qtr = new_qtr.clone()
-        new_qtr[:, :, 2 : 2 + NTR] = torch.where(dry_layer[:, :, None], ctro, new_qtr[:, :, 2 : 2 + NTR])
+    new_qtr = torch.where(dry_layer[:, :, None], qtr, new_qtr)
     if not hwrf_samfdeep and ntc > 0:
         wet_levels = (levels > 1.0) & (levels < float(KM))
         wet_layer = dry_active[:, None, None] & wet_levels[:, :, None] & (levels[:, :, None] <= ktcon[:, None, None])
@@ -307,3 +313,7 @@ def _final_outputs_block(
     return new_t1, new_u1, new_v1, new_q1, new_qtr, wet_dep, cnvw, cnvc, ud_mf, dd_mf, dt_mf, ten_t, ten_u, ten_v, ten_q, dqtr
 
 
+def convective_cloud_cover(eta: torch.Tensor, xmb: torch.Tensor) -> torch.Tensor:
+    """samfdeepcnv.f: ``0.04 * log(1. + 675. * eta * xmb)`` in the source order, before its clamp to [0, 0.6]. The
+    source rounds ``1 + 675 eta xmb`` first; ``log1p`` differs from it in the last bit."""
+    return 0.04 * torch.log(1.0 + 675.0 * eta * xmb)

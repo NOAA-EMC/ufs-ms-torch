@@ -15,7 +15,8 @@ from .gwd_v1 import apply_ugwpv1_gsldrag
 from .land import noahmp_parameter_scales
 from .pbl import run_pbl_sequence
 from .physics_prefix import PhysicsPrefixResult
-from .runtime_policy import scheme
+from .radiation_scaling import apply_surface_lw_exchange
+from .runtime_policy import glue, scheme
 from .surface_post import run_surface_sequence
 
 # Registry key -> name: the surface layer's Charnock scale, and the GWD scales (alpha_fd scales the TOFD
@@ -32,7 +33,7 @@ class PhysicsSequenceResult:
 
 def run_physics_sequence(statein, grid, prefix, hpbl, noah_case, *,
     solhr, table, dtp, dtf, julian, yearlen, surface_config, nsst_control,
-    surface_post_control, huge, dtidx, pbl_control, gwd_control, cdmbgwd, alpha_fd, forecast_day=None,
+    surface_post_control, huge, dtidx, pbl_control, gwd_control, cdmbgwd, alpha_fd, radiation_control, forecast_day=None,
     parameter_scales=None):
     """Run two surface passes, PBL and GWD once, with explicit persistent carry.
 
@@ -48,6 +49,7 @@ def run_physics_sequence(statein, grid, prefix, hpbl, noah_case, *,
         surface_config=surface_config, nsst_control=nsst_control,
         post_control=surface_post_control, huge=huge, water_budgets=water_budgets, charnock_scale=charnock,
         noahmp_scales=noahmp_parameter_scales(parameter_scales))
+    surface = glue(apply_surface_lw_exchange)(statein, surface, dtidx=dtidx, control=radiation_control)
     pbl = scheme(run_pbl_sequence)(statein, grid, surface, dtp=dtp, dtf=dtf,
         dtidx=dtidx, control=pbl_control, parameter_scales=parameter_scales)
     prepared = apply_gwd_pre(pbl.prefix)

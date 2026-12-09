@@ -1,0 +1,720 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Xiaoxu Tian <ianicweather@gmail.com>
+Date: Wed, 9 Dec 2026 10:16:37 -0500
+Subject: [PATCH] Couple the physics heat as thermal power and the wind by
+ virtual work
+
+atmos_coupling:
+- Give the dycore the heat of radiation and physics as thermal power
+  (ufs_thermal_energy_physics, W m-3) that every Runge-Kutta stage converts
+  with its own equation of state, in place of a theta_m tendency fixed at the
+  start of the step. The power holds the change from the native temperature
+  to the physics-entry temperature, the heat of the vapour that the physics
+  adds at fixed temperature, and the GFS Cp heating on the entry pressure
+  mass. ufs_physics_forcing_save sets the indices of the water species for
+  the dycore.
+- Use the heat capacity of the constant-kappa thermodynamics with the
+  condensate terms for the end-of-step temperature.
+- Map the cell-centre wind increment of the physics to the edge-normal wind
+  with physics_momentum_adjoint (new), which does the same virtual work
+  against the MPAS wind reconstruction and the native kinetic-energy norm,
+  in place of the average of the two cell projections.
+- Cold start: give the sea-ice interior the steady conduction profile through
+  snow and ice, set the bulk surface temperature from the tiles of the first
+  surface call, and initialise the new land state.
+
+GFS_typedefs: new land state (slc_roundoffxy, canopy_heat_capacityxy,
+tburxy, taqxy), the precipitation enthalpy of microphysics and convection
+and its flux to the land (pheatmp, pheatdeep, pheatshal, precipheatprv), the
+land vapour flux and its heat, the longwave exchange of land, water and sea
+ice with its column response, the radiation layer thickness, and the
+updated longwave heating rate of the physics step.
+---
+ CMakeLists.txt                    |   1 +
+ ccpp/data/GFS_typedefs.F90        |  40 +++++++
+ ccpp/data/GFS_typedefs.meta       | 117 ++++++++++++++++++
+ mpas/atmos_coupling.F90           | 190 +++++++++++++++++++++++-------
+ mpas/physics_momentum_adjoint.F90 |  70 +++++++++++
+ 5 files changed, 377 insertions(+), 41 deletions(-)
+ create mode 100644 mpas/physics_momentum_adjoint.F90
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 5921da2..d59378c 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -298,6 +298,7 @@ if (MPAS)
+     mpas/module_mpas_config.F90
+     mpas/module_fcst_grid_comp.F90
+     mpas/atmos_coupling.F90
++    mpas/physics_momentum_adjoint.F90
+     mpas/ufs_mpas_tools.F90
+     mpas/ufs_mpas_subdriver.F90
+     mpas/ufs_mpas_io.F90
+diff --git a/ccpp/data/GFS_typedefs.F90 b/ccpp/data/GFS_typedefs.F90
+index 1d0ac48..e804c76 100644
+--- a/ccpp/data/GFS_typedefs.F90
++++ b/ccpp/data/GFS_typedefs.F90
+@@ -318,6 +318,9 @@ module GFS_typedefs
+     real (kind=kind_phys), pointer :: tprcp  (:)   => null()  !< sfc_fld%tprcp - total precipitation
+     real (kind=kind_phys), pointer :: srflag (:)   => null()  !< sfc_fld%srflag - snow/rain flag for precipitation
+     real (kind=kind_phys), pointer :: slc    (:,:) => null()  !< liquid soil moisture
++    real (kind=kind_phys), pointer :: slc_roundoffxy(:,:) => null() !< liquid addition error
++    real (kind=kind_phys), pointer :: canopy_heat_capacityxy(:,:) => null()
++    real (kind=kind_phys), pointer :: tburxy(:) => null()
+     real (kind=kind_phys), pointer :: smc    (:,:) => null()  !< total soil moisture
+     real (kind=kind_phys), pointer :: stc    (:,:) => null()  !< soil temperature
+ 
+@@ -343,6 +346,7 @@ module GFS_typedefs
+     real (kind=kind_phys), pointer :: wslakexy(:)  => null()  !<
+     real (kind=kind_phys), pointer :: zwtxy   (:)  => null()  !<
+     real (kind=kind_phys), pointer :: waxy    (:)  => null()  !<
++    real (kind=kind_phys), pointer :: taqxy   (:)  => null()  !< aquifer temperature minus tfrz [K]
+     real (kind=kind_phys), pointer :: wtxy    (:)  => null()  !<
+     real (kind=kind_phys), pointer :: lfmassxy(:)  => null()  !<
+     real (kind=kind_phys), pointer :: rtmassxy(:)  => null()  !<
+@@ -437,6 +441,8 @@ module GFS_typedefs
+     real (kind=kind_phys), pointer :: diceprv    (:)    => null()  !< ice precipitation rate from previous timestep
+     real (kind=kind_phys), pointer :: dsnowprv   (:)    => null()  !< snow precipitation rate from previous timestep
+     real (kind=kind_phys), pointer :: dgraupelprv(:)    => null()  !< graupel precipitation rate from previous timestep
++    real(kind_phys), pointer :: precipheatprv(:)=>null()
++    real(kind_phys), pointer :: pheatmp(:)=>null(),pheatdeep(:)=>null(),pheatshal(:)=>null()
+ 
+     ! CLM Lake model internal variables:
+     real (kind=kind_phys), pointer :: lake_albedo(:)     => null()  !
+@@ -517,6 +523,14 @@ module GFS_typedefs
+     real (kind=kind_phys), pointer :: tsfc_radtime(:)         => null()  !< RRTMGP surface temperature on radiation timestep
+     real (kind=kind_phys), pointer :: fluxlwUP_radtime(:,:)   => null()  !< RRTMGP upward   longwave  all-sky flux profile
+     real (kind=kind_phys), pointer :: fluxlwDOWN_radtime(:,:) => null()  !< RRTMGP downward  longwave  all-sky flux profile
++    real (kind=kind_phys), pointer :: fluxlwUP_response(:,:) => null()
++    real (kind=kind_phys), pointer :: fluxlwDOWN_response(:,:) => null()
++    real (kind=kind_phys), pointer :: lw_emission_radtime(:) => null()
++    real (kind=kind_phys), pointer :: radiation_dp(:,:) => null()
++    real (kind=kind_phys), pointer :: water_lw_emission(:) => null()
++    real (kind=kind_phys), pointer :: water_lw_down(:) => null()
++    real (kind=kind_phys), pointer :: land_net_lw(:) => null()
++    real (kind=kind_phys), pointer :: land_lw_down(:) => null()
+ 
+     !--- In (physics only)
+     real (kind=kind_phys), pointer :: sfcdsw(:)      => null()   !< total sky sfc downward sw flux ( w/m**2 )
+@@ -2626,8 +2640,15 @@ module GFS_typedefs
+     allocate (Sfcprop%ffhh   (IM))
+     allocate (Sfcprop%f10m   (IM))
+     allocate (Sfcprop%tprcp  (IM))
++    allocate(Sfcprop%precipheatprv(IM),source=0._kind_phys)
++    allocate(Sfcprop%pheatmp(IM),source=0._kind_phys)
++    allocate(Sfcprop%pheatdeep(IM),source=0._kind_phys)
++    allocate(Sfcprop%pheatshal(IM),source=0._kind_phys)
+     allocate (Sfcprop%srflag (IM))
+     allocate (Sfcprop%slc    (IM,Model%lsoil))
++    allocate (Sfcprop%slc_roundoffxy(IM,Model%lsoil))
++    allocate (Sfcprop%canopy_heat_capacityxy(IM,2))
++    allocate (Sfcprop%tburxy(IM))
+     allocate (Sfcprop%smc    (IM,Model%lsoil))
+     allocate (Sfcprop%stc    (IM,Model%lsoil))
+ 
+@@ -2653,6 +2674,9 @@ module GFS_typedefs
+     Sfcprop%tprcp  = clear_val
+     Sfcprop%srflag = clear_val
+     Sfcprop%slc    = clear_val
++    Sfcprop%slc_roundoffxy = 0.
++    Sfcprop%canopy_heat_capacityxy = -1.
++    Sfcprop%tburxy = 273.16_kind_phys
+     Sfcprop%smc    = clear_val
+     Sfcprop%stc    = clear_val
+ 
+@@ -2751,6 +2775,7 @@ module GFS_typedefs
+       allocate (Sfcprop%wslakexy (IM))
+       allocate (Sfcprop%zwtxy    (IM))
+       allocate (Sfcprop%waxy     (IM))
++      allocate (Sfcprop%taqxy    (IM))
+       allocate (Sfcprop%wtxy     (IM))
+       allocate (Sfcprop%lfmassxy (IM))
+       allocate (Sfcprop%rtmassxy (IM))
+@@ -2785,6 +2810,7 @@ module GFS_typedefs
+       Sfcprop%wslakexy   = clear_val
+       Sfcprop%zwtxy      = clear_val
+       Sfcprop%waxy       = clear_val
++      Sfcprop%taqxy      = clear_val
+       Sfcprop%wtxy       = clear_val
+       Sfcprop%lfmassxy   = clear_val
+       Sfcprop%rtmassxy   = clear_val
+@@ -3061,6 +3087,20 @@ module GFS_typedefs
+     if (Model%do_RRTMGP) then
+        allocate (Coupling%fluxlwUP_radtime   (IM, Model%levs+1))
+        allocate (Coupling%fluxlwDOWN_radtime (IM, Model%levs+1))
++       allocate (Coupling%fluxlwUP_response  (IM, Model%levs+1))
++       allocate (Coupling%fluxlwDOWN_response(IM, Model%levs+1))
++       allocate (Coupling%lw_emission_radtime(IM))
++       allocate (Coupling%water_lw_emission(IM),Coupling%water_lw_down(IM))
++       Coupling%water_lw_emission = clear_val
++       Coupling%water_lw_down = clear_val
++       allocate (Coupling%land_net_lw(IM),Coupling%land_lw_down(IM))
++       Coupling%land_net_lw = clear_val
++       Coupling%land_lw_down = clear_val
++       Coupling%fluxlwUP_response = clear_val
++       Coupling%fluxlwDOWN_response = clear_val
++       Coupling%lw_emission_radtime = clear_val
++       allocate (Coupling%radiation_dp(IM, Model%levs))
++       Coupling%radiation_dp = clear_val
+        allocate (Coupling%htrlw              (IM, Model%levs))
+        allocate (Coupling%tsfc_radtime       (IM))
+        Coupling%fluxlwUP_radtime   = clear_val
+diff --git a/ccpp/data/GFS_typedefs.meta b/ccpp/data/GFS_typedefs.meta
+index a79e34b..066822a 100644
+--- a/ccpp/data/GFS_typedefs.meta
++++ b/ccpp/data/GFS_typedefs.meta
+@@ -1356,6 +1356,27 @@
+   dimensions = (horizontal_dimension)
+   type = real
+   kind = kind_phys
++[canopy_heat_capacityxy]
++  standard_name = canopy_exposed_and_buried_solid_heat_capacity
++  long_name = grid area solid biomass heat capacity exposed and buried
++  units = J m-2 K-1
++  dimensions = (horizontal_dimension,2)
++  type = real
++  kind = kind_phys
++[tburxy]
++  standard_name = buried_canopy_biomass_temperature
++  long_name = buried solid biomass temperature
++  units = K
++  dimensions = (horizontal_dimension)
++  type = real
++  kind = kind_phys
++[slc_roundoffxy]
++  standard_name = soil_liquid_water_addition_roundoff
++  long_name = carried arithmetic error of liquid soil water additions
++  units = m3 m-3
++  dimensions = (horizontal_dimension,vertical_dimension_of_soil)
++  type = real
++  kind = kind_phys
+ [slc]
+   standard_name = volume_fraction_of_unfrozen_water_in_soil
+   long_name = liquid soil moisture
+@@ -1670,6 +1691,14 @@
+   type = real
+   kind = kind_phys
+   active = (control_for_land_surface_scheme == identifier_for_noahmp_land_surface_scheme)
++[taqxy]
++  standard_name = groundwater_bucket_temperature_offset_from_freezing
++  long_name = well mixed liquid aquifer temperature minus 273.16 K
++  units = K
++  dimensions = (horizontal_dimension)
++  type = real
++  kind = kind_phys
++  active = (control_for_land_surface_scheme == identifier_for_noahmp_land_surface_scheme)
+ [wtxy]
+   standard_name = water_storage_in_aquifer_and_saturated_soil
+   long_name = water storage in aquifer and saturated soil
+@@ -2100,6 +2129,34 @@
+   dimensions = (horizontal_dimension)
+   type = real
+   kind = kind_phys
++[precipheatprv]
++  standard_name = precipitation_enthalpy_flux_on_previous_timestep
++  long_name = paired outgoing liquid and solid precipitation enthalpy flux
++  units = W m-2
++  dimensions = (horizontal_dimension)
++  type = real
++  kind = kind_phys
++[pheatmp]
++  standard_name = microphysics_precipitation_enthalpy_amount
++  long_name = outgoing microphysics precipitation enthalpy
++  units = J m-2
++  dimensions = (horizontal_dimension)
++  type = real
++  kind = kind_phys
++[pheatdeep]
++  standard_name = deep_convection_precipitation_enthalpy_amount
++  long_name = outgoing deep convection precipitation enthalpy
++  units = J m-2
++  dimensions = (horizontal_dimension)
++  type = real
++  kind = kind_phys
++[pheatshal]
++  standard_name = shallow_convection_precipitation_enthalpy_amount
++  long_name = outgoing shallow convection precipitation enthalpy
++  units = J m-2
++  dimensions = (horizontal_dimension)
++  type = real
++  kind = kind_phys
+ [raincprv]
+   standard_name = lwe_thickness_of_convective_precipitation_amount_on_previous_timestep
+   long_name = convective_precipitation_amount from previous timestep
+@@ -3443,6 +3500,66 @@
+   type = real
+   kind = kind_phys
+   active = (flag_for_rrtmgp_radiation_scheme)
++[fluxlwUP_response]
++  standard_name = RRTMGP_lw_surface_source_amplitude_response_upward
++  long_name = upward LW response to multiplicative surface source change
++  units = W m-2
++  dimensions = (horizontal_dimension,vertical_interface_dimension)
++  type = real
++  kind = kind_phys
++  active = (flag_for_rrtmgp_radiation_scheme)
++[fluxlwDOWN_response]
++  standard_name = RRTMGP_lw_surface_source_amplitude_response_downward
++  long_name = downward LW response to multiplicative surface source change
++  units = W m-2
++  dimensions = (horizontal_dimension,vertical_interface_dimension)
++  type = real
++  kind = kind_phys
++  active = (flag_for_rrtmgp_radiation_scheme)
++[radiation_dp]
++  standard_name = layer_pressure_thickness_on_radiation_timestep
++  long_name = native pressure thickness used by held radiation heating
++  units = Pa
++  dimensions = (horizontal_dimension,vertical_layer_dimension)
++  type = real
++  kind = kind_phys
++  active = (flag_for_rrtmgp_radiation_scheme)
++[lw_emission_radtime]
++  standard_name = RRTMGP_lw_surface_emitted_power_on_radiation_timestep
++  long_name = reference broadband emitted LW power
++  units = W m-2
++  dimensions = (horizontal_dimension)
++  type = real
++  kind = kind_phys
++  active = (flag_for_rrtmgp_radiation_scheme)
++[water_lw_emission]
++  standard_name = water_surface_consumed_emitted_longwave_flux
++  long_name = emitted LW used by committed NSST pass
++  units = W m-2
++  dimensions = (horizontal_dimension)
++  type = real
++  kind = kind_phys
++[water_lw_down]
++  standard_name = water_surface_consumed_downward_longwave_flux
++  long_name = downward LW used by committed NSST pass
++  units = W m-2
++  dimensions = (horizontal_dimension)
++  type = real
++  kind = kind_phys
++[land_net_lw]
++  standard_name = land_surface_net_upward_longwave_flux
++  long_name = actual net LW used by Noah-MP
++  units = W m-2
++  dimensions = (horizontal_dimension)
++  type = real
++  kind = kind_phys
++[land_lw_down]
++  standard_name = land_surface_consumed_downward_longwave_flux
++  long_name = downward LW used by Noah-MP
++  units = W m-2
++  dimensions = (horizontal_dimension)
++  type = real
++  kind = kind_phys
+ [tsfco_dat]
+   standard_name = sea_surface_temperature_from_data
+   long_name = sfc temperature
+diff --git a/mpas/atmos_coupling.F90 b/mpas/atmos_coupling.F90
+index f07aa33..3c2c3d1 100644
+--- a/mpas/atmos_coupling.F90
++++ b/mpas/atmos_coupling.F90
+@@ -260,6 +260,9 @@ contains
+     real(kind=RKIND) :: snow_water, snow_depth_mm, roughness_cm, qv_lowest
+     real(kind=RKIND) :: lai_estimate, sai_estimate, canopy_carbon, sst_local
+     real(kind=RKIND) :: snow_depth_m, cumulative_depth
++    real(kind=RKIND) :: ice_surface_t, water_surface_t
++    real(kind=RKIND) :: ice_h, ice_snow, ice_top, ice_resistance
++    real(kind=RKIND) :: ice_upper, ice_lower
+     real(kind=RKIND) :: snow_layer_ice, snow_temperature
+     real(kind=RKIND) :: noahmp_smc, noahmp_sh2o, noahmp_fk, noahmp_bexp, noahmp_smcmax, noahmp_psisat
+     real(kind=RKIND), dimension(-2:0) :: dz_snow
+@@ -448,6 +451,38 @@ contains
+        if (associated(surface_state % fice))  surface_state % fice(iCol)  = ice_fraction
+        if (associated(surface_state % hice))  surface_state % hice(iCol)  = max(0.0_RKIND, hice_mpas(iCol))
+ 
++       ! Winton cold layer centers: steady conduction, not copied surface heat.
++       if (associated(surface_state % tiice) .and. land_fraction < 0.5_RKIND &
++            .and. ice_fraction >= UFSATM_control%min_seaice) then
++          ice_h = min(8.0_RKIND, max(0.1_RKIND, hice_mpas(iCol)))
++          ice_snow = min(2.0_RKIND, max(0.0_RKIND, snow_water*(1.0_RKIND/ice_fraction)*0.001_RKIND))
++          if (ice_snow > 2.0_RKIND*ice_h) ice_snow = ice_h+ice_h
++          ice_snow = ice_snow*(1000.0_RKIND/330.0_RKIND)
++          ice_top = -0.054_RKIND
++          if (ice_snow > 0.0_RKIND) ice_top = 0.0_RKIND
++          ice_top = min(bounded_surface_temperature(tisfc_mpas(iCol),skin_t)-273.15_RKIND,ice_top)
++          ice_resistance = ice_snow/0.31_RKIND+ice_h/2.03_RKIND
++          ice_upper = ice_top+(-1.8_RKIND-ice_top) &
++               *(ice_snow/0.31_RKIND+ice_h/(4.0_RKIND*2.03_RKIND))/ice_resistance
++          ice_lower = ice_top+(-1.8_RKIND-ice_top) &
++               *(ice_snow/0.31_RKIND+3.0_RKIND*ice_h/(4.0_RKIND*2.03_RKIND))/ice_resistance
++          surface_state % tiice(iCol,1) = min(ice_upper,-0.0541_RKIND)+273.15_RKIND
++          surface_state % tiice(iCol,2) = min(ice_lower,-0.0541_RKIND)+273.15_RKIND
++       endif
++
++       ! Match the tiles used by the first uncoupled surface call.
++       if (associated(surface_state % tsfc) .and. land_fraction < 0.5_RKIND) then
++          if (ice_fraction >= UFSATM_control%min_seaice) then
++             ice_surface_t = bounded_surface_temperature(tisfc_mpas(iCol), skin_t)
++             water_surface_t = sst_local
++             if (ice_fraction < 1.0_RKIND) water_surface_t = max(ice_surface_t, 271.2_RKIND)
++             surface_state % tsfc(iCol) = ice_fraction*ice_surface_t &
++                  + (1.0_RKIND-ice_fraction)*water_surface_t
++          else
++             surface_state % tsfc(iCol) = sst_local
++          endif
++       endif
++
+        if (associated(surface_state % snowd))     surface_state % snowd(iCol)     = snow_water
+        if (associated(surface_state % weasd))     surface_state % weasd(iCol)     = snow_water
+        if (associated(surface_state % sncovr))    surface_state % sncovr(iCol)    = snow_fraction
+@@ -501,6 +536,9 @@ contains
+        if (associated(surface_state % shdmax))     surface_state % shdmax(iCol)     = clamp_surface_fraction(shdmax_mpas(iCol))
+        if (associated(surface_state % tg3)) then
+           surface_state % tg3(iCol) = bounded_surface_temperature(tg3_mpas(iCol), tmn(iCol))
++          if (associated(surface_state % taqxy)) surface_state % taqxy(iCol) = surface_state % tg3(iCol)-273.16_RKIND
++          if (associated(surface_state % tburxy)) surface_state % tburxy(iCol) = surface_state % tg3(iCol)
++          if (associated(surface_state % canopy_heat_capacityxy)) surface_state % canopy_heat_capacityxy(iCol,:) = -1._RKIND
+           if (initialize_noahmp_glacier) surface_state % tg3(iCol) = min(surface_state % tg3(iCol), 263.15_RKIND)
+        endif
+        ! Keep surface orography on the same datum as MPAS zgrid/phil.  Clipping
+@@ -645,6 +683,9 @@ contains
+              endif
+              if (initialize_noahmp_glacier) noahmp_sh2o = 0.0_RKIND
+              surface_state % slc(iCol,iSoil) = noahmp_sh2o
++             if(initialize_noahmp_liquid.and.associated(surface_state % slc_roundoffxy)) then
++                surface_state % slc_roundoffxy(iCol,iSoil)=0._RKIND
++             endif
+           enddo
+        endif
+        if (associated(surface_state % smc)) then
+@@ -1148,11 +1189,14 @@ contains
+ 
+   !> Save what the radiation/physics commit overwrites; ufs_physics_forcing_apply restores it.
+   subroutine ufs_physics_forcing_save()
++    use atm_time_integration, only : ufs_thermal_energy_physics, ufs_thermal_water_indices
++    use ufs_mpas_constituents, only : constituent_name, index_constituent_to_mpas_scalar
+     use mpas_derived_types, only : mpas_pool_type
+     use mpas_pool_routines, only : mpas_pool_get_subpool, mpas_pool_get_array
+     type(mpas_pool_type), pointer :: state_pool, diag_pool
+     real(mpas_kind), dimension(:,:), pointer :: values
+     real(mpas_kind), dimension(:), pointer :: surface
++    integer :: water_species, constituent
+ 
+     call mpas_pool_get_subpool(domain_ptr % blocklist % structs, 'state', state_pool)
+     call mpas_pool_get_subpool(domain_ptr % blocklist % structs, 'diag', diag_pool)
+@@ -1176,6 +1220,34 @@ contains
+     entry_uy = values
+     call mpas_pool_get_array(diag_pool, 'surface_pressure', surface)
+     entry_surface_pressure = surface
++    if (allocated(ufs_thermal_energy_physics)) then
++       if (any(shape(ufs_thermal_energy_physics) /= shape(entry_theta_m))) &
++            deallocate(ufs_thermal_energy_physics)
++    endif
++    if (.not. allocated(ufs_thermal_energy_physics)) &
++         allocate(ufs_thermal_energy_physics(size(entry_theta_m,1), size(entry_theta_m,2)))
++    ufs_thermal_energy_physics = 0.0_mpas_kind
++    ufs_thermal_water_indices = 0
++    do constituent = 1, size(constituent_name)
++       water_species = 0
++       select case (trim(constituent_name(constituent)))
++       case ('qv')
++          water_species = 1
++       case ('qc')
++          water_species = 2
++       case ('qr')
++          water_species = 3
++       case ('qi')
++          water_species = 4
++       case ('qs')
++          water_species = 5
++       case ('qg')
++          water_species = 6
++       end select
++       if (water_species > 0) ufs_thermal_water_indices(water_species) = &
++            index_constituent_to_mpas_scalar(constituent)
++    enddo
++    ! The physics fills the thermal power; every RK stage converts it with its own equation of state.
+   end subroutine ufs_physics_forcing_save
+ 
+   !> Pass the theta_m and u changes of the radiation/physics commit to the dynamical core as the
+@@ -1229,11 +1301,6 @@ contains
+     tend_rtheta(:,:) = 0.0_mpas_kind
+     tend_ru(:,:) = 0.0_mpas_kind
+     tend_rho(:,:) = 0.0_mpas_kind
+-    do iCell = 1, nCellsSolve
+-       do k = 1, nVertLevels
+-          tend_rtheta(k,iCell) = rho_zz(k,iCell) * (theta_m(k,iCell) - entry_theta_m(k,iCell)) / dt
+-       end do
+-    end do
+     do iEdge = 1, nEdgesSolve
+        c1 = cellsOnEdge(1,iEdge)
+        c2 = cellsOnEdge(2,iEdge)
+@@ -1339,6 +1406,9 @@ contains
+   !>
+   !> #########################################################################################
+   subroutine ufs_stateout_to_mpas(physics_state, phase_label)
++    use atm_time_integration, only : ufs_thermal_energy_physics
++    use ufs_physics_momentum_adjoint, only : physics_momentum_adjoint
++    use, intrinsic :: ieee_arithmetic, only : ieee_is_finite
+     use CCPP_data,         only : UFSATM_control => GFS_control, UFSATM_statein => GFS_statein
+     use GFS_typedefs,       only : GFS_stateout_type
+     use mpas_derived_types, only : mpas_pool_type
+@@ -1348,6 +1418,7 @@ contains
+     use mpas_derived_types, only : MPAS_LOG_CRIT
+     use mpas_log,           only : mpas_log_write
+     use ufs_mpas_constituents, only : index_constituent_to_mpas_scalar, uses_dry_plus_vapor_mass_basis
++    use ufs_mpas_constituents, only : constituent_name, is_water_species
+ 
+     ! Arguments
+     type(GFS_stateout_type), intent(in) :: physics_state
+@@ -1359,6 +1430,9 @@ contains
+     type(mpas_pool_type), pointer :: state_pool
+     integer, pointer :: nCells, nCellsSolve, nEdgesSolve, nVertLevels, num_scalars, index_qv
+     integer, dimension(:,:), pointer :: cellsOnEdge
++    integer, pointer :: adj_eoc(:,:), adj_counts(:), adj_voe(:,:), adj_cov(:,:)
++    real(kind=RKIND), pointer :: adj_coeff(:,:,:), adj_dc(:), adj_dv(:), adj_kite(:,:), adj_triangle(:)
++    real(kind=RKIND), allocatable :: entry_moist_density(:,:), adjoint_increment(:,:)
+     integer :: c1, c2, iCol, iEdge, iLay, iTracer, iMpasTracer, nTracerApply
+     integer :: valid_edge_cells
+     real(kind=RKIND), parameter :: p0_ref = 100000._RKIND
+@@ -1369,11 +1443,12 @@ contains
+     real(kind=RKIND) :: ccpp_entry_layer_mass
+     real(kind=RKIND) :: ccpp_to_mpas_mass_scale
+     real(kind=RKIND) :: moist_virtual_factor
++    real(kind=RKIND) :: physical_capacity, liquid_dry, ice_dry
++    real(kind=RKIND) :: qv_dry_before
+     real(kind=RKIND) :: pressure_total
+     real(kind=RKIND) :: temperature_target
++    real(kind=RKIND) :: native_temperature_before, entry_temperature
+     real(kind=RKIND) :: u_edge_increment
+-    real(kind=RKIND) :: u_inc_c1, u_inc_c2, v_inc_c1, v_inc_c2
+-    real(kind=RKIND) :: normal_zonal_c1, normal_zonal_c2, normal_meridional_c1, normal_meridional_c2
+     logical :: valid_c1, valid_c2
+     logical :: completed_state_uses_post_vapor_basis
+     logical, allocatable :: tracer_apply(:)
+@@ -1413,6 +1488,15 @@ contains
+     call mpas_pool_get_array(state_pool, 'u',                      MPAS_state % uperp,   timeLevel=1)
+     call mpas_pool_get_array(diag_pool,  'ru',                     ru)
+     call mpas_pool_get_array(mesh_pool,  'cellsOnEdge',            cellsOnEdge)
++    call mpas_pool_get_array(mesh_pool,  'edgesOnCell',            adj_eoc)
++    call mpas_pool_get_array(mesh_pool,  'nEdgesOnCell',           adj_counts)
++    call mpas_pool_get_array(mesh_pool,  'verticesOnEdge',         adj_voe)
++    call mpas_pool_get_array(mesh_pool,  'cellsOnVertex',          adj_cov)
++    call mpas_pool_get_array(mesh_pool,  'coeffs_reconstruct',     adj_coeff)
++    call mpas_pool_get_array(mesh_pool,  'dcEdge',                 adj_dc)
++    call mpas_pool_get_array(mesh_pool,  'dvEdge',                 adj_dv)
++    call mpas_pool_get_array(mesh_pool,  'kiteAreasOnVertex',      adj_kite)
++    call mpas_pool_get_array(mesh_pool,  'areaTriangle',           adj_triangle)
+     call mpas_pool_get_array(mesh_pool,  'east',                   MPAS_state % east)
+     call mpas_pool_get_array(mesh_pool,  'north',                  MPAS_state % north)
+     call mpas_pool_get_array(mesh_pool,  'edgeNormalVectors',      MPAS_state % normal)
+@@ -1504,6 +1588,19 @@ contains
+             messageType=MPAS_LOG_CRIT)
+     endif
+ 
++    ! Moist density at entry, for the momentum mapping below; saved before the
++    ! owned tracers are written, so that halo rows keep the entry composition.
++    allocate(entry_moist_density(nVertLevels,nCells))
++    entry_moist_density = 0._RKIND
++    do iTracer = 1, min(nTracerApply,size(is_water_species))
++       if (.not. is_water_species(iTracer)) cycle
++       iMpasTracer = index_constituent_to_mpas_scalar(iTracer)
++       if (iMpasTracer < 1 .or. iMpasTracer > num_scalars) &
++            call mpas_log_write('invalid momentum water-species index', messageType=MPAS_LOG_CRIT)
++       entry_moist_density = entry_moist_density + MPAS_state % tracers(iMpasTracer,:,1:nCells)
++    enddo
++    entry_moist_density = MPAS_state % rho_zz(:,1:nCells)*(1._RKIND+entry_moist_density)
++
+     do iCol = 1, nCellsSolve
+        do iLay = 1, nVertLevels
+           ! Match the finite-volume invariant advanced by atm_advance_scalars:
+@@ -1513,6 +1610,7 @@ contains
+           ccpp_entry_layer_mass = abs(UFSATM_statein % prsi(iCol,iLay) - &
+                UFSATM_statein % prsi(iCol,iLay+1)) / gravity * MPAS_state % areaCell(iCol)
+           ccpp_to_mpas_mass_scale = ccpp_entry_layer_mass / dry_layer_mass
++          qv_dry_before = MPAS_state % tracers(index_qv,iLay,iCol)
+           do iTracer = 1, nTracerApply
+              if (.not. tracer_apply(iTracer)) cycle
+              iMpasTracer = index_constituent_to_mpas_scalar(iTracer)
+@@ -1555,11 +1653,41 @@ contains
+           ! from the target temperature after the moisture-dependent pressure update.
+           temperature_target = physics_state % gt0(iCol,iLay)
+           moist_virtual_factor = 1._RKIND + rvord * MPAS_state % tracers(index_qv,iLay,iCol)
+-          ! GFS Cp heating uses entry pressure mass; MPAS uses constant-kappa
+-          ! internal energy Cv*(1+Rv/Rd*rv) per dry mass, after composition changes.
++          ! Heat capacity per dry mass of the constant-kappa thermodynamics, with
++          ! the terms of the condensates (zero coefficients).
++          liquid_dry = 0._RKIND
++          ice_dry = 0._RKIND
++          do iTracer = 1, size(MPAS_state % tracers,1)
++             select case (trim(constituent_name(iTracer)))
++             case ('qc', 'qr')
++                liquid_dry = liquid_dry + MPAS_state % tracers(iTracer,iLay,iCol)
++             case ('qi', 'qs', 'qg')
++                ice_dry = ice_dry + MPAS_state % tracers(iTracer,iLay,iCol)
++             end select
++          enddo
++          physical_capacity = (cp-rgas)*(1._RKIND+rvord*MPAS_state % tracers(index_qv,iLay,iCol)) + &
++               0._RKIND*liquid_dry + 0._RKIND*ice_dry
++          ! Radiation and physics reach the dycore as thermal power (W m-3), which
++          ! each Runge-Kutta stage converts with its own equation of state: the
++          ! change from the native temperature to the physics-entry temperature,
++          ! the heat of the vapour the physics adds at fixed temperature, and the
++          ! GFS Cp heating on the entry pressure mass.
++          if (.not. completed_state_uses_post_vapor_basis) then
++             native_temperature_before = MPAS_state % theta(iLay,iCol) * MPAS_state % exner(iLay,iCol)
++             entry_temperature = UFSATM_statein % tgrs(iCol,iLay)
++             ufs_thermal_energy_physics(iLay,iCol) = MPAS_state % rho_zz(iLay,iCol) * &
++                  (physical_capacity * (entry_temperature-native_temperature_before) + &
++                   physical_capacity * rvord / moist_virtual_factor * native_temperature_before * &
++                    (MPAS_state % tracers(index_qv,iLay,iCol)-qv_dry_before) + &
++                   cp * ccpp_to_mpas_mass_scale * (temperature_target-entry_temperature)) / UFSATM_control % dtp
++             if (.not. ieee_is_finite(ufs_thermal_energy_physics(iLay,iCol))) &
++                  call mpas_log_write('invalid native thermal power', messageType=MPAS_LOG_CRIT)
++          endif
++          ! The state below is the end point of the step; GFS Cp heat uses the
++          ! entry pressure mass.
+           temperature_target = UFSATM_statein % tgrs(iCol,iLay) + &
+                (cp * ccpp_to_mpas_mass_scale / &
+-                ((cp-rgas) * moist_virtual_factor)) * &
++                physical_capacity) * &
+                (temperature_target - UFSATM_statein % tgrs(iCol,iLay))
+           pressure_total = MPAS_state % rho_zz(iLay,iCol) * MPAS_state % zz(iLay,iCol) * &
+                rgas * temperature_target * moist_virtual_factor
+@@ -1591,8 +1719,14 @@ contains
+     call dyn_mpas_exchange_halo('uReconstructZonal', .false.)
+     call dyn_mpas_exchange_halo('uReconstructMeridional', .false.)
+ 
+-    ! Apply the cell-center wind increment to MPAS prognostic edge-normal wind
+-    ! with the same edgeNormalVectors dot east/north basis used by native MPAS physics.
++    ! Map the cell-centre wind increment to the edge-normal wind so that it does
++    ! the same virtual work against the MPAS wind reconstruction and the native
++    ! kinetic-energy norm (physics_momentum_adjoint).
++    allocate(adjoint_increment(nVertLevels,nEdgesSolve))
++    call physics_momentum_adjoint(nCells,nEdgesSolve,nVertLevels,cellsOnEdge, &
++         adj_eoc,adj_counts,adj_voe,adj_cov,adj_coeff,MPAS_state % east,MPAS_state % north, &
++         MPAS_state % areaCell,adj_dc,adj_dv,adj_kite,adj_triangle,entry_moist_density, &
++         MPAS_state % ux,MPAS_state % uy,adjoint_increment)
+     do iEdge = 1, nEdgesSolve
+        c1 = cellsOnEdge(1,iEdge)
+        c2 = cellsOnEdge(2,iEdge)
+@@ -1601,39 +1735,12 @@ contains
+        if (.not. valid_c1 .and. .not. valid_c2) cycle
+ 
+        do iLay = 1, nVertLevels
+-          valid_edge_cells = 0
+           rho_edge_sum = 0._RKIND
+-          u_edge_increment = 0._RKIND
+-          if (valid_c1) then
+-             u_inc_c1 = MPAS_state % ux(iLay,c1)
+-             v_inc_c1 = MPAS_state % uy(iLay,c1)
+-             normal_zonal_c1 = MPAS_state % normal(1,iEdge) * MPAS_state % east(1,c1) + &
+-                  MPAS_state % normal(2,iEdge) * MPAS_state % east(2,c1) + &
+-                  MPAS_state % normal(3,iEdge) * MPAS_state % east(3,c1)
+-             normal_meridional_c1 = MPAS_state % normal(1,iEdge) * MPAS_state % north(1,c1) + &
+-                  MPAS_state % normal(2,iEdge) * MPAS_state % north(2,c1) + &
+-                  MPAS_state % normal(3,iEdge) * MPAS_state % north(3,c1)
+-             u_edge_increment = u_edge_increment + &
+-                  u_inc_c1 * normal_zonal_c1 + v_inc_c1 * normal_meridional_c1
+-             valid_edge_cells = valid_edge_cells + 1
+-          endif
+-          if (valid_c2) then
+-             u_inc_c2 = MPAS_state % ux(iLay,c2)
+-             v_inc_c2 = MPAS_state % uy(iLay,c2)
+-             normal_zonal_c2 = MPAS_state % normal(1,iEdge) * MPAS_state % east(1,c2) + &
+-                  MPAS_state % normal(2,iEdge) * MPAS_state % east(2,c2) + &
+-                  MPAS_state % normal(3,iEdge) * MPAS_state % east(3,c2)
+-             normal_meridional_c2 = MPAS_state % normal(1,iEdge) * MPAS_state % north(1,c2) + &
+-                  MPAS_state % normal(2,iEdge) * MPAS_state % north(2,c2) + &
+-                  MPAS_state % normal(3,iEdge) * MPAS_state % north(3,c2)
+-             u_edge_increment = u_edge_increment + &
+-                  u_inc_c2 * normal_zonal_c2 + v_inc_c2 * normal_meridional_c2
+-             valid_edge_cells = valid_edge_cells + 1
+-          endif
++          valid_edge_cells = count([valid_c1,valid_c2])
+           if (valid_c1) rho_edge_sum = rho_edge_sum + MPAS_state % rho_zz(iLay,c1)
+           if (valid_c2) rho_edge_sum = rho_edge_sum + MPAS_state % rho_zz(iLay,c2)
+ 
+-          u_edge_increment = u_edge_increment / real(valid_edge_cells, RKIND)
++          u_edge_increment = adjoint_increment(iLay,iEdge)
+           MPAS_state % uperp(iLay,iEdge) = MPAS_state % uperp(iLay,iEdge) + u_edge_increment
+           ru(iLay,iEdge) = MPAS_state % uperp(iLay,iEdge) * rho_edge_sum / real(valid_edge_cells, RKIND)
+        enddo
+@@ -1642,6 +1749,7 @@ contains
+     MPAS_state % ux(:,:) = saved_ux(:,:)
+     MPAS_state % uy(:,:) = saved_uy(:,:)
+     deallocate(saved_ux, saved_uy)
++    deallocate(entry_moist_density, adjoint_increment)
+ 
+     do iCol = 1, nCellsSolve
+        do iLay = 1, nVertLevels
+diff --git a/mpas/physics_momentum_adjoint.F90 b/mpas/physics_momentum_adjoint.F90
+new file mode 100644
+index 0000000..6ca6140
+--- /dev/null
++++ b/mpas/physics_momentum_adjoint.F90
+@@ -0,0 +1,70 @@
++! Edge-normal wind increment of the physics, from its cell-centre increment (du, dv), that does the same
++! virtual work against the MPAS wind reconstruction (coeffs_reconstruct) and the native kinetic-energy norm
++! (the .625 cell / .375 vertex Hollingsworth blend) as the cell increments do on the cell masses.
++module ufs_physics_momentum_adjoint
++  use iso_fortran_env, only: real64
++  use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
++  implicit none
++  private
++  public :: physics_momentum_adjoint
++contains
++  subroutine physics_momentum_adjoint(nc, ne, nl, coe, eoc, counts, voe, cov, &
++       coeff, east, north, area, dc, dv, kite, triangle, rho, du, dvcol, delta)
++    integer, intent(in) :: nc, ne, nl
++    integer, intent(in) :: coe(:,:), eoc(:,:), counts(:), voe(:,:), cov(:,:)
++    real(real64), intent(in) :: coeff(:,:,:), east(:,:), north(:,:), area(:), dc(:), dv(:)
++    real(real64), intent(in) :: kite(:,:), triangle(:), rho(:,:), du(:,:), dvcol(:,:)
++    real(real64), intent(out) :: delta(:,:)
++    integer :: e, k, d, j, v, c, s, found, donors(2), vertices(2), slot(2)
++    real(real64) :: rz(2), rm(2), rv(2), cell_mass, edge_mass, force, work
++    do e = 1, ne
++      donors = coe(:,e)
++      vertices = voe(:,e)
++      if (any(donors < 1) .or. any(donors > nc)) &
++           error stop 'open momentum edge requires an explicit boundary energy budget'
++      if (any(vertices < 1) .or. any(vertices > size(cov,2))) error stop 'invalid momentum edge vertices'
++      do d = 1, 2
++        c = donors(d)
++        found = 0
++        slot(d) = 1
++        do s = 1, counts(c)
++          if (eoc(s,c) == e) then
++            found = found+1
++            slot(d) = s
++          endif
++        enddo
++        if (found /= 1) error stop 'momentum donor lacks unique reconstruction edge'
++        s = slot(d)
++        if (any(.not. ieee_is_finite(coeff(:,s,c)))) error stop 'invalid active momentum reconstruction coefficient'
++        if (all(coeff(:,s,c) == 0._real64)) error stop 'uninitialized active momentum reconstruction coefficient'
++        rz(d) = (coeff(1,s,c)*east(1,c)+coeff(2,s,c)*east(2,c))+coeff(3,s,c)*east(3,c)
++        rm(d) = (coeff(1,s,c)*north(1,c)+coeff(2,s,c)*north(2,c))+coeff(3,s,c)*north(3,c)
++        v = vertices(d)
++        if (any(cov(:,v) < 1) .or. any(cov(:,v) > nc)) error stop 'momentum vertex lacks adjacent halo cells'
++      enddo
++      do k = 1, nl
++        do d = 1, 2
++          v = vertices(d)
++          rv(d) = rho(k,cov(1,v))*kite(1,v)
++          do j = 2, 3
++            rv(d) = rv(d)+rho(k,cov(j,v))*kite(j,v)
++          enddo
++          rv(d) = rv(d)/triangle(v)
++        enddo
++        ! Gradient of the .625 cell/.375 vertex Hollingsworth KE blend.
++        edge_mass = (dc(e)*dv(e))*(0.3125_real64*(rho(k,donors(1))+rho(k,donors(2))) &
++             +0.1875_real64*(rv(1)+rv(2)))
++        if (.not. ieee_is_finite(edge_mass) .or. edge_mass <= 0._real64) error stop 'invalid native momentum mass'
++        force = 0._real64
++        do d = 1, 2
++          c = donors(d)
++          if (.not. ieee_is_finite(rho(k,c)) .or. rho(k,c) <= 0._real64) error stop 'invalid cell momentum mass'
++          cell_mass = area(c)*rho(k,c)
++          work = rz(d)*du(k,c)+rm(d)*dvcol(k,c)
++          force = force+cell_mass*work
++        enddo
++        delta(k,e) = force/edge_mass
++      enddo
++    enddo
++  end subroutine physics_momentum_adjoint
++end module ufs_physics_momentum_adjoint

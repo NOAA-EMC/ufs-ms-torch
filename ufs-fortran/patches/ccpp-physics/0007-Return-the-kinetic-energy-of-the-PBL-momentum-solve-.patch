@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Xiaoxu Tian <ianicweather@gmail.com>
+Date: Wed, 9 Dec 2026 10:08:37 -0500
+Subject: [PATCH] Return the kinetic energy of the PBL momentum solve as heat
+
+The implicit momentum diffusion of SA-TKE-EDMF removes resolved kinetic
+energy and returned no heat with dspheat off, as the cases run it, while the
+gravity-wave drag returns its dissipated kinetic energy as local heat. After
+the momentum tendencies, each layer now gets
+
+  tem   = 0.5*((f1-u1)*(f1+u1) + (f2-v1)*(f2+v1))
+  ten_t = ten_t - tem*rdt/cp
+
+where f1, f2 are the solved winds and u1, v1 the winds at entry. The
+operation order is that of ufs-ms-torch.
+---
+ physics/PBL/SATMEDMF/satmedmfvdifq.F | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/physics/PBL/SATMEDMF/satmedmfvdifq.F b/physics/PBL/SATMEDMF/satmedmfvdifq.F
+index b3ee86b..5bd090c 100644
+--- a/physics/PBL/SATMEDMF/satmedmfvdifq.F
++++ b/physics/PBL/SATMEDMF/satmedmfvdifq.F
+@@ -3363,6 +3363,11 @@ c
+          do i = 1,im
+             ten_u(i,k) = (f1(i,k)-u1(i,k))*rdt
+             ten_v(i,k) = (f2(i,k)-v1(i,k))*rdt
++! Friction heat: the resolved kinetic energy that the momentum solve removes returns as local heat,
++! as the GWD schemes return theirs.
++            tem = 0.5*((f1(i,k)-u1(i,k))*(f1(i,k)+u1(i,k))
++     &          +(f2(i,k)-v1(i,k))*(f2(i,k)+v1(i,k)))
++            ten_t(i,k) = ten_t(i,k) - tem*rdt/cp
+ !           dusfc(i) = dusfc(i)+conw*del(i,k)*utend
+ !           dvsfc(i) = dvsfc(i)+conw*del(i,k)*vtend
+          enddo

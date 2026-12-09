@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import hashlib
 import tempfile
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import torch
 import torch.distributed as dist
@@ -79,3 +81,46 @@ def scatter_cpu_shards(output, payload=None, *, src=0, group=None):
             dist.all_gather_object(failures, failure, group=group)
             if any(item is not None for item in failures):
                 raise ValueError(f"cold-start delivery failed: {failures}")
+
+
+# The Gloo group of a load in which each rank reads only its own rows (``ic_loader.load_initial_state(rows=...)``):
+# a setup decision that reads every row of the mesh (a stencil width, a field's presence, a scaling maximum) is
+# then the maximum over the ranks. The ranks' rows together cover the mesh, so the result is the one-rank value.
+_ROW_GROUP: ContextVar[tuple | None] = ContextVar("row_group", default=None)
+
+
+@contextmanager
+def rows_per_rank(group):
+    token = _ROW_GROUP.set((group,))
+    try:
+        yield
+    finally:
+        _ROW_GROUP.reset(token)
+
+
+def mesh_max(value: torch.Tensor) -> torch.Tensor:
+    """``value`` (a maximum over this process's rows) as the maximum over the whole mesh."""
+    active = _ROW_GROUP.get()
+    if active is None:
+        return value
+    result = value.clone().reshape(-1)
+    dist.all_reduce(result, op=dist.ReduceOp.MAX, group=active[0])
+    return result.reshape(value.shape)
+
+
+def localize_rows(raw: dict, rows: dict) -> None:
+    """Connectivity read for ``rows`` (ascending zero-based global rows per dimension), in place: each one-based
+    global ID becomes the one-based position of its row among the rows read, 0 stays 0, and an ID outside them
+    (or the padding ID) becomes the padding row (count + 1), as ``partition_initial_state`` maps out-of-block IDs."""
+    from .partition import _DIMENSIONS, _RELATIONS
+
+    for name, (_, target) in _RELATIONS.items():
+        value = raw.get(name)
+        if not isinstance(value, torch.Tensor):
+            continue
+        ids = rows[_DIMENSIONS[target]]
+        position = torch.searchsorted(ids, (value.long() - 1).clamp_min(0))
+        found = position.clamp_max(max(ids.numel() - 1, 0))
+        inside = (value > 0) & (position < ids.numel()) & (ids[found] == value.long() - 1)
+        local = torch.where(inside, found + 1, ids.numel() + 1)
+        raw[name] = torch.where(value == 0, 0, local).to(value.dtype)

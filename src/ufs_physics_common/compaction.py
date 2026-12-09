@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Exact column compaction with a recoverable overflow (coupled GPU plan, direction D3).
+"""Exact column compaction with a recoverable overflow.
 
 A compacted region runs part of a scheme only on the columns that need it: a stable ``argsort``
 gathers them into a buffer of static capacity, the region runs there, and the results are copied
@@ -21,6 +21,7 @@ import math
 
 import torch
 from mpas_pytorch import _torch_compat as torch_compat
+from mpas_pytorch import devices
 
 LADDER = (1 / 16, 1 / 8, 1 / 4, 1 / 2, 1.0)
 MIN_COLUMNS = 512
@@ -51,8 +52,7 @@ def region_bit(name: str) -> int:
 def overflow_flag(device: torch.device | str) -> torch.Tensor:
     """The persistent int64 overflow flag of ``device`` (one bit per region)."""
     device = torch.device(device)
-    if device.type == "cuda" and device.index is None:
-        device = torch.device("cuda", torch.cuda.current_device())
+    device = devices.indexed(device)
     if device.type == "mps" and device.index is None:
         device = torch.device("mps", 0)
     flag = _flags.get(device)
@@ -61,28 +61,27 @@ def overflow_flag(device: torch.device | str) -> torch.Tensor:
     return flag
 
 
-def note_overflow(name: str, overflow: torch.Tensor) -> None:
-    """OR ``overflow`` (a bool scalar) into region ``name``'s bit of the device flag.
-
-    Inside a function transform (``torch.func`` jvp, vjp, grad, vmap) the flag is a captured
-    tensor that the transform may not mutate. The overflow condition has no derivative, so
-    its plain value (under vmap: any batch member) goes into the flag outside the
-    transform's interpreter stack, on the device, without a host read.
-    """
-    bit = 1 << region_bit(name)
-    if (
-        not torch.compiler.is_compiling()
-        and torch_compat.functorch_level() is not None
-    ):
+@torch.compiler.allow_in_graph
+def _record_overflow(flag: torch.Tensor, overflow: torch.Tensor, bit: int) -> torch.Tensor:
+    """Trace the device diagnostic in AOT with both tensor operands explicit."""
+    if torch_compat.functorch_level() is not None:
         while torch_compat.is_functorch_wrapped(overflow):
             overflow = torch_compat.functorch_unwrap(overflow)
         with torch_compat.temporarily_clear_interpreter_stack():
-            overflow_flag(overflow.device).bitwise_or_(
-                overflow.any().to(torch.int64) * bit
-            )
-        return
-    flag = overflow_flag(overflow.device)
-    flag.bitwise_or_(overflow.to(torch.int64) * bit)
+            flag.bitwise_or_(overflow.any().to(torch.int64) * bit)
+    else:
+        flag.bitwise_or_(overflow.to(torch.int64) * bit)
+    return flag
+
+
+def note_overflow(name: str, overflow: torch.Tensor) -> None:
+    """OR ``overflow`` into the persistent device flag without differentiating diagnostics.
+
+    Function transforms cannot mutate a captured tensor. The AOT-traced helper
+    receives the flag explicitly and records the unwrapped boolean outside the
+    transform stack. Under vmap, any overflowing member sets the region bit.
+    """
+    _record_overflow(overflow_flag(overflow.device), overflow, 1 << region_bit(name))
 
 
 def reset_overflow(device: torch.device | str) -> None:

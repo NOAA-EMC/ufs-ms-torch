@@ -15,10 +15,11 @@ Per call (``mp_tempo.F90:430-575``):
 * ``qv = q/(1-q)`` from specific humidity; with ``convert_dry_rho`` every
   hydrometeor mass/number ratio is divided by ``1-q``;
 * ``dz`` from the interface geopotential ``phii``;
-* every inner step: ``rho`` from ``prsl``, the current temperature and ``qv``
-  (TEMPO ``roverrv``/``rdry``); ``w = -omega/(rho*g)``; ``tempo_run``;
-  precipitation accumulated in m (``/1000``) with ``snow`` including ice and
-  ``prcp`` the sum of all four;
+* frozen dry-layer density from host interface mass and geometry (or entry EOS);
+  every inner step: ``w = -omega/(rho*g)``; ``tempo_run``;
+  precipitation accumulated in m (``/1000``) with disjoint rain, ice, snow and
+  graupel exports (upstream ``snow`` includes ice); ``prcp`` sums all four
+  exactly once;
 * ``sr`` from the last inner step, ``refl_10cm`` copied only when
   ``do_radar_ref``;
 * back to specific humidity / moist ratios (``/(1+qv)``) and tendencies
@@ -232,16 +233,19 @@ def mp_tempo_run(
     lane_compaction: Mapping[str, float] | None = None,
     max_sedimentation_fall_speed: float = torch_native.DEFAULT_MAX_SEDIMENTATION_FALL_SPEED,
     max_snow_sedimentation_fall_speed: float | None = None,
+    max_cloud_sedimentation_fall_speed: float = torch_native.DEFAULT_CLOUD_FALL_SPEED,
     return_tendencies: bool = True,
     sedimentation_substep_region: bool = False,
     parameter_scales: Mapping[str, torch.Tensor] | None = None,
     spechum_entry: torch.Tensor | None = None,
     tgrs_entry: torch.Tensor | None = None,
+    prsi: torch.Tensor | None = None,
 ) -> MpTempoResult:
     """Run ``mp_tempo_run`` for one ``[ncol, nlev]`` block (``phii`` is ``[ncol, nlev+1]``).
 
     ``spechum_entry`` fixes the pressure-mass basis of phase heat before convection.
     ``tgrs_entry`` anchors native vapor/liquid calorics at the same group entry.
+    ``prsi`` supplies frozen layer mass; otherwise use wrapper-entry EOS density.
     Without a host group, use this wrapper's entry humidity and temperature.
     ``dt_inner`` defaults to ``dtp`` (``GFS_typedefs``). Precipitation accumulators and
     ``refl_10cm`` default to the zero values the CCPP interstitial reset provides.
@@ -270,6 +274,7 @@ def mp_tempo_run(
         return _mp_tempo_run(
             spechum_entry=spechum_entry,
             tgrs_entry=tgrs_entry,
+            prsi=prsi,
             spechum=spechum, qc=qc, qr=qr, qi=qi, qs=qs, qg=qg, ni=ni, nr=nr, tgrs=tgrs, prsl=prsl,
             phii=phii, omega=omega, dtp=dtp, min_layer_depth=min_layer_depth, tables=tables,
             semi_sedi=semi_sedi, dt_inner=dt_inner, convert_dry_rho=convert_dry_rho,
@@ -277,6 +282,7 @@ def mp_tempo_run(
             snow=snow, refl_10cm=refl_10cm, itimestep=itimestep, ntrac=ntrac, tracer_index=tracer_index,
             max_sedimentation_fall_speed=max_sedimentation_fall_speed,
             max_snow_sedimentation_fall_speed=max_snow_sedimentation_fall_speed,
+            max_cloud_sedimentation_fall_speed=max_cloud_sedimentation_fall_speed,
             return_tendencies=return_tendencies,
             **({} if parameter_scales is None else {"parameter_scales": parameter_scales}),
         )
@@ -351,10 +357,12 @@ def _mp_tempo_run(
     tracer_index: Mapping[str, int],
     max_sedimentation_fall_speed: float,
     max_snow_sedimentation_fall_speed: float | None,
+    max_cloud_sedimentation_fall_speed: float,
     return_tendencies: bool,
     parameter_scales: Mapping[str, torch.Tensor] | None = None,
     spechum_entry: torch.Tensor | None = None,
     tgrs_entry: torch.Tensor | None = None,
+    prsi: torch.Tensor | None = None,
 ) -> MpTempoResult:
     if spechum.ndim != 2 or phii.shape != (spechum.shape[0], spechum.shape[1] + 1):
         raise ValueError("mp_tempo_run expects [ncol, nlev] fields and phii [ncol, nlev+1]")
@@ -364,6 +372,9 @@ def _mp_tempo_run(
     if tgrs_entry is not None and (tgrs_entry.shape != tgrs.shape
             or tgrs_entry.dtype != tgrs.dtype or tgrs_entry.device != tgrs.device):
         raise ValueError("mp_tempo_run entry temperature must match the column fields")
+    if prsi is not None and (prsi.shape != phii.shape or prsi.dtype != spechum.dtype
+                             or prsi.device != spechum.device):
+        raise ValueError("TEMPO interface pressure must match the column interfaces")
     ndt, dt = inner_timestep(dtp, dtp if dt_inner is None else dt_inner)
 
     accum = {
@@ -392,16 +403,22 @@ def _mp_tempo_run(
     dz = (phii[:, 1:] - phii[:, :-1]) / con_g
     roverrv = float(constants.ROVERRV)
     rdry = float(constants.RDRY)
+    if prsi is None:
+        dry_density = roverrv * prsl / (rdry * tgrs * (qv + roverrv))
+    else:
+        dry_density = (prsi[:, :-1] - prsi[:, 1:]) * (one - entry_specific) / (con_g * dz)
+    torch._assert_async((torch.isfinite(dry_density) & (dry_density > 0.)).all(), "invalid TEMPO dry density from interface mass")
     prepared_tables = torch_native.prepare_torch_tables(tables, spechum) if tables is not None else None
 
     temperature = tgrs
     overflow: torch.Tensor | None = None
+    precipitation_heat = _zeros_like_column(spechum)
     frozen_fraction = _zeros_like_column(spechum)
     refl_core: torch.Tensor | None = None
     for _ in range(ndt):
-        rho = roverrv * prsl / (rdry * temperature * (qv + roverrv))
-        w = -omega / (rho * con_g)
+        w = -omega / (dry_density * con_g)
         state = {"t": temperature, "p": prsl, "w": w, "dz": dz, "qv": qv,
+                 "dry_density": dry_density,
                  "terminal_heat_mass_scale": terminal_heat_mass_scale,
                  "phase_heat_reference_temperature": phase_heat_reference_temperature, **state_species}
         result = torch_native.run_tempo_native(
@@ -414,6 +431,7 @@ def _mp_tempo_run(
             max_sedimentation_fall_speed=float(max_sedimentation_fall_speed),
             max_snow_sedimentation_fall_speed=(None if max_snow_sedimentation_fall_speed is None
                                                else float(max_snow_sedimentation_fall_speed)),
+            max_cloud_sedimentation_fall_speed=float(max_cloud_sedimentation_fall_speed),
             # Effective radii are never read here and reflectivity only with do_radar_ref.
             radar_and_effective_radii=bool(do_radar_ref),
             **({} if parameter_scales is None else {"parameter_scales": parameter_scales}),
@@ -428,7 +446,7 @@ def _mp_tempo_run(
         graupel_p = diags["graupel_liquid_equiv_precip"].reshape(-1)
         rain_p = diags["rain_precip"].reshape(-1)
         accum["ice"] = accum["ice"] + torch.clamp_min(ice_p / 1000.0, 0.0)
-        accum["snow"] = accum["snow"] + (torch.clamp_min(ice_p, 0.0) + torch.clamp_min(snow_p, 0.0)) / 1000.0
+        accum["snow"] = accum["snow"] + torch.clamp_min(snow_p / 1000.0, 0.0)
         accum["graupel"] = accum["graupel"] + torch.clamp_min(graupel_p / 1000.0, 0.0)
         accum["rain"] = accum["rain"] + torch.clamp_min(rain_p / 1000.0, 0.0)
         accum["prcp"] = accum["prcp"] + (
@@ -441,6 +459,7 @@ def _mp_tempo_run(
         # Plain lookups, not dict.get: compile-reachable code keeps no .get calls (structural ratchet).
         refl_core = diags["refl10cm"] if "refl10cm" in diags else None
         step_diagnostics = result.workspace.diagnostics
+        precipitation_heat = precipitation_heat + step_diagnostics["precipitation_enthalpy"].reshape(-1)
         if torch_native.SEDIMENTATION_SUBSTEP_OVERFLOW in step_diagnostics:
             step_overflow = step_diagnostics[torch_native.SEDIMENTATION_SUBSTEP_OVERFLOW]
             overflow = step_overflow if overflow is None else overflow | step_overflow
@@ -464,6 +483,7 @@ def _mp_tempo_run(
     slot_of = {int(tracer_index[TENDENCY_SLOTS[name]]) - 1: name for name in TENDENCY_SLOTS}
     ten_q = torch.stack([tendencies[slot_of[k]] if k in slot_of else zero for k in range(ntrac)], dim=-1)
     diagnostics = {} if overflow is None else {torch_native.SEDIMENTATION_SUBSTEP_OVERFLOW: overflow}
+    diagnostics["precipitation_enthalpy"] = precipitation_heat
     return MpTempoResult(
         tendencies=tendencies if return_tendencies else {},
         ten_q=ten_q,

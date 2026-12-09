@@ -9,7 +9,7 @@ so no saved view can be invalidated by a later level update.
 from __future__ import annotations
 
 import torch
-from sa_sas_deep_convection_torch.samf_interstitials import evaporate_convective_rain
+from sa_sas_deep_convection_torch.samf_interstitials import evaporate_convective_rain, rain_transport_work
 
 
 def _divide(mask, numerator, denominator, other):
@@ -284,7 +284,7 @@ def evaporation(cnv, kb, ktcon, kmax, first, profiles, xmb, carry, rntot,
     width = profiles.shape[0]
     level = _levels(first, width)
     cond_rn = cnv & (level < ktcon) & (level > kb)
-    pwo, dp, qeso, tk, qk, entry_q, entry_t = (profiles[:, i] for i in range(7))
+    pwo, dp, qeso, tk, qk, entry_q, entry_t, phi, upper, lower, donor_t, upper_t = profiles.unbind(1)
     rain = (pwo * xmb * 0.001 * delt).masked_fill(~cond_rn, 0.0)
     window = (level < ktcon) & (level <= kmax)
     tk2 = tk * tk
@@ -295,6 +295,7 @@ def evaporation(cnv, kb, ktcon, kmax, first, profiles, xmb, carry, rntot,
     tem = 0.001 * factor
     t_cells, q_cells = [None] * width, [None] * width
     for offset in range(width - 1, -1, -1):
+        rain_in = rn
         rn = rn + rain[offset]
         cond = flg & window[offset]
         qcond_den = 1.0 + saturation_term[offset] / torch.where(cond, tk2[offset], 1.0)
@@ -313,10 +314,14 @@ def evaporation(cnv, kb, ktcon, kmax, first, profiles, xmb, carry, rntot,
         rn = torch.where(too_much, 0.0, torch.where(apply_evap, rn - tem1, rn))
         q_cells[offset], t_cells[offset], cooling = evaporate_convective_rain(qk[offset], tk[offset],
             qevap, entry_q[offset], entry_t[offset], apply_evap, cp, rd, rv)
+        fall_heat = rain_transport_work(1000.*rain_in, 1000.*rn, phi[offset], upper[offset],
+            lower[offset], factor[offset], cnv & (level[offset] <= kmax))/cp
+        t_cells[offset] = tk[offset]+(fall_heat-torch.where(apply_evap,cooling,0.))
         deltv = torch.where(apply_evap, -cooling / delt, 0.0)
         delq = torch.where(apply_evap, qevap / delt, 0.0)
         delqev = torch.where(apply_evap, delqev + tem[offset] * qevap, delqev)
         delqbar = delqbar + (delq * factor[offset]).masked_fill(~cond, 0.0)
         deltbar = deltbar + (deltv * factor[offset]).masked_fill(~cond, 0.0)
+        deltbar = deltbar + (fall_heat/delt)*torch.where(cnv & (level[offset] <= kmax), factor[offset], 0.)
     return (_stack(t_cells), _stack(q_cells),
             (rn, qcond, qevap, delqev, delq2, delqbar, deltbar, flg))

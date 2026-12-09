@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Xiaoxu Tian <ianicweather@gmail.com>
+Date: Wed, 9 Dec 2026 10:13:36 -0500
+Subject: [PATCH] Apply the physics heat as thermal power with the stage
+ equation of state
+
+The UFS host gives the dycore the heating of the physics step as thermal
+power per unit volume (ufs_thermal_energy_physics, W m-3), together with the
+indices of the water species (ufs_thermal_water_indices). At every
+Runge-Kutta stage, atm_compute_dyn_tend converts it to the rtheta forcing
+with the Exner function of that stage, from rtheta_base + rtheta_p, instead
+of a forcing fixed at the start of the step:
+
+  tend_rtheta_physics = P / (cp*(zz*rgas/p0*(rtheta_base+rtheta_p))**(rgas/(cp-rgas)))
+                          * ((cp-rgas)*(1+rv/rgas*qv) / C)
+
+where C is the heat capacity of the moist air with the condensate terms of
+the constant-kappa thermodynamics (zero coefficients). The array stays
+unallocated, and the dycore unchanged, in standalone MPAS.
+---
+ .../dynamics/mpas_atm_time_integration.F      | 38 +++++++++++++++++++
+ 1 file changed, 38 insertions(+)
+
+diff --git a/src/core_atmosphere/dynamics/mpas_atm_time_integration.F b/src/core_atmosphere/dynamics/mpas_atm_time_integration.F
+index 0601020..06dfc44 100644
+--- a/src/core_atmosphere/dynamics/mpas_atm_time_integration.F
++++ b/src/core_atmosphere/dynamics/mpas_atm_time_integration.F
+@@ -59,6 +59,9 @@ module atm_time_integration
+    real (kind=RKIND), dimension(:,:), pointer :: tend_ru_physics, tend_rtheta_physics, tend_rho_physics
+    
+    ! Used in compute_dyn_tend
++   ! Set by the UFS host each physics step; unallocated in standalone MPAS.
++   real (kind=RKIND), allocatable, dimension(:,:) :: ufs_thermal_energy_physics
++   integer :: ufs_thermal_water_indices(6) = 0
+    real (kind=RKIND), allocatable, dimension(:,:) :: qtot
+    real (kind=RKIND), allocatable, dimension(:,:) :: delsq_theta, delsq_w, delsq_divergence
+    real (kind=RKIND), allocatable, dimension(:,:) :: delsq_u
+@@ -4950,6 +4953,9 @@ module atm_time_integration
+ 
+       real (kind=RKIND), dimension(:,:), pointer :: theta_m_save
+ 
++      real (kind=RKIND), dimension(:,:), pointer :: thermal_rtheta_base, thermal_rtheta_p
++      integer :: thermal_cell, thermal_level, thermal_species, thermal_index
++      real (kind=RKIND) :: thermal_vapor, thermal_liquid, thermal_ice, thermal_capacity
+       real (kind=RKIND), dimension(:,:), pointer :: exner
+ 
+       real (kind=RKIND), dimension(:,:), pointer :: rr_save
+@@ -5122,6 +5128,38 @@ module atm_time_integration
+       call mpas_pool_get_array(mesh, 'cf1', cf1)
+       call mpas_pool_get_array(mesh, 'cf2', cf2)
+       call mpas_pool_get_array(mesh, 'cf3', cf3)
++      if (allocated(ufs_thermal_energy_physics)) then
++         if (ufs_thermal_water_indices(1) <= 0) &
++              call mpas_log_write('missing thermal vapor index', messageType=MPAS_LOG_CRIT)
++         call mpas_pool_get_array(diag, 'rtheta_base', thermal_rtheta_base)
++         call mpas_pool_get_array(diag, 'rtheta_p', thermal_rtheta_p)
++         do thermal_cell = cellSolveStart, cellSolveEnd
++            do thermal_level = 1, nVertLevels
++               thermal_vapor = scalars(ufs_thermal_water_indices(1),thermal_level,thermal_cell)
++               thermal_liquid = 0._RKIND
++               thermal_ice = 0._RKIND
++               do thermal_species = 2, 6
++                  thermal_index = ufs_thermal_water_indices(thermal_species)
++                  if (thermal_index <= 0) cycle
++                  if (thermal_species <= 3) then
++                     thermal_liquid = thermal_liquid + scalars(thermal_index,thermal_level,thermal_cell)
++                  else
++                     thermal_ice = thermal_ice + scalars(thermal_index,thermal_level,thermal_cell)
++                  endif
++               enddo
++               thermal_capacity = (cp-rgas)*(1._RKIND+rv/rgas*thermal_vapor) + &
++                    0._RKIND*thermal_liquid + 0._RKIND*thermal_ice
++               ! Cached Exner is fixed within a dynamics substep; use the actual stage EOS.
++               tend_rtheta_physics(thermal_level,thermal_cell) = &
++                    ufs_thermal_energy_physics(thermal_level,thermal_cell) / &
++                    (cp * (zz(thermal_level,thermal_cell) * (rgas/100000._RKIND) * &
++                     (thermal_rtheta_base(thermal_level,thermal_cell) + &
++                      thermal_rtheta_p(thermal_level,thermal_cell)))**(rgas/(cp-rgas))) * &
++                    ((cp-rgas)*(1._RKIND+rv/rgas*thermal_vapor)/thermal_capacity)
++            enddo
++         enddo
++      endif
++
+ 
+       call atm_compute_dyn_tend_work(nCells, nEdges, nVertices, nVertLevels, &
+          nCellsSolve, nEdgesSolve, vertexDegree, maxEdges, maxEdges2, num_scalars, moist_start, moist_end, &

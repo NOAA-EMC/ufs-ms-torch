@@ -70,8 +70,8 @@ url = "https://noaa-nws-global-pds.s3.amazonaws.com/fix/am/20220805/ozprdlos_201
 
 [[file]]
 path = "input.nml"
-bytes = 5345
-sha256 = "f33a77c7e6f18d21b5ca62285382dc2933895132c6e9198513303066b5d3b190"
+bytes = 5389
+sha256 = "00bdaa5d5219dd7b9fd190af86a0dd18639893ad6471ace2cc6bef1ea850372d"
 role = "input.nml"
 local = "x1.163842-2024052100/input.nml"
 

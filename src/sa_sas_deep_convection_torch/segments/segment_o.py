@@ -133,6 +133,8 @@ def run(state: SaSasDeepConvectionState) -> SaSasDeepConvectionState:
         state.require("c1"),
         bool(state.config.get("progsigma", False)),
         int(state.config.get("ncloud", 0)),
+        state.require("native_environment_heat"),
+        state.require("native_plume_heat"),
     )
     return state.with_updates(
         {
@@ -194,6 +196,10 @@ def _asqec_environment_updraft_block(
     c1: torch.Tensor,
     progsigma: bool,
     ncloud: int,
+    native_environment_heat: torch.Tensor,
+    native_plume_heat: torch.Tensor,
+    *,
+    heat_microblock: int = 0,
 ) -> tuple[torch.Tensor, ...]:
     KM = q1.shape[1]
     dxcrtas = 500.0e3 if progsigma else 8.0e3
@@ -210,7 +216,7 @@ def _asqec_environment_updraft_block(
     qo = torch.where(above_top, q1, qo)
     to = torch.where(above_top, t1, to)
     qo_candidate = torch.maximum(dellaq * mbdt[:, None] + q1, torch.full_like(qo, 1.0e-10))
-    dellat = (dellah - hvap * dellaq) / cp
+    dellat = (dellah - hvap * dellaq + native_environment_heat + native_plume_heat) / cp
     to_candidate = dellat * mbdt[:, None] + t1
     qo = torch.where(in_cloud, qo_candidate, qo)
     to = torch.where(in_cloud, to_candidate, to)

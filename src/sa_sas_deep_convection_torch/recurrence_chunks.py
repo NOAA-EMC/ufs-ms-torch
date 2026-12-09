@@ -7,7 +7,7 @@ from __future__ import annotations
 import torch
 from sa_sas_deep_convection_torch.constants import FV, GRAV
 from sa_sas_deep_convection_torch.ops import sqrt_zero_grad
-from sa_sas_deep_convection_torch.samf_interstitials import evaporate_convective_rain
+from sa_sas_deep_convection_torch.samf_interstitials import evaporate_convective_rain, rain_transport_work
 from ufs_physics_common.ordered_sum import masked_sum
 
 
@@ -548,7 +548,7 @@ def rain_total(active, kmax, ktcon, kb, jmin, first, profile_rows, edto, xmb, de
 
 
 def evaporation(active, kmax, ktcon, kb, jmin, first, profile_rows, carry, rntot, edto, xmb, delt, evef, el2orc, grav, cp, rd, rv):
-    del_, q1, t1, q_sat, pwo, pwdo, entry_q, entry_t = profile_rows.unbind(1)
+    del_, q1, t1, q_sat, pwo, pwdo, entry_q, entry_t, phi, upper, lower, donor_t, upper_t = profile_rows.unbind(1)
     rn, qevap, delqev, delq2, qcond, delqbar, deltbar, flg = carry
     width = q1.shape[0]
     level = _levels(first, width)
@@ -565,6 +565,7 @@ def evaporation(active, kmax, ktcon, kb, jmin, first, profile_rows, carry, rntot
     cap_scale = 1000.0 * tem
     qvalues, tvalues = [None] * width, [None] * width
     for offset in range(width - 1, -1, -1):
+        rain_in = rn
         qevap = torch.where(in_domain[offset], 0.0, qevap)
         rn = torch.where(active_rain[offset], rn + rain[offset], rn)
         evap_layer = flg & below_top[offset]
@@ -583,9 +584,13 @@ def evaporation(active, kmax, ktcon, kb, jmin, first, profile_rows, carry, rntot
             qevap, entry_q[offset], entry_t[offset], apply_evap, cp, rd, rv)
         removed = 0.001 * qevap * tem1[offset]
         rn = torch.where(apply_evap, rn - removed, rn)
+        fall_heat = rain_transport_work(1000.*rain_in, 1000.*rn, phi[offset], upper[offset],
+            lower[offset], tem1[offset], active & in_domain[offset])/cp
+        tvalues[offset] = t1[offset]+(fall_heat-torch.where(apply_evap,cooling,0.))
         deltv = torch.where(apply_evap, -cooling / delt, 0.0)
         delq = torch.where(apply_evap, qevap / delt, 0.0)
         delqev = torch.where(apply_evap, delqev + removed, delqev)
         delqbar = torch.where(evap_layer, delqbar + delq * tem1[offset], delqbar)
         deltbar = torch.where(evap_layer, deltbar + deltv * tem1[offset], deltbar)
+        deltbar = deltbar + (fall_heat/delt)*torch.where(active & in_domain[offset], tem1[offset], 0.)
     return (_stack_levels(qvalues), _stack_levels(tvalues)), (rn, qevap, delqev, delq2, qcond, delqbar, deltbar, flg)

@@ -22,8 +22,9 @@ Measured with captured coupled inputs:
 * MPS FP32 powers use native ATen too. Its scalar square/cube differ from multiplication
   chains, including in reciprocal-square-root backward. Native ``rsqrt`` also differs
   from Inductor's Metal intrinsic. Native MPS sums retain eager's accumulation order.
-  Native MPS ``log1p`` preserves its dedicated evaluation; generic codegen evaluates
-  ``log(1 + x)``, changing cloud cover on the independent late-state packet.
+  Native MPS ``log1p`` and ``expm1`` preserve their dedicated evaluation; generic codegen uses
+  ``log(1 + x)`` and ``exp(x) - 1``, losing small cloud-cover and radiative source terms.
+  Native MPS ``log10`` also preserves the eager rounding of graupel number moments.
 * Torch2.8's MPS ``any`` codegen can corrupt a fused strided producer by nesting independent
   reduction-index loops. A fused Boolean consumer can also receive a string dtype.
   Native ATen MPS ``any`` avoids both defects without changing the assertion or moving data to CPU.
@@ -36,6 +37,11 @@ Measured with captured coupled inputs:
   Static-shape regions can then retain useful fusion without a global four-node cap.
   Scalar backward addition chains can already exceed this limit before scheduling. Realize
   their existing operands before combining more than 30 distinct reads; addition order stays fixed.
+  Pointwise concatenation can inline an equally large read set before scheduling. Use the original
+  materialized concat lowering when its union exceeds 29 reads, reserving output and assertion buffers.
+  Scheduling then bounds each kernel.
+  Torch2.15 also copies CPU constants anew for each MPS read, after dependency accounting.
+  Reuse each graph's immutable device constant; repeated reads must bind the same buffer.
 * Torch 2.8's ``pointless_convert`` removes CPU FP64 -> FP32 -> FP64 chains,
   losing the required intermediate rounding between mixed-precision powers.
   TEMPO's sedimentation snow moment differed at 2128 values. Keep that rounding.
@@ -56,11 +62,16 @@ Measured with captured coupled inputs:
 * Inductor decomposes ``aten._assert_async`` to nothing (torch 2.8 ``_inductor/decomposition.py``),
   and AOT tracing drops the one-argument form as dead code, so every finiteness, error-flag and
   bound check inside a compiled region is off: a NaN raises in eager but not in compiled code.
-  The coupled interval driver checks the cycle state's finiteness outside compiled code instead
-  (``cycle.run_coupled_interval``). Torch 2.15 lowers ``_assert_async.msg`` to a device assertion
-  and realizes its predicate: at 60 km (FP32, CUDA step graphs) the predicates added
-  20,600 reductions and 302 ms to the 10-step graph period. The policy keeps
-  torch 2.8's decomposition (``_policy_decompositions``), so the contract above holds on both.
+  By default the policy removes assertions, as on Torch 2.8. On Torch 2.15 those predicates otherwise
+  add device reductions and realization costs (at 60 km, FP32, CUDA step graphs: 20,600 reductions and
+  302 ms in the 10-step graph period). ``set_compiled_asserts(True)`` retains native side-effecting
+  assertion calls and enters the cache key. Forecast execution selects this policy and restores the
+  caller's setting afterward. The coupled interval driver checks the cycle state's finiteness outside
+  compiled code instead (``cycle.run_coupled_interval``).
+* Torch 2.15 hashes the complete supplied decomposition table in ``get_decomp_fn``.
+  Its native operator handles cannot pickle, so otherwise reusable FX graphs bypass the cache.
+  Capture the assertion/native-tanh choices in a serializable provider that rebuilds the same
+  table. Its captured policy key and choices also apply to lazy backward compilation.
 * Torch 2.15 lowers a one-dimension right pad on a non-CPU device as ``cat([x, fill])``
   (``lowering._pad_as_cat``). When ``x`` has another consumer the cat becomes a ``ConcatKernel``: ``x``
   is stored, then copied, and a separate kernel fills the pad. The 60 km dycore's level pads went
@@ -128,6 +139,7 @@ _log = logging.getLogger(__name__)
 
 _installed = False
 _pointwise_factory_installed = False
+_compiled_asserts = False
 # Graphs one compiled region may hold, scoped to its calls (the process-wide limit stays 8). The
 # compaction capacity ladders give a region a static variant per rung: TEMPO's sedimentation tiers up
 # to 24 per shape (48 with column chunks), convection 5 or 10, the shortwave daylit buffer up to 6.
@@ -216,7 +228,7 @@ class _PolicyKey(CustomGraphPass):
         return None
 
     def uuid(self) -> str:
-        return POLICY_KEY
+        return POLICY_KEY + ("+asserts" if _compiled_asserts else "")
 
 
 def _exact_div_prim(a, b):
@@ -225,6 +237,19 @@ def _exact_div_prim(a, b):
     if all(lowering.is_boolean_type(x) or lowering.is_integer_type(x) for x in (a, b)):
         return lowering.truncdiv(a, b)
     return lowering.make_pointwise(lambda *args: lowering.ops.truediv(*args))(a, b)
+
+
+def _typed_mps_integer_constants() -> None:
+    """Keep int64 constants wide before Metal shifts, not only at the final store."""
+    from torch._inductor.codegen.mps import MetalOverrides
+
+    original = MetalOverrides.constant
+
+    def constant(value, dtype):
+        code = original(value, dtype)
+        return f"static_cast<long>({code})" if dtype == torch.int64 else code
+
+    MetalOverrides.constant = staticmethod(constant)
 
 
 def _make_exact_pow(original):
@@ -327,6 +352,21 @@ def _make_mps_any(original, aten_op):
         return original(x, dim, keepdim)
 
     return exact_any
+
+
+def _make_mps_integer_extreme(original, aten_op):
+    """Keep native int64 extrema: Metal's partial-SIMD reduction can return zero."""
+    from torch._inductor import lowering
+
+    native = lowering.fallback_handler(aten_op, add_to_fallback_set=False)
+
+    def exact(x, axis=None, keepdims=False, *, dtype=None):
+        if x.get_device().type == "mps" and x.get_dtype() == torch.int64:
+            axes = [] if axis is None else [axis] if isinstance(axis, int) else list(axis)
+            return native(x, axes, keepdims)
+        return original(x, axis, keepdims, dtype=dtype)
+
+    return exact
 
 
 def _keep_mps_mask_types() -> None:
@@ -450,48 +490,50 @@ def _no_cpu_outer_loop_fusion() -> None:
     cpp.CppScheduling.can_fuse_vertical_outer_loop = lambda self, node1, node2: False
 
 
-def _preserve_scheduling_dependencies() -> None:
-    """Keep Torch 2.8 CPU loop reshaping from discarding mutation-order edges.
+def _mps_symbolic_slots(*nodes) -> int:
+    """Bound from above the ``constant long&`` slots a Metal kernel binds for symbolic sizes; 0 for static shapes.
 
-    recompute_size_and_body rebuilds tensor reads from the loop body, unlike
-    refresh_dependencies, which retains StarDep/WeakDep. The actual deep-convection
-    backward lost 15 allocation edges and wrote an unallocated buffer. Retain those
-    manual edges while allowing the reshaped tensor reads and writes to change.
-    """
-    from torch._inductor import scheduler
-    from torch._inductor.dependencies import StarDep, WeakDep
-    from torch.utils._ordered_set import OrderedSet
+    A dynamic kernel binds each symbolic stride or offset (``ks0``) and each symbolic iteration length
+    (``xnumel``) beside its buffers. The radiation band regions mark the column dimension dynamic: one fused
+    kernel bound 6 outputs, 23 inputs, ``ks0`` and ``xnumel``, which the buffer count did not see."""
+    import sympy
+    from torch._inductor.dependencies import MemoryDep
 
-    original = scheduler.SchedulerNode.recompute_size_and_body
-
-    @functools.wraps(original)
-    def recompute(self, *args, **kwargs):
-        manual = OrderedSet(dep for dep in self.read_writes.reads if isinstance(dep, (StarDep, WeakDep)))
-        result = original(self, *args, **kwargs)
-        if manual - self.read_writes.reads:
-            self.set_read_writes(self.read_writes.with_read(manual))
-        return result
-
-    scheduler.SchedulerNode.recompute_size_and_body = recompute
+    symbolic = set()
+    for node in nodes:
+        for dep in (*node.read_writes.reads, *node.read_writes.writes):
+            if isinstance(dep, MemoryDep):
+                ones = dict.fromkeys(dep.var_names, 1)
+                symbolic.update(term.subs(ones) for term in sympy.Add.make_args(sympy.expand(dep.index)))
+                symbolic.update(dep.size)
+        symbolic.update(node.group[1])
+    return sum(1 for expr in symbolic if getattr(expr, "free_symbols", None))
 
 
 def _make_mps_bounded_fusion(original):
-    """Conservatively bound static Metal buffer arguments before nodes fuse."""
+    """Conservatively bound Metal kernel arguments (buffers and symbolic sizes) before nodes fuse."""
     @functools.wraps(original)
     def can_fuse(self, node1, node2, *args, **kwargs):  # torch 2.15 adds can_reorder, check_cycle, ...
         device = node1.get_device()
         if device is not None and device.type == "mps":
             writes = set(node1.get_buffer_names()) | set(node2.get_buffer_names())
             reads = {dep.name for node in (node1, node2) for dep in node.read_writes.reads}
-            if len(reads - writes) + len(writes) > 31:
+            # Indexed Metal kernels also bind one error buffer outside scheduler dependencies.
+            if len(reads - writes) + len(writes) + _mps_symbolic_slots(node1, node2) > 30:
                 return False
         return original(self, node1, node2, *args, **kwargs)
 
     return can_fuse
 
 
+# GPU devices whose Inductor kernels are Triton: the fusion, tiling and table rules measured on CUDA apply to Intel
+# XPU too. Without them the Intel Triton backend failed to compile a TEMPO reduction fused with its rates and a
+# 2-D overflow-grid tile at 60 and 24 km ("PassManager::run failed").
+_GPU_TRITON = ("cuda", "xpu")
+
+
 def _make_cuda_reduction_fusion(original):
-    """On CUDA, keep pointwise work over a reduction's whole (rows x reduced) range out of the reduction's kernel.
+    """On CUDA and XPU, keep pointwise work over a reduction's whole (rows x reduced) range out of the reduction's kernel.
 
     Inductor fuses such nodes into the reduction loop when the sizes match, so a long pointwise computation that
     only shares the iteration space runs inside a per-row reduction kernel: TEMPO's microphysics rates beside the
@@ -502,7 +544,7 @@ def _make_cuda_reduction_fusion(original):
     @functools.wraps(original)
     def can_fuse(self, node1, node2, *args, **kwargs):  # torch 2.15 adds can_reorder, check_cycle, ...
         device = node1.get_device()
-        if device is not None and device.type == "cuda" and node1.is_reduction() != node2.is_reduction():
+        if device is not None and device.type in _GPU_TRITON and node1.is_reduction() != node2.is_reduction():
             reduction, pointwise = (node1, node2) if node1.is_reduction() else (node2, node1)
             groups = getattr(reduction, "group", None), getattr(pointwise, "group", None)
             if all(isinstance(group, tuple) and len(group) == 2 and len(group[1]) == 2 for group in groups):
@@ -522,7 +564,8 @@ def _make_mps_bounded_add(original):
 
         if isinstance(a, TensorBox) and isinstance(b, TensorBox) and a.get_device().type == "mps":
             reads = (set(a.get_read_names()), set(b.get_read_names()))
-            if len(reads[0] | reads[1]) > 30:
+            # The output and an error buffer take two of Metal's 31 slots, as in pointwise_cat.
+            if len(reads[0] | reads[1]) > 29:
                 for value, names in zip((a, b), reads, strict=True):
                     if len(names) > 1:
                         value.realize()
@@ -531,14 +574,69 @@ def _make_mps_bounded_add(original):
     return add
 
 
-def _bound_mps_fusion() -> None:
-    from torch._inductor import lowering, scheduler
+def _make_mps_constant_names(original):
+    """Copy a graph's immutable CPU constant to MPS once, not once per band read."""
+    @functools.wraps(original)
+    def constant_name(self, name, device_override):
+        if device_override is None or device_override.type != "mps":
+            return original(self, name, device_override)
+        device = torch.device("mps", device_override.index or 0)
+        cache = self.__dict__.setdefault("_ufs_mps_constant_names", {})
+        key = name, device
+        if key not in cache:
+            cache[key] = original(self, name, device)
+        return cache[key]
 
-    scheduler.Scheduler.can_fuse = _make_cuda_reduction_fusion(
-        _make_mps_bounded_fusion(scheduler.Scheduler.can_fuse))
+    return constant_name
+
+
+def _make_mps_bounded_pointwise_cat(original):
+    """Keep an inlined level assembly within Metal's buffer argument table."""
+    @functools.wraps(original)
+    def pointwise_cat(inputs, dim=0):
+        if inputs and inputs[0].get_device().type == "mps":
+            reads = set().union(*(value.get_read_names() for value in inputs))
+            if len(reads) > 29:
+                from torch._inductor.ir import ConcatKernel, TensorBox
+
+                return TensorBox(ConcatKernel.create(inputs, dim))
+        return original(inputs, dim)
+
+    return pointwise_cat
+
+
+def _per_kernel_metal_headers() -> None:
+    """Give each Metal kernel its own header set.
+
+    Torch 2.15 declares ``MetalKernel.headers`` on the class, and kernels add to it in place. After the first
+    bounds-checked (indexed) load of a process, every later kernel included ``error.h`` and bound an unused
+    ``error_buf``; a kernel at Metal's 31 slots then failed to compile, but only after an earlier check had
+    compiled an indexed load (for example the radiation band regions and the PBL recurrence)."""
+    from torch._inductor.codegen.mps import MetalKernel
+    from torch.utils._ordered_set import OrderedSet
+
+    original = MetalKernel.__init__
+
+    @functools.wraps(original)
+    def __init__(self, *args, **kwargs):
+        original(self, *args, **kwargs)
+        self.headers = OrderedSet(["utils"])
+
+    MetalKernel.__init__ = __init__
+
+
+def _bound_mps_fusion() -> None:
+    from torch._inductor import graph, lowering, scheduler
+
+    _per_kernel_metal_headers()
+
+    graph.GraphLowering.constant_name = _make_mps_constant_names(graph.GraphLowering.constant_name)
+    scheduler.Scheduler.can_fuse = _make_mps_bounded_fusion(scheduler.Scheduler.can_fuse)
+    lowering.pointwise_cat = _make_mps_bounded_pointwise_cat(lowering.pointwise_cat)
     lowering.add = _make_mps_bounded_add(lowering.add)
     for op in (torch.ops.aten.add.Tensor, torch.ops.aten.add.Scalar):
         lowering.lowerings[op] = _make_mps_bounded_add(lowering.lowerings[op])
+    scheduler.Scheduler.can_fuse = _make_cuda_reduction_fusion(scheduler.Scheduler.can_fuse)
 
 
 def _make_cpu_clamp(original, bound_wins, aten_op):
@@ -774,36 +872,212 @@ def _route_backward_persistent_reductions() -> None:
     triton.TritonScheduling.define_kernel = define_kernel
 
 
+# Largest inlined expression tree (op calls, without CSE) a lowered Pointwise keeps before it is realized.
+_INLINE_TREE_LIMIT = 2000
+
+
+class _InlineTreeCounter:
+    """Ops handler that counts every op call of a traced ``inner_fn`` (no CSE) and forwards it."""
+
+    def __init__(self, parent):
+        self._parent, self.count = parent, 0
+
+    def __getattr__(self, name):
+        method = getattr(self._parent, name)
+
+        def counted(*args, **kwargs):
+            self.count += 1
+            return method(*args, **kwargs)
+
+        return counted
+
+
+def _realize_deep_inline_trees() -> None:
+    """Count a Pointwise's inlined expression tree as large above ``_INLINE_TREE_LIMIT`` op calls, so it is realized.
+
+    Inductor inlines an unrealized Pointwise into each consumer and traces the whole inlined tree again whenever it
+    asks for reads, reduction splits, fusion or code. Its size guard (``has_large_inner_fn``; ``run_node`` realizes a
+    lowered Pointwise above 100 ops) counts ops with CSE, so a chain that loads its previous value more than once
+    (``x = where(m, g(x), x)`` in an unrolled loop) stays inlined while each trace grows exponentially with the chain.
+    In the 60 km Noah-MP finish region (14,483 nodes) one rank's compile ran for over 40 min in ``reduce_any``'s
+    reduction-split trace while the other ranks waited in the halo exchange. Here the guard also counts every op call
+    (no CSE). Each node is checked when it is lowered, so every inlined tree stays at or below the limit and a count
+    costs at most (loads x limit). A realized node is stored and loaded in its own dtype and Triton contracts no
+    multiply-adds (``_no_fp_fusion``), so the arithmetic is unchanged; only the kernel split is.
+    """
+    from unittest.mock import patch
+
+    from torch._inductor import ir
+    from torch._inductor.virtualized import V
+
+    original = ir.Pointwise.has_large_inner_fn
+
+    @functools.wraps(original)
+    def has_large_inner_fn(self, threshold=None):
+        if original(self, threshold):
+            return True
+        tree = self.__dict__.get("_policy_inline_tree")
+        if tree is None:
+            counter = _InlineTreeCounter(V.MockHandler())
+            with V.set_ops_handler(counter), patch.object(ir.FlexibleLayout, "allow_indexing", True):
+                self.inner_fn(*self.inner_fn_args())
+            tree = self.__dict__["_policy_inline_tree"] = counter.count
+        return tree > _INLINE_TREE_LIMIT
+
+    ir.Pointwise.has_large_inner_fn = has_large_inner_fn
+
+
+def _nearest_reduction_ranges() -> None:
+    """Find the reduction inputs' nearest reductions once per buffer, with Inductor's result.
+
+    For a reduction to one value, Inductor's ``extract_input_node_reduction_ranges`` walks the input's ancestor buffers
+    level by level until a level holds reductions; it returns their (size, reduction size) when all agree, else
+    (None, None). Its seen-set lasts one level and ``get_reads`` traces each buffer's body again on every visit, so
+    one walk costs about (graph depth x width) traces. In the 60 km Noah-MP finish region (14,484 nodes) one rank's
+    compile did not finish in 40 min on XPU (also with ``_realize_deep_inline_trees``). The level that first holds a
+    reduction is the shortest-path distance to the nearest reductions, so this computes each buffer's distance and
+    nearest specs once per graph and keeps the original for the inputs it answers without a walk.
+    """
+    import weakref
+
+    from torch._inductor import dependencies, ir
+    from torch._inductor.virtualized import V
+    from torch.utils._ordered_set import OrderedSet
+
+    original = dependencies.extract_input_node_reduction_ranges
+    memos: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+    unreachable = (float("inf"), ())
+
+    def read_names(reads):
+        return OrderedSet(read.name for read in reads if isinstance(read, dependencies.MemoryDep))
+
+    def nearest(name, memo):
+        """(distance to the nearest reductions, their distinct (size, reduction size)) of buffer ``name``."""
+        stack, active = [name], set()
+        while stack:
+            current = stack[-1]
+            if current in memo:
+                stack.pop()
+                continue
+            buffer = V.graph.try_get_buffer(current)
+            op = None if buffer is None else buffer.get_defining_op()
+            if op is None or isinstance(op, ir.ExternKernel):
+                memo[current] = unreachable
+            elif isinstance(op, ir.ComputedBuffer) and len(op.get_reduction_size()) > 0:
+                memo[current] = (0, ((tuple(op.get_size()), tuple(op.get_reduction_size())),))
+            else:
+                children = memo.setdefault(("reads", current), tuple(read_names(op.get_reads())))
+                pending = [child for child in children if child not in memo and child not in active]
+                if pending:
+                    active.add(current)
+                    stack.extend(pending)
+                    continue
+                found = [memo[child] for child in children if child in memo]
+                distance = min((d for d, _ in found), default=float("inf"))
+                specs = []
+                for d, child_specs in found:
+                    specs += [spec for spec in child_specs if d == distance and spec not in specs]
+                memo[current] = (distance + 1, tuple(specs)) if specs else unreachable
+            active.discard(current)
+            stack.pop()
+        return memo[name]
+
+    @functools.wraps(original)
+    def extract_input_node_reduction_ranges(input_node):
+        from unittest.mock import patch
+
+        walked = []
+
+        def probe():  # the original reaches its walk: stop it there, with no reads
+            walked.append(True)
+            return OrderedSet()
+
+        with patch.object(input_node, "get_reads", probe):
+            head = original(input_node)
+        if not walked:  # realized input, or no loop body: the original's own answer
+            return head
+        memo = memos.setdefault(V.graph, {})
+        found = [nearest(name, memo) for name in read_names(input_node.get_reads())]
+        distance = min((d for d, _ in found), default=float("inf"))
+        specs = []
+        for d, level_specs in found:
+            specs += [spec for spec in level_specs if d == distance and spec not in specs]
+        if len(specs) != 1:
+            return (None, None)
+        return ([*specs[0][0]], [*specs[0][1]])
+
+    dependencies.extract_input_node_reduction_ranges = extract_input_node_reduction_ranges
+    ir.extract_input_node_reduction_ranges = extract_input_node_reduction_ranges
+
+
+_ASSERT_OPS = (torch.ops.aten._assert_async.msg, torch.ops.aten._functional_assert_async.msg)
+_ASSERT_DEFAULT_MESSAGE = "Expected Tensor with single nonzero value, but got zero"
+
+
+def _keep_device_asserts() -> None:
+    """Keep native device assertions as side-effecting ATen calls."""
+    from torch._inductor import ir, lowering
+
+    lowering.make_fallback(torch.ops.aten._assert_async.msg, override_decomp=True)
+    original = ir.FallbackKernel.has_side_effects
+
+    def has_side_effects(self):
+        return getattr(self, "op_overload", None) is torch.ops.aten._assert_async.msg or original(self)
+
+    ir.FallbackKernel.has_side_effects = has_side_effects
+
+
+def set_compiled_asserts(enabled: bool) -> bool:
+    """Select assertion retention before compilation; return the previous policy."""
+    global _compiled_asserts
+    if type(enabled) is not bool:
+        raise TypeError("compiled asserts switch requires a bool")
+    previous, _compiled_asserts = _compiled_asserts, enabled
+    return previous
+
+
 def _no_assertion(tensor, msg):
-    """Torch 2.8's Inductor decomposition of ``_assert_async.msg``: compiled regions assert nothing."""
+    """Default compiled policy omits assertions; forecast execution explicitly retains them."""
     return None
 
 
-def _register_no_assertions() -> None:
-    """Compiled regions assert nothing, as torch 2.8 decomposed them (module docstring). The decomposition is
-    registered in Inductor's own tables, so regions keep Inductor's default table (``select_decomp_table``): a table
-    passed to ``compile_fx`` enters every FX-graph cache key, and Inductor's decompositions do not pickle, so every
-    graph bypassed the cache (torch 2.15: 1494 of 1737 graphs at 60 km, a warm restart recompiled them all)."""
-    from torch._inductor import decomposition
+@dataclasses.dataclass(frozen=True)
+class _DecompositionPolicy:
+    """Capture the table's choices without serializing its native operator handles."""
 
-    aten = torch.ops.aten
-    for table in (decomposition.decompositions, decomposition.fast_random_decomps()):  # the latter is cached
-        table[aten._assert_async.msg] = _no_assertion
-        table[aten._functional_assert_async.msg] = _no_assertion
+    assertions: bool
+    cpu_tanh_backward: bool
+    policy_key: str = POLICY_KEY
+
+    def __call__(self) -> dict:
+        from torch._inductor.decomposition import select_decomp_table
+
+        table = {**select_decomp_table(), **({op: _no_assertion for op in _ASSERT_OPS} if not self.assertions else {})}
+        excluded = set(_ASSERT_OPS) if self.assertions else set()
+        if self.cpu_tanh_backward:
+            # Keep the native FP32 tail and the wheel's FP64 FMA behavior.
+            excluded.add(torch.ops.aten.tanh_backward.default)
+        return {op: fn for op, fn in table.items() if op not in excluded} if excluded else table
 
 
-def _policy_decompositions(example_inputs=()) -> dict | None:
-    """None (Inductor's default table, with the policy's registrations) unless a CPU floating input needs ATen's
-    tanh backward kept; that table bypasses the FX-graph cache, which CPU graphs only pay."""
-    if not any(isinstance(x, torch.Tensor) and x.device.type == "cpu" and x.dtype in (torch.float32, torch.float64)
-               for x in example_inputs):
-        return None
-    from torch._inductor.decomposition import select_decomp_table
+def _policy_decompositions(example_inputs=()) -> _DecompositionPolicy:
+    return _DecompositionPolicy(_compiled_asserts,
+        any(isinstance(x, torch.Tensor) and x.device.type == "cpu" and x.dtype in (torch.float32, torch.float64)
+            for x in example_inputs))
 
-    # ATen's FP32 tail rounds differently from its decomposed (1 - y*y), and the GCC-built
-    # linux-aarch64 wheel's FP64 kernel contracts it into fma(-y, y, 1) (torch 2.8.0).
-    excluded = torch.ops.aten.tanh_backward.default
-    return {op: fn for op, fn in select_decomp_table().items() if op is not excluded}
+
+def _assert_messages(gm: torch.fx.GraphModule) -> int:
+    """Give one-argument assertions eager's message so AOT retains their side effect."""
+    if not _compiled_asserts:
+        return 0
+    count = 0
+    for node in gm.graph.nodes:
+        if node.op == "call_function" and node.target is torch_compat.assert_async and len(node.args) == 1:
+            node.args = (*node.args, _ASSERT_DEFAULT_MESSAGE)
+            count += 1
+    if count:
+        gm.recompile()
+    return count
 
 
 _DRIVER_OOM_MESSAGES = ("Triton Error [CUDA]: out of memory", "CUDA driver error: out of memory")
@@ -846,6 +1120,30 @@ def _reclaim_driver_autotune_oom(original):
                 return original(self, *args, **kwargs)
 
     return bench
+
+
+def _drop_unloadable_xpu_candidates(original):
+    """Drop an XPU candidate config whose binary the Level Zero driver does not load, as Torch does under Triton's launcher.
+
+    For a binary the driver rejects, Triton's own XPU launcher raises IntelGPUError, which ``_make_launcher`` counts
+    as a failed candidate; the static XPU launcher raises a plain RuntimeError ("L0 runtime error: ..."), which ended
+    the whole compile. Measured on Aurora (torch 2.15 XPU): one candidate (XBLOCK 32, 2 warps) of an FP64 persistent
+    reduction in the convection region fails with ZE_RESULT_ERROR_INVALID_KERNEL_NAME under both launchers; its
+    XBLOCK 1 and 8 candidates load. The other candidates are unchanged, and when none loads Torch raises as before.
+    """
+    @functools.wraps(original)
+    def make_launcher(self, compile_result):
+        try:
+            return original(self, compile_result)
+        except RuntimeError as error:
+            if self.device_props.type != "xpu" or not str(error).startswith("L0 runtime error"):
+                raise
+            _log.warning("XPU driver did not load candidate %s of %s: %s; candidate dropped",
+                         getattr(compile_result, "config", "unknown"),
+                         self.inductor_meta.get("kernel_name", "unknown"), error)
+            return None, error
+
+    return make_launcher
 
 
 def _benchmark_spilling_pointwise(original):
@@ -898,7 +1196,7 @@ def _overflow_pointwise(original):
         meta = {} if inductor_meta is None else inductor_meta
         if (return_configs or len(size_hints) != 2 or meta.get("grid_type") != "Grid2DWithYZOverflow"
                 or not 65535 < size_hints.get("y", 0) <= 65535**2
-                or getattr(triton_meta.get("device"), "type", None) != "cuda"):
+                or getattr(triton_meta.get("device"), "type", None) not in _GPU_TRITON):
             return original(size_hints, triton_meta, tile_hint, filename, min_elem_per_thread, inductor_meta,
                             return_configs=return_configs)
         configs = original({**size_hints, "y": 65535}, triton_meta, tile_hint, filename, min_elem_per_thread,
@@ -931,8 +1229,8 @@ def _policy_worker_compile_triton(load_kernel, extra_env, extra_config):
 def install_exact_numerics() -> None:
     """Make Inductor keep eager's arithmetic for the measured cases; idempotent.
 
-    The patches replace Inductor bodies of the supported torch release, so any other release raises
-    ``RuntimeError`` (``torch_compat.require_supported_torch``)."""
+    The shared release is 2.15.0. Replacements of 2.8-only bodies do not run.
+    Unknown releases are rejected."""
     torch_compat.require_supported_torch()
     global _installed
     if _installed:
@@ -957,10 +1255,11 @@ def install_exact_numerics() -> None:
         for op in (aten_op, getattr(torch.ops.prims, name).default):
             lowering.register_lowering([op])(
                 _make_float32_unary(lowering.lowerings[op], aten_op, device_type="cpu"))
-    aten_log1p = torch.ops.aten.log1p.default
-    for op in (aten_log1p, torch.ops.prims.log1p.default):
-        lowering.register_lowering([op])(
-            _make_float32_unary(lowering.lowerings[op], aten_log1p, device_type="mps"))
+    for name in ("log10", "log1p", "expm1"):
+        aten_op = getattr(torch.ops.aten, name).default
+        for op in (aten_op, getattr(torch.ops.prims, name).default):
+            lowering.register_lowering([op])(
+                _make_float32_unary(lowering.lowerings[op], aten_op, device_type="mps"))
     aten_rsqrt = torch.ops.aten.rsqrt.default
     lowering.rsqrt = _make_float32_unary(lowering.rsqrt, aten_rsqrt, device_type="mps")
     lowering.register_lowering([aten_rsqrt, torch.ops.prims.rsqrt.default])(lowering.rsqrt)
@@ -971,6 +1270,8 @@ def install_exact_numerics() -> None:
         _make_backward_sum(lowering.sum_))
     for op in (aten.any.default, aten.any.dim, aten.any.dims):
         lowering.register_lowering([op])(_make_mps_any(lowering.lowerings[op], op))
+    for op in (aten.amin.default, aten.amax.default):
+        lowering.register_lowering([op])(_make_mps_integer_extreme(lowering.lowerings[op], op))
     for name in ("minimum", "maximum"):
         aten_op = getattr(aten, name).default
         for op in (aten_op, getattr(torch.ops.prims, name).default):
@@ -992,20 +1293,22 @@ def install_exact_numerics() -> None:
     if "TORCHINDUCTOR_LOOP_ORDERING_AFTER_FUSION" not in os.environ:
         config.loop_ordering_after_fusion = True
     _tensor_constant_triton_index()
+    _typed_mps_integer_constants()
     _no_fp_fusion()
     _normalize_tiling_solutions()
     _keep_signed_zero_operations()
     _keep_pad_lowering()
-    _register_no_assertions()
     _keep_cpu_narrowing_casts()
     _route_backward_persistent_reductions()
     _keep_separate_libm_calls()
     _vector_math_as_eager()
-    _preserve_scheduling_dependencies()
     _bound_mps_fusion()
     _keep_mps_mask_types()
     _no_cpu_outer_loop_fusion()
     _functional_accumulate()
+    _keep_device_asserts()
+    _realize_deep_inline_trees()
+    _nearest_reduction_ranges()
     from torch._inductor import async_compile
     from torch._inductor.runtime.triton_heuristics import CachingAutotuner
 
@@ -1015,6 +1318,7 @@ def install_exact_numerics() -> None:
     CachingAutotuner.run = _reclaim_driver_autotune_oom(CachingAutotuner.run)
     CachingAutotuner.benchmark_all_configs = _benchmark_spilling_pointwise(
         CachingAutotuner.benchmark_all_configs)
+    CachingAutotuner._make_launcher = _drop_unloadable_xpu_candidates(CachingAutotuner._make_launcher)
     config.post_grad_custom_pre_pass = _PolicyKey()
     _installed = True
 
@@ -1026,10 +1330,10 @@ def _global_tables_as_device_constants(gm: torch.fx.GraphModule, example_inputs,
     CUDA graph then copies them host-to-device on every call, which syncs and
     blocks CUDA-graph capture. The tables are read-only, so one device copy made
     at compile time is equivalent. The original inputs stay in the signature,
-    unused. ``target`` defaults to the single CUDA device of the other inputs.
+    unused. ``target`` defaults to the single CUDA or XPU device of the other inputs.
     """
     if target is None:
-        devices = {t.device for t in example_inputs if isinstance(t, torch.Tensor) and t.device.type == "cuda"}
+        devices = {t.device for t in example_inputs if isinstance(t, torch.Tensor) and t.device.type in _GPU_TRITON}
         if len(devices) != 1:
             return 0
         target = next(iter(devices))
@@ -1064,10 +1368,13 @@ def _global_tables_as_device_constants(gm: torch.fx.GraphModule, example_inputs,
 _BACKWARD_CONFIG = {"triton.autotune_pointwise": False}
 
 
-def _policy_inner_compile(gm, example_inputs, **kwargs):
+def _policy_inner_compile(gm, example_inputs, *, decomposition_policy, **kwargs):
     from torch._inductor import config
     from torch._inductor.compile_fx import compile_fx_inner
 
+    # Torch 2.15 hashes get_decomp_fn, including unused entries of a supplied table.
+    # Keep the same captured choices for cache reload and lazy backward compilation.
+    kwargs["get_decomp_fn"] = decomposition_policy
     if kwargs.get("is_backward"):
         _backward_codegen[0] = True
         try:
@@ -1082,8 +1389,11 @@ def _inductor_backend(gm, example_inputs):
     from torch._inductor.compile_fx import compile_fx
 
     _global_tables_as_device_constants(gm, example_inputs)
-    return compile_fx(gm, example_inputs, inner_compile=_policy_inner_compile,
-                      decompositions=_policy_decompositions(example_inputs))
+    _assert_messages(gm)
+    policy = _policy_decompositions(example_inputs)
+    return compile_fx(gm, example_inputs,
+                      inner_compile=functools.partial(_policy_inner_compile, decomposition_policy=policy),
+                      decompositions=policy())
 
 
 def _canonical_layout(value, seen: set[int]):

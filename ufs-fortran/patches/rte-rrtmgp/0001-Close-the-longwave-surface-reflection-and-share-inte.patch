@@ -1,0 +1,204 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Xiaoxu Tian <ianicweather@gmail.com>
+Date: Wed, 9 Dec 2026 10:12:23 -0500
+Subject: [PATCH] Close the longwave surface reflection and share interface net
+ fluxes
+
+- mo_rte_solver_kernels: after the two-stream sweep with scattering, solve
+  the reflected surface boundary once more against the final downward flux
+  (lw_surface_reflection), so that the upward flux at the surface equals
+  emission plus reflection of the downward flux that the column actually
+  receives.
+- sw two-stream: write the direct-beam reflectance and transmittance with
+  divided exponentials and expm1 (C library), which remove the removable
+  singularity at k*mu0 = 1 and stay accurate for optically thin layers.
+- mo_heating_rates: form the heating rate from the difference of the net
+  fluxes at the two interfaces, so that adjacent layers share each
+  interface net flux.
+---
+ extensions/mo_heating_rates.F90       |   4 +-
+ rte-kernels/mo_rte_solver_kernels.F90 | 112 +++++++++++++++++++++-----
+ 2 files changed, 92 insertions(+), 24 deletions(-)
+
+diff --git a/extensions/mo_heating_rates.F90 b/extensions/mo_heating_rates.F90
+index dc2ce15..80da699 100644
+--- a/extensions/mo_heating_rates.F90
++++ b/extensions/mo_heating_rates.F90
+@@ -55,8 +55,8 @@ contains
+ 
+     do ilay = 1, nlay
+       do icol = 1, ncol
+-        heating_rate(icol,ilay) = (flux_up(icol,ilay+1) - flux_up(icol,ilay) - &
+-                                   flux_dn(icol,ilay+1) + flux_dn(icol,ilay)) * &
++        heating_rate(icol,ilay) = ((flux_up(icol,ilay+1) - flux_dn(icol,ilay+1)) - &
++                                 (flux_up(icol,ilay) - flux_dn(icol,ilay))) * &
+                                   grav / (cp_dry * (p_lev(icol,ilay+1) - p_lev(icol,ilay)))
+       end do
+     end do
+diff --git a/rte-kernels/mo_rte_solver_kernels.F90 b/rte-kernels/mo_rte_solver_kernels.F90
+index 6a11562..f01d12e 100644
+--- a/rte-kernels/mo_rte_solver_kernels.F90
++++ b/rte-kernels/mo_rte_solver_kernels.F90
+@@ -36,6 +36,18 @@ module mo_rte_solver_kernels
+             sw_solver_noscat, sw_solver_2stream
+ 
+   real(wp), parameter :: pi = acos(-1._wp)
++  interface stable_expm1
++    pure function rte_expm1_f64(x) bind(C, name="expm1") result(y)
++      import c_double
++      real(c_double), value :: x
++      real(c_double) :: y
++    end function
++    pure function rte_expm1_f32(x) bind(C, name="expm1f") result(y)
++      import c_float
++      real(c_float), value :: x
++      real(c_float) :: y
++    end function
++  end interface
+ contains
+   ! -------------------------------------------------------------------------------------------------
+   !
+@@ -208,6 +220,9 @@ contains
+                                  source_dn, source_up,                         &
+                                  gpt_flux_up, gpt_flux_dn, An, Cn, &
+                                  do_Jacobians, gpt_flux_Jac) ! Standing in for Jacobian, i.e. rad_up_Jac(:,:,igpt), rad_dn_Jac(:,:,igpt))
++        call lw_surface_reflection(ncol, nlay, top_at_1, trans, source_up, source_dn, An, Cn, &
++                                   sfc_emis(:,igpt), sfc_src(:,igpt), gpt_flux_up, gpt_flux_dn, &
++                                   do_Jacobians, gpt_flux_Jac)
+       else
+         call lw_transport_noscat_up(ncol, nlay, top_at_1, trans, source_up, gpt_flux_up, &
+                                     do_Jacobians, gpt_flux_Jac)
+@@ -842,6 +857,60 @@ contains
+       end do
+     end if
+   end subroutine lw_transport_1rescl
++
++  subroutine lw_surface_reflection(ncol, nlay, top_at_1, trans, source_up, source_dn, An, Cn, &
++                                   sfc_emis, sfc_src, radn_up, radn_dn, do_Jacobians, radn_up_Jac)
++    integer, intent(in) :: ncol, nlay
++    logical(wl), intent(in) :: top_at_1, do_Jacobians
++    real(wp), intent(in) :: trans(ncol,nlay), source_up(ncol,nlay), source_dn(ncol,nlay)
++    real(wp), intent(in) :: An(ncol,nlay), Cn(ncol,nlay), sfc_emis(ncol), sfc_src(ncol)
++    real(wp), intent(inout) :: radn_up(ncol,nlay+1), radn_dn(ncol,nlay+1), radn_up_Jac(ncol,nlay+1)
++    real(wp) :: product(ncol), reflectivity(ncol), denominator(ncol), correction(ncol), adj(ncol)
++    integer :: k, surface
++    product = 1._wp
++    reflectivity = 0._wp
++    if (top_at_1) then
++      surface = nlay+1
++      do k = nlay, 1, -1
++        reflectivity = reflectivity + ((product*Cn(:,k))*An(:,k))*(trans(:,k)*product)
++        product = trans(:,k)*product
++      enddo
++    else
++      surface = 1
++      do k = 1, nlay
++        reflectivity = reflectivity + ((product*Cn(:,k))*An(:,k))*product
++        product = trans(:,k)*product
++      enddo
++    endif
++    denominator = 1._wp-(1._wp-sfc_emis)*reflectivity
++    correction = (sfc_emis*sfc_src+(1._wp-sfc_emis)*radn_dn(:,surface)-radn_up(:,surface))/denominator
++    radn_up(:,surface) = radn_up(:,surface)+correction
++    product = 1._wp
++    if (top_at_1) then
++      do k = nlay, 1, -1
++        product = trans(:,k)*product
++        radn_up(:,k) = radn_up(:,k)+product*correction
++      enddo
++      do k = 1, nlay
++        adj = Cn(:,k)*(An(:,k)*radn_up(:,k)-trans(:,k)*source_up(:,k)-source_dn(:,k))
++        radn_dn(:,k+1) = trans(:,k)*radn_dn(:,k)+source_dn(:,k)+adj
++      enddo
++    else
++      do k = 1, nlay
++        product = trans(:,k)*product
++        radn_up(:,k+1) = radn_up(:,k+1)+product*correction
++      enddo
++      do k = nlay, 1, -1
++        adj = Cn(:,k)*(An(:,k)*radn_up(:,k)-trans(:,k)*source_up(:,k)-source_dn(:,k))
++        radn_dn(:,k) = trans(:,k)*radn_dn(:,k+1)+source_dn(:,k)+adj
++      enddo
++    endif
++    if (do_Jacobians) then
++      do k = 1, nlay+1
++        radn_up_Jac(:,k) = radn_up_Jac(:,k)/denominator
++      enddo
++    endif
++  end subroutine lw_surface_reflection
+ ! -------------------------------------------------------------------------------------------------
+   !
+   ! Longwave two-stream solutions to diffuse reflectance and transmittance for a layer
+@@ -1006,6 +1075,7 @@ contains
+     real(wp), parameter :: min_mu0 = sqrt(epsilon(1._wp))
+     real(wp) :: k, exp_minusktau, k_mu, k_gamma3, k_gamma4
+     real(wp) :: RT_term, exp_minus2ktau
++    real(wp) :: direct_depth, delta, d2, d3, d4, d5, divided_exp, layer_loss
+     real(wp) :: Rdir, Tdir, Tnoscat
+     real(wp), pointer, dimension(:) :: dir_flux_inc, dir_flux_trans
+     integer  :: lay_index
+@@ -1047,12 +1117,12 @@ contains
+         k = sqrt(max((gamma1 - gamma2) * (gamma1 + gamma2), min_k))
+         exp_minusktau = exp(-tau_s*k)
+         exp_minus2ktau = exp_minusktau * exp_minusktau
++        layer_loss = -stable_expm1(-2._wp*tau_s*k)
+ 
+-        ! Refactored to avoid rounding errors when k, gamma1 are of very different magnitudes
+-        RT_term = 1._wp / (k      * (1._wp + exp_minus2ktau)  + &
+-                           gamma1 * (1._wp - exp_minus2ktau) )
++        ! Stable even for optically thin and conservative layers.
++        RT_term = 1._wp / (k * (1._wp + exp_minus2ktau) + gamma1 * layer_loss)
+         ! Equation 25
+-        Rdif(i,lay_index) = RT_term * gamma2 * (1._wp - exp_minus2ktau)
++        Rdif(i,lay_index) = RT_term * gamma2 * layer_loss
+ 
+         ! Equation 26
+         Tdif(i,lay_index) = RT_term * 2._wp * k * exp_minusktau
+@@ -1068,9 +1138,6 @@ contains
+         ! Equation 14, multiplying top and bottom by exp(-k*tau)
+         !   and rearranging to avoid div by 0.
+         !
+-        RT_term =  w0_s * RT_term/merge(1._wp - k_mu*k_mu, &
+-                                        epsilon(1._wp),    &
+-                                        abs(1._wp - k_mu*k_mu) >= epsilon(1._wp))
+         !
+         ! Zdunkowski Practical Improved Flux Method "PIFM"
+         !  (Zdunkowski et al., 1980;  Contributions to Atmospheric Physics 53, 147-66)
+@@ -1085,21 +1152,22 @@ contains
+         !
+         k_gamma3 = k * gamma3
+         k_gamma4 = k * gamma4
+-        Tnoscat = exp(-tau_s/mu0_s)
+-        Rdir = RT_term  *                                            &
+-            ((1._wp - k_mu) * (alpha2 + k_gamma3)                  - &
+-             (1._wp + k_mu) * (alpha2 - k_gamma3) * exp_minus2ktau - &
+-             2.0_wp * (k_gamma3 - alpha2 * k_mu)  * exp_minusktau * Tnoscat)
+-        !
+-        ! Equation 15, multiplying top and bottom by exp(-k*tau),
+-        !   multiplying through by exp(-tau/mu0) to
+-        !   prefer underflow to overflow
+-        ! Omitting direct transmittance
+-        !
+-        Tdir = -RT_term *                                                             &
+-              ((1._wp + k_mu) * (alpha1 + k_gamma4)                  * Tnoscat - &
+-               (1._wp - k_mu) * (alpha1 - k_gamma4) * exp_minus2ktau * Tnoscat - &
+-               2.0_wp * (k_gamma4 + alpha1 * k_mu)  * exp_minusktau)
++        direct_depth = tau_s/mu0_s
++        Tnoscat = exp(-direct_depth)
++        delta = (1._wp-k_mu)*direct_depth
++        if(abs(delta) < .01_wp) then
++          d2=delta*delta; d3=d2*delta; d4=d2*d2; d5=d4*delta
++          divided_exp = exp_minusktau*(1._wp-delta*.5_wp+d2/6._wp-d3/24._wp+d4/120._wp-d5/720._wp)
++        else
++          divided_exp = merge(exp_minusktau,Tnoscat,delta >= 0._wp) * &
++                        (-stable_expm1(-abs(delta)))/abs(delta)
++        endif
++        ! Divided exponentials remove the removable singularity at k*mu0=1.
++        RT_term = w0_s*RT_term/(1._wp+k_mu)
++        Rdir = RT_term*((alpha2+k_gamma3)*layer_loss + &
++               2._wp*(k_gamma3-alpha2*k_mu)*exp_minusktau*direct_depth*divided_exp)
++        Tdir = RT_term*((1._wp+k_mu)*(alpha1+k_gamma4)*direct_depth*divided_exp - &
++               (alpha1-k_gamma4)*exp_minusktau*(-stable_expm1(-tau_s*k-direct_depth)))
+         ! Final check that energy is not spuriously created, by recognizing that
+         ! the beam can either be reflected, penetrate unscattered to the base of a layer, 
+         ! or penetrate through but be scattered on the way - the rest is absorbed

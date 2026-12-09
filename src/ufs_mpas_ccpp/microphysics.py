@@ -42,6 +42,23 @@ def tempo_parameter_scales(parameter_scales):
 
 
 def apply_tempo(statein,prefix,*,tables,min_layer_depth,control,scales=None):
+    """Keep persistent container updates outside the compiled TEMPO tensor region."""
+    work,diagnostics = prefix.interstitial,prefix.carry.intdiag
+    precipitation = tuple(work[name] for name in ("prcpmp","rainmp","icemp","snowmp","graupelmp"))
+    call = (compiled(_tempo_tendencies) if column_chunk() is None and scheme_compile_selected("apply_tempo")
+            else _tempo_tendencies)
+    ten_t,result = call(statein,prefix.stateout.gq0,prefix.stateout.gt0,precipitation,
+        diagnostics["refl_10cm"],tables=tables,min_layer_depth=min_layer_depth,control=control,scales=scales)
+    updated = replace(prefix,interstitial={**work,"ten_t":ten_t,
+        "ten_u":result.ten_u,"ten_v":result.ten_v,"ten_q":result.ten_q,
+        "prcpmp":result.prcp,"rainmp":result.rain,"icemp":result.ice,
+        "snowmp":result.snow,"graupelmp":result.graupel},
+        sfcprop=replace(prefix.sfcprop,pheatmp=result.diagnostics["precipitation_enthalpy"]),
+        carry=replace(prefix.carry,intdiag={**diagnostics,"sr":result.sr,"refl_10cm":result.refl_10cm}))
+    return updated,result
+
+
+def _tempo_tendencies(statein,q,t,precipitation,refl_10cm,*,tables,min_layer_depth,control,scales=None):
     """Run the existing TEMPO wrapper/core/limiter on live shallow-post state.
 
     The source's local initialized itimestep is one on its first call. It
@@ -69,21 +86,18 @@ def apply_tempo(statein,prefix,*,tables,min_layer_depth,control,scales=None):
             raise TypeError(f"TEMPO requires static {name}")
         if not math.isfinite(value) or (name != "ttendlim" and value <= 0.):
             raise ValueError(f"invalid TEMPO {name}")
-    q,t = prefix.stateout.gq0,prefix.stateout.gt0
     if q.shape != (*t.shape,10) or t.ndim != 2 or min(t.shape) < 1:
         raise ValueError("TEMPO requires ten column-first source tracers")
-    work,diagnostics = prefix.interstitial,prefix.carry.intdiag
     profiles = dict(spechum=q[:,:,0],spechum_entry=statein.qgrs[:,:,0],tgrs_entry=statein.tgrs,qc=q[:,:,1],qr=q[:,:,2],qi=q[:,:,3],
         qs=q[:,:,4],qg=q[:,:,5],ni=q[:,:,6],nr=q[:,:,7],tgrs=t,
-        prsl=statein.prsl,phii=statein.phii,omega=statein.vvl,
-        refl_10cm=diagnostics["refl_10cm"],prslk=statein.prslk)
+        prsl=statein.prsl,prsi=statein.prsi,phii=statein.phii,omega=statein.vvl,
+        refl_10cm=refl_10cm,prslk=statein.prslk)
     for name,value in profiles.items():
-        shape = (t.shape[0],t.shape[1]+1) if name == "phii" else t.shape
+        shape = (t.shape[0],t.shape[1]+1) if name in ("phii", "prsi") else t.shape
         if value.shape != shape or value.dtype != t.dtype or value.device != t.device:
             raise ValueError(f"invalid TEMPO {name} allocation")
         torch_compat.assert_async(torch.isfinite(value).all(),f"nonfinite TEMPO {name}")
-    for name,value in (("prcp",work["prcpmp"]),("rain",work["rainmp"]),
-                       ("ice",work["icemp"]),("snow",work["snowmp"]),("graupel",work["graupelmp"])):
+    for name,value in zip(("prcp","rain","ice","snow","graupel"),precipitation):
         if value.shape != t.shape[:1] or value.dtype != t.dtype or value.device != t.device:
             raise ValueError(f"invalid TEMPO {name} allocation")
         torch_compat.assert_async(torch.isfinite(value).all(),f"nonfinite TEMPO {name}")
@@ -112,6 +126,8 @@ def apply_tempo(statein,prefix,*,tables,min_layer_depth,control,scales=None):
                                       else torch_native.DEFAULT_MAX_SEDIMENTATION_FALL_SPEED),
         max_snow_sedimentation_fall_speed=(ceilings["snow"] if "snow" in ceilings
                                            else torch_native.DEFAULT_MAX_SEDIMENTATION_FALL_SPEED),
+        max_cloud_sedimentation_fall_speed=(ceilings["cloud"] if "cloud" in ceilings
+                                            else torch_native.DEFAULT_CLOUD_FALL_SPEED),
         return_tendencies=False,
         # Compiled, the semi-Lagrangian substeps are one region reused by every substep.
         sedimentation_substep_region=scheme_compile_selected("apply_tempo"),
@@ -122,12 +138,7 @@ def apply_tempo(statein,prefix,*,tables,min_layer_depth,control,scales=None):
     for name in ("ten_q","ten_t","ten_u","ten_v","prcp","rain","ice","snow","graupel","sr","refl_10cm"):
         torch_compat.assert_async(torch.isfinite(getattr(result,name)).all(),f"nonfinite TEMPO output {name}")
     torch_compat.assert_async(torch.isfinite(ten_t).all(),"nonfinite TEMPO limited temperature tendency")
-    updated = replace(prefix,interstitial={**work,"ten_t":ten_t,
-        "ten_u":result.ten_u,"ten_v":result.ten_v,"ten_q":result.ten_q,
-        "prcpmp":result.prcp,"rainmp":result.rain,"icemp":result.ice,
-        "snowmp":result.snow,"graupelmp":result.graupel},
-        carry=replace(prefix.carry,intdiag={**diagnostics,"sr":result.sr,"refl_10cm":result.refl_10cm}))
-    return updated,result
+    return ten_t,result
 
 
 def _tempo_core(profiles,static):
@@ -226,6 +237,11 @@ def microphysics_post(fields, *, control):
     rate = 1./(dtp*.001)
     for name in ("raincprv","rainncprv","iceprv","snowprv","graupelprv"):
         out["d"+name] = rate*out[name]
+    # Sum the emitted phase rates, not an independently rounded total depth.
+    # All-frozen fallout must reach land with exactly zero liquid mass.
+    out["drainncprv"] = ((out["dsnowprv"]+out["dgraupelprv"])+out["diceprv"]) \
+        +rate*(frain*f["rain0"])
+    out["precipheatprv"] = frain*(f["pheatmp"]+(f["pheatdeep"]+f["pheatshal"]))/dtp
     csnow = torch.where(f["tsfc"] >= 273.15,0.,f["rainc"])
     total_precip = (((f["snow0"]+f["ice0"])+f["graupel0"])+f["rain0"])+f["rainc"]
     wet = total_precip > f["rainmin"]
@@ -292,7 +308,8 @@ def apply_microphysics_post(statein, grid, prefix, *, dtp, frain, dtidx, control
         **{n:state.gt0.new_full((), v) for n,v in (("con_g",9.80665),("con_t0c",273.15),("rainmin",1.e-13))},
         "dtp":dtp,"frain":frain,"dtidx":dtidx,"htop":work["ktop"],
         "area":grid.area,"rain1":work["prcpmp"],"rain0":work["rainmp"],
-        "ice0":work["icemp"],"snow0":work["snowmp"],"graupel0":work["graupelmp"]}
+        "ice0":work["icemp"],"snow0":work["snowmp"],"graupel0":work["graupelmp"],
+        **{name:getattr(sfc,name) for name in ("pheatmp", "pheatdeep", "pheatshal")}}
     for name,member in (("domr_diag","tdomr"),("domzr_diag","tdomzr"),
                         ("domip_diag","tdomip"),("doms_diag","tdoms")):
         f[name] = diag[member]
@@ -307,7 +324,8 @@ def apply_microphysics_post(statein, grid, prefix, *, dtp, frain, dtidx, control
             intdiag={**diag,**{n:out[n] for n in diag if n in out}},
             coupling={**prefix.carry.coupling,**{n:out[n] for n in prefix.carry.coupling if n in out}}))
     updated_sfc = replace(sfc,**{n:out[n] for n in ("tprcp","srflag","raincprv","rainncprv","iceprv",
-        "snowprv","graupelprv","draincprv","drainncprv","diceprv","dsnowprv","dgraupelprv")})
+        "snowprv","graupelprv","draincprv","drainncprv","diceprv","dsnowprv","dgraupelprv",
+        "precipheatprv")})
     return replace(result,sfcprop=updated_sfc)
 
 
@@ -341,10 +359,8 @@ def run_microphysics_sequence(statein, grid, prefix, *, hpbl, ud_mf, prevsq,
         parameter_scales=parameter_scales)
     clouds, history = prepare_convective_clouds(statein, shallow.prefix,
         cloud_history, clstp=clstp, dtidx=dtidx, control=cloud_control)
-    # With column chunks the TEMPO core per chunk is the compiled region instead.
-    tempo_entry = apply_tempo if column_chunk() is not None else scheme(apply_tempo)
     tempo_scales = parameters.region_views(tempo_parameter_scales(parameter_scales), statein.tgrs)
-    tempo, _ = tempo_entry(statein, clouds, tables=tables,
+    tempo, _ = apply_tempo(statein, clouds, tables=tables,
         min_layer_depth=min_layer_depth, control=tempo_control,
         **({} if tempo_scales is None else {"scales": tempo_scales}))
     post = glue(apply_microphysics_post)(statein, grid, tempo, dtp=dtp, frain=frain,

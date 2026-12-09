@@ -30,6 +30,7 @@ from typing import Sequence
 import numpy as np
 import torch
 from mpas_pytorch import _torch_compat as torch_compat
+from ufs_physics_common.precision import wide_dtype
 
 from .aerosol import WVNLW1, WVNLW2, WVNSW1, WVNSW2, _read_float_block, _set_spectrum
 
@@ -328,11 +329,12 @@ def merra2_time_weights(climatology: Merra2Climatology, date: torch.Tensor):
     """
     vals = date.to(torch.int64)
     year, month, day, hour = vals[0], vals[1], vals[2], vals[4]
-    rjday = _day_of_year(year, month, day).to(torch.float64) + hour.to(torch.float64) / 24.0
+    wide = wide_dtype(date)  # the calendar's dtype: float64; float32 on MPS, which has no float64
+    rjday = _day_of_year(year, month, day).to(wide) + hour.to(wide) / 24.0
     rjday = torch.where(rjday < AER_TIME[0], rjday + 365.0, rjday)
     from .radiation_group import static_tensor  # cached device constant (radiation_group imports this module)
 
-    times = static_tensor(AER_TIME, dtype=torch.float64, device=date.device)
+    times = static_tensor(AER_TIME, dtype=wide, device=date.device)
     n2 = 2 + (times[1:12] <= rjday).sum()              # first j in 2..12 with rjday < aer_time(j), else 13
     n1 = n2 - 1
     n2 = torch.where(n2 > 12, n2 - 12, n2)              # wrapped before tx1, as in the source

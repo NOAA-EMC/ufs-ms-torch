@@ -15,6 +15,7 @@ from typing import Mapping
 
 import torch
 from mpas_pytorch import _torch_compat as torch_compat
+from rrtmgp_radiation_torch.post import compute_heating_rate
 from sa_tke_edmf_torch.diagnostics import add_diagnostic_
 
 from .containers import Statein, Stateout
@@ -78,6 +79,165 @@ class RadiationScalingControl:
             raise ValueError(
                 "radiation diagnostic indices use source one-based numbering"
             )
+
+
+def lw_surface_boundary(up, down, response_up, response_down, air_scale, emission, emissivity, active):
+    """Close a gray surface against its frozen, normalized spectral response.
+
+    The existing lowest-air-temperature proxy scales the atmospheric-source part
+    of both profiles. It is an approximation, not a new full radiation solve.
+    """
+    positive = response_up > 0.0
+    denominator = torch.where(positive, response_up, 1.0)
+    reflectivity = response_down / denominator
+    feedback_denominator = 1.0 - (1.0 - emissivity) * reflectivity
+    admitted = (positive & torch.isfinite(reflectivity) & (reflectivity >= 0.0)
+        & (reflectivity < 1.0) & torch.isfinite(air_scale) & (air_scale > 0.0)
+        & torch.isfinite(emission) & (emission >= 0.0)
+        & (emissivity > 0.0) & (emissivity <= 1.0)
+        & (feedback_denominator > 0.0))
+    torch_compat.assert_async((~active | admitted).all(), "invalid held LW surface response")
+    safe = torch.where(active, feedback_denominator, 1.0)
+    updated_down = (air_scale * (down - reflectivity * up) + reflectivity * emission) / safe
+    updated_up = emission + (1.0 - emissivity) * updated_down
+    return updated_up, updated_down, reflectivity / safe
+
+
+def held_lw_fluxes(up, down, response_up, response_down, scale, up_surface, *, active=None):
+    """Scale the atmospheric emission of the held profiles and replace their surface emission by ``up_surface``."""
+    denominator = (response_up[:, :1] if active is None else
+        torch.where(active, response_up[:, 0], 1.0)[:, None])
+    normalized_up, normalized_down = response_up / denominator, response_down / denominator
+    updated_up = scale[:, None] * (up - normalized_up * up[:, :1]) + normalized_up * up_surface[:, None]
+    updated_down = scale[:, None] * (down - normalized_down * up[:, :1]) + normalized_down * up_surface[:, None]
+    return updated_up, updated_down
+
+
+def ice_lw_boundary(statein, prefix):
+    """Shared composite emission and downward flux for the actual ice boundary."""
+    work, surface, carry = prefix.interstitial, prefix.sfcprop, prefix.carry
+    active = (work["islmsk_cice"] == 2) & (surface.use_lake_model != 1)
+    land = torch.where(active, work["frland"], 0.0)
+    fraction = torch.where(active, surface.fice, 1.0)
+    ice_area = (1.0 - land) * fraction
+    water_area = 1.0 - land - ice_area
+    ice_t = torch.where(active, surface.tisfc, 260.0)
+    land_t = torch.where(active & (land > 0.0), surface.tsfcl, 260.0)
+    ice_eps = torch.where(active, surface.emis_ice, 1.0)
+    water_eps = torch.where(active, surface.emis_wat, 1.0)
+    land_eps = torch.where(active & (land > 0.0), surface.emis_lnd, 1.0)
+    eps = land * land_eps + ice_area * ice_eps + water_area * water_eps
+    ice_squared, land_squared = ice_t * ice_t, land_t * land_t
+    water_squared = torch.full_like(ice_t, 271.2) * 271.2
+    emission = (land * land_eps * 5.670400e-8 * land_squared * land_squared
+        + ice_area * ice_eps * 5.670400e-8 * ice_squared * ice_squared
+        + water_area * water_eps * 5.670400e-8 * water_squared * water_squared)
+    ratio = statein.tgrs[:, 0] / carry.radtend["tsflw"]
+    ratio_squared = ratio * ratio
+    scale = ratio_squared * ratio_squared
+    coupling = carry.coupling
+    up, down, response = lw_surface_boundary(coupling["fluxlwUP_radtime"][:, 0],
+        coupling["fluxlwDOWN_radtime"][:, 0], coupling["fluxlwUP_response"][:, 0],
+        coupling["fluxlwDOWN_response"][:, 0], scale, emission, eps, active)
+    return active, up, down, ice_eps * ice_area * response, scale
+
+
+def apply_ice_lw_exchange(statein, prefix, *, dtidx, control):
+    """Apply the solved ice flux profile before PBL, with one matching heat increment."""
+    active, up_surface, down_surface, _, scale = ice_lw_boundary(statein, prefix)
+    return _apply_lw_flux_profile(statein, prefix, active, up_surface, down_surface, scale,
+        dtidx=dtidx, control=control)
+
+
+def land_lw_boundary(statein, prefix):
+    """Use the actual Noah-MP net flux, not a temperature-based reconstruction."""
+    work, surface, carry = prefix.interstitial, prefix.sfcprop, prefix.carry
+    active = (work["frland"] == 1.) & (work["islmsk_cice"] == 1) & (surface.use_lake_model != 1)
+    eps = torch.where(active, surface.emis_lnd, 1.)
+    used_down = torch.where(active, carry.coupling["land_lw_down"], 0.)
+    emission = torch.where(active, carry.coupling["land_net_lw"], 0.) + eps * used_down
+    ratio = statein.tgrs[:, 0] / carry.radtend["tsflw"]
+    ratio_squared = ratio * ratio
+    scale = ratio_squared * ratio_squared
+    coupling = carry.coupling
+    up, down, _ = lw_surface_boundary(coupling["fluxlwUP_radtime"][:, 0],
+        coupling["fluxlwDOWN_radtime"][:, 0], coupling["fluxlwUP_response"][:, 0],
+        coupling["fluxlwDOWN_response"][:, 0], scale, emission, eps, active)
+    return active, up, down, scale
+
+
+def water_lw_boundary(statein, prefix, emission):
+    """Solve the water boundary from the emission actually consumed by NSST."""
+    work, surface, carry = prefix.interstitial, prefix.sfcprop, prefix.carry
+    active = (work["islmsk_cice"] == 0) & (surface.use_lake_model != 1)
+    torch_compat.assert_async((~active | (work["frland"] == 0.)).all(),
+        "shared NSST LW solve requires nonfractional ocean columns")
+    eps = torch.where(active, surface.emis_wat, 1.)
+    emitted = torch.where(active, emission, 0.)
+    ratio = statein.tgrs[:, 0] / carry.radtend["tsflw"]
+    squared = ratio * ratio
+    scale = squared * squared
+    c = carry.coupling
+    up, down, _ = lw_surface_boundary(c["fluxlwUP_radtime"][:, 0], c["fluxlwDOWN_radtime"][:, 0],
+        c["fluxlwUP_response"][:, 0], c["fluxlwDOWN_response"][:, 0], scale, emitted, eps, active)
+    return active, up, down, scale
+
+
+def apply_surface_lw_exchange(statein, prefix, *, dtidx, control):
+    """Commit solved ice, land and water LW profiles once before PBL."""
+    prefix = apply_ice_lw_exchange(statein, prefix, dtidx=dtidx, control=control)
+    active, up, down, scale = land_lw_boundary(statein, prefix)
+    prefix = _apply_lw_flux_profile(statein, prefix, active, up, down, scale, dtidx=dtidx, control=control)
+    return apply_water_lw_exchange(statein, prefix, dtidx=dtidx, control=control)
+
+
+def apply_water_lw_exchange(statein, prefix, *, dtidx, control):
+    """Apply the committed NSST boundary, not the subsequently updated skin temperature."""
+    active, up, down, scale = water_lw_boundary(statein, prefix, prefix.carry.coupling["water_lw_emission"])
+    return _apply_lw_flux_profile(statein, prefix, active, up, down, scale, dtidx=dtidx, control=control)
+
+
+def _apply_lw_flux_profile(statein, prefix, active, up_surface, down_surface, scale, *, dtidx, control):
+    """Apply one disjoint surface boundary without overwriting another tile's update."""
+    carry = prefix.carry
+    coupling, diag, work = dict(carry.coupling), dict(carry.intdiag), dict(prefix.interstitial)
+    response_up = coupling["fluxlwUP_response"]
+    response_down = coupling["fluxlwDOWN_response"]
+    reference_up, reference_down = coupling["fluxlwUP_radtime"], coupling["fluxlwDOWN_radtime"]
+    up, down = held_lw_fluxes(reference_up, reference_down, response_up, response_down, scale, up_surface,
+        active=active)
+    heating = compute_heating_rate(up.T, down.T, statein.prsi.T).T
+    heating = torch.where(active[:, None], heating, coupling["htrlw"])
+    # Subtract the mass-corrected heat already applied this step, not the reference K/s.
+    baseline = held_heating_on_current_mass(carry.radtend["htrlw"], coupling["radiation_dp"],
+        statein.prsi[:, :-1] - statein.prsi[:, 1:])
+    delta = torch.where(active[:, None], heating-baseline, 0.)
+    coupling["htrlw"] = heating
+    work["ten_t"] = work["ten_t"] + delta
+    stateout = prefix.stateout
+    option = control.tend_opt_rad_scaler
+    if option in (1, 3):
+        stateout = replace(stateout, gt0=stateout.gt0 + control.dtp * delta)
+    elif option == 2:
+        work["dtdt"] = work["dtdt"] + delta
+    for name, value in (("ulwsfci", up_surface), ("dlwsfci", down_surface)):
+        current = torch.where(active, value, diag[name])
+        if control.lssav:
+            bucket = name[:-1]
+            diag[bucket] = diag[bucket] + (current - diag[name]) * control.dtf
+        diag[name] = current
+    diag["topflw_upfxc"] = torch.where(active, up[:, -1], diag["topflw_upfxc"])
+    for suffix, eps in (("ice", prefix.sfcprop.emis_ice), ("water", prefix.sfcprop.emis_wat),
+                        ("land", prefix.sfcprop.emis_lnd)):
+        name = f"gabsbdlw_{suffix}"
+        if name in work:
+            work[name] = torch.where(active, eps * down_surface, work[name])
+    if control.lssav and control.ldiag3d and not control.lsidea:
+        diagnostic = diag["dtend"].clone()
+        index = dtidx[control.index_of_temperature - 1, control.index_of_process_longwave - 1]
+        add_diagnostic_(diagnostic, delta * control.dtf, index)
+        diag["dtend"] = diagnostic
+    return replace(prefix, stateout=stateout, carry=replace(carry, coupling=coupling, intdiag=diag), interstitial=work)
 
 
 def scale_radiation(
@@ -226,6 +386,18 @@ class RadiationScalingResult:
     interstitial: Mapping[str, torch.Tensor]
 
 
+def held_heating_on_current_mass(heating, reference_dp, current_dp):
+    """Preserve held layer absorption as its pressure-coordinate mass changes."""
+    if reference_dp.shape != heating.shape or current_dp.shape != heating.shape:
+        raise ValueError("held radiation pressure thickness must match layer heating")
+    if any(v.device != heating.device or not working_like(v, heating) for v in (reference_dp, current_dp)):
+        raise ValueError("held radiation pressure thickness must share device and working precision")
+    torch_compat.assert_async((torch.isfinite(reference_dp) & (reference_dp > 0.)
+        & torch.isfinite(current_dp) & (current_dp > 0.)).all(),
+        "invalid held radiation pressure thickness")
+    return heating * (reference_dp / current_dp)
+
+
 def apply_held_radiation(
     statein: Statein,
     stateout: Stateout,
@@ -257,13 +429,15 @@ def apply_held_radiation(
         inputs[f"adjsfculw_{surface}"] = interstitial[f"adjsfculw_{suffix}"]
     for name in ("sfcdsw", "sfcnsw", "sfcdswc", "sfcdlw"):
         inputs[name] = carry.coupling[name]
+    current_dp = statein.prsi[:, :-1] - statein.prsi[:, 1:]
+    reference_dp = carry.coupling["radiation_dp"]
     for wave, held in (
         ("swh", "htrsw"),
         ("hlw", "htrlw"),
         ("swhc", "swhc"),
         ("hlwc", "lwhc"),
     ):
-        inputs[wave] = carry.radtend[held]
+        inputs[wave] = glue(held_heating_on_current_mass)(carry.radtend[held], reference_dp, current_dp)
     for component in (
         "nirbmu",
         "nirdfu",
@@ -320,8 +494,10 @@ def apply_held_radiation(
             scratch[name] = out[name]
     for source, target in (("lnd", "land"), ("ice", "ice"), ("wat", "water")):
         scratch[f"adjsfculw_{target}"] = out[f"adjsfculw_{source}"]
+    coupling = dict(carry.coupling)
+    coupling["htrlw"] = inputs["hlw"]
     return RadiationScalingResult(
         replace(stateout, **{n: out[n] for n in ("gt0", "gu0", "gv0", "gq0")}),
-        replace(carry, intdiag=diag),
+        replace(carry, intdiag=diag, coupling=coupling),
         scratch,
     )

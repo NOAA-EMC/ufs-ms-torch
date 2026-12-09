@@ -20,9 +20,10 @@ SURFACE_TAIL_SHAPES = {
     "smoke_RRFS": (24, 2),
     "smoke2d_RRFS": (5,),
     "emi_in": (1,),
-    **{name: (4,) for name in ("slc", "smc", "stc", "smoiseq")},
+    **{name: (4,) for name in ("slc", "slc_roundoffxy", "smc", "stc", "smoiseq")},
     **{name: (3,) for name in ("snicexy", "snliqxy", "tsnoxy")},
     "zsnsoxy": (7,),
+    "canopy_heat_capacityxy": (2,),
 }
 SURFACE_INTEGER_MEMBERS = frozenset(
     {
@@ -132,6 +133,7 @@ class SurfaceControl:
     ntqv: int
     initialize_noahmp_liquid: bool
     dzs: torch.Tensor
+    min_seaice: float = 1.e-11
 
 
 @dataclass(frozen=True)
@@ -251,8 +253,14 @@ class Sfcprop:
     iceprv: torch.Tensor
     snowprv: torch.Tensor
     graupelprv: torch.Tensor
+    precipheatprv: torch.Tensor  # Lagged rain/snow enthalpy flux to land, W m-2.
+    pheatmp: torch.Tensor  # Current producer amounts, J m-2.
+    pheatdeep: torch.Tensor
+    pheatshal: torch.Tensor
     snowxy: torch.Tensor
     tvxy: torch.Tensor
+    canopy_heat_capacityxy: torch.Tensor  # Exposed/buried solid biomass, J m-2 K-1.
+    tburxy: torch.Tensor  # Buried biomass temperature, K.
     tgxy: torch.Tensor
     canicexy: torch.Tensor
     canliqxy: torch.Tensor
@@ -267,6 +275,7 @@ class Sfcprop:
     wslakexy: torch.Tensor
     zwtxy: torch.Tensor
     waxy: torch.Tensor
+    taqxy: torch.Tensor  # Liquid aquifer temperature minus 273.16 K.
     wtxy: torch.Tensor
     lfmassxy: torch.Tensor
     rtmassxy: torch.Tensor
@@ -293,6 +302,7 @@ class Sfcprop:
     rmol: torch.Tensor
     flhc: torch.Tensor
     flqc: torch.Tensor
+    slc_roundoffxy: torch.Tensor  # Compensated liquid additions; not physical water storage.
 
     @classmethod
     def allocate(cls, *, ncol: int, device: torch.device | str, dtype: torch.dtype = torch.float64) -> Sfcprop:

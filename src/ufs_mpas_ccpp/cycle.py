@@ -6,6 +6,7 @@
 import contextlib
 import contextvars
 import functools
+import gc
 import types
 import weakref
 from dataclasses import dataclass, fields, is_dataclass, replace
@@ -14,6 +15,7 @@ from typing import Any, Callable, Mapping
 import torch
 from torch.nn.utils import get_total_norm
 from mpas_pytorch import _torch_compat as torch_compat
+from mpas_pytorch import devices
 from tempo_torch.mp_tempo import MpTempoInitialization, mp_tempo_init
 from tempo_torch.torch_native import TorchFrozenTables
 from rrtmgp_radiation_torch.setup import _solar_state
@@ -27,6 +29,7 @@ from .grid import Grid
 from ufs_physics_common.compaction import overflow_flag, overflowed_regions, reset_overflow
 from ufs_physics_common.compile_policy import eager_regions, eager_regions_active
 from ufs_physics_common import cost_meter
+from ufs_physics_common.precision import wide_dtype
 from .convective_clouds import ConvectiveCloudHistory, convective_cloud_clock
 from .distributed import consensus_regions, partition_scope
 from .dynamics import (
@@ -339,7 +342,7 @@ def initialize_cold_cycle(native_state, mesh, *, config, surface_control: Surfac
     # does not change native tracers or the final cold Statein.
     state = allocate_cold_cycle_state(bridge, surface, nphy_f2d=nphy_f2d,
         ndtend=ndtend, yearlen=yearlen, h2o_diagnostics=h2o_diagnostics,
-        # Held as the radiation setup stage holds them: in the state dtype (the Julian-date arithmetic is float64).
+        # Held in the state dtype; calendar arithmetic keeps its integer day separately.
         solar={n: v.to(bridge.statein.tgrs.dtype) for n, v in (("slag", slag), ("sdec", sdec), ("cdec", cdec))})
     return ColdCycleInitialization(bridge, state, tempo)
 
@@ -378,7 +381,7 @@ def allocate_cold_cycle_state(bridge, surface, *, nphy_f2d: int, ndtend: int,
         ConvectiveCloudHistory.allocate(ncol=ncol,device=device,dtype=dtype),
         RadiationSeeds.allocate(ncol=ncol,nrstreams=2,lrseeds=True,device=device),
         solar,yearlen,CumulativeLimiter.allocate(ntrac=ntrac,device=device,dtype=dtype),
-        torch.zeros((),dtype=torch.float64,device=device),torch.zeros((),dtype=torch.int32,device=device),1)
+        torch.zeros((),dtype=wide_dtype(device),device=device),torch.zeros((),dtype=torch.int32,device=device),1)
 
 
 def step_variant(step_index: int, *, clock_control, radiation_reset, **_unused) -> tuple[bool, ...]:
@@ -406,7 +409,7 @@ def _cycle_context(rungs: tuple, deterministic: bool, chunk: int | None, eager: 
                    unchunked: frozenset[str] | None = None):
     """A checkpointed cycle's conditions, in its forward and its recompute: the compaction rungs of the
     forward, column chunks and eager mode, no nested dycore checkpointing or saved-tensor offload,
-    and deterministic algorithms when asked (CUDA); all restored on exit."""
+    and deterministic algorithms when asked (CUDA, XPU); all restored on exit."""
     replaced = restore_compaction_state(rungs)
     previous_chunk = runtime_policy.set_column_chunk(chunk)
     previous_unchunked = runtime_policy.set_unchunked_schemes(
@@ -565,7 +568,7 @@ def _replaced(value: Any, swap: Mapping[int, torch.Tensor]) -> Any:
 
 def _sequence_mark() -> int:
     """The autograd node sequence number now: nodes created later on this thread have larger numbers."""
-    return (torch.zeros((), requires_grad=True) * 1).grad_fn._sequence_nr()
+    return (torch.zeros((), dtype=torch.float32, requires_grad=True) * 1).grad_fn._sequence_nr()
 
 
 def _require_known_inputs(outputs, inputs, mark: int) -> None:
@@ -596,16 +599,15 @@ def _require_known_inputs(outputs, inputs, mark: int) -> None:
 
 
 def _rng_state(device: torch.device):
-    return torch.get_rng_state(), (torch.cuda.get_rng_state(device) if device.type == "cuda" else None)
+    return torch.get_rng_state(), devices.rng_state(device)
 
 
 @contextlib.contextmanager
 def _rng_restored(state, device: torch.device):
-    cpu, cuda = state
-    with torch.random.fork_rng(devices=[device] if cuda is not None else []):
+    cpu, accelerator = state
+    with torch.random.fork_rng(devices=[device] if accelerator is not None else [], device_type=device.type):
         torch.set_rng_state(cpu)
-        if cuda is not None:
-            torch.cuda.set_rng_state(cuda, device)
+        devices.set_rng_state(accelerator, device)
         yield
 
 
@@ -676,7 +678,7 @@ def _checkpointed_cycle(previous, arguments: Mapping[str, Any], *, operator=None
     rungs = compaction_state()
     chunk, eager = column_chunk(), eager_regions_active()
     unchunked = runtime_policy.unchunked_schemes()
-    deterministic = previous.sec.device.type == "cuda"
+    deterministic = devices.is_accelerator(previous.sec.device)
     forward_digest = []
     operator = run_coupled_cycle if operator is None else operator
     state_of = _completed_cycle_state if state_of is None else state_of
@@ -719,7 +721,7 @@ def _bound_in_policy_guard_mode(fn):
     """
     @functools.wraps(fn)
     def call(previous, **arguments):
-        offload = (torch.autograd.graph.save_on_cpu(pin_memory=previous.sec.device.type == "cuda")
+        offload = (torch.autograd.graph.save_on_cpu(pin_memory=devices.is_accelerator(previous.sec.device))
                    if torch.is_grad_enabled() and saved_tensor_offload_enabled() else contextlib.nullcontext())
         with boundary_guard("stamps"), offload, partition_scope(arguments["config"].get("_halo_exchanger")):
             return fn(previous, **arguments)
@@ -753,8 +755,10 @@ def _run_coupled_cycle_to_dycore(previous: CoupledCycleState, *, mesh, config, d
         raise ValueError("coupled cycle requires a positive static step_index")
     dtp = physics_arguments["dtp"]
     ncol = previous.statein.tgrs.shape[0]
-    # The clock (elapsed seconds, forecast hour, calendar) is float64 in every working dtype.
-    clock = glue(prepare_timestep_clock)(previous.sec, dtp.to(torch.float64), **clock_control)
+    # The clock (elapsed seconds, forecast hour, calendar) is in the clock dtype of the device (clock.py): float64
+    # in every working dtype, float32 on MPS.
+    clock_dtp = dtp.to(previous.sec.dtype)
+    clock = glue(prepare_timestep_clock)(previous.sec, clock_dtp, **clock_control)
     k = previous.step_index
     sw, lw, radiation_reset_now, physics_reset_now, first = step_variant(
         k, clock_control=clock_control, radiation_reset=radiation_reset)
@@ -770,7 +774,7 @@ def _run_coupled_cycle_to_dycore(previous: CoupledCycleState, *, mesh, config, d
     observe = cycle_observers_enabled()
     if previous.step_index > 1 and observe:
         require_coupled_boundary(previous)
-    date = glue(advance_utc_date)(initial_date, clock.phour)
+    date = glue(advance_utc_date)(initial_date, clock.sec)
     julian, yearlen = glue(prepare_physics_calendar)(date, previous.yearlen)
     # The seed streams change only on radiation steps (static sw/lw equal the device lsswr/lslwr
     # of this step); other steps keep the carried seeds, including the unread rseeds draw. The
@@ -800,7 +804,7 @@ def _run_coupled_cycle_to_dycore(previous: CoupledCycleState, *, mesh, config, d
     statein = projection.statein
     # Radiation owns its tensor regions independently of the column-memory policy.
     # GFS_phys_time_vary interpolates ozone and the MERRA-2 aerosol at fhour, not the radiation/Noah phour.
-    forcing_date = glue(advance_utc_date)(initial_date, clock.fhour)
+    forcing_date = glue(advance_utc_date)(initial_date, clock.sec + clock_dtp)
     radiation = _run_capacity_region(run_native_radiation, statein, grid, previous.prefix.sfcprop, carry, seeds,
         replace(radiation_config, jdat=date, solhr=clock.solhr, lsswr=sw, lslwr=lw,
                 aer_jdat=forcing_date if radiation_config.iaerflg else None),
@@ -884,7 +888,7 @@ def _run_coupled_cycle_from_dycore(phase: _CoupledDycorePhase, *, mesh, config, 
         micro_projection.statein, micro.prefix, mesh=mesh, config=config, domain=domain,
         tracers=tracer_contract(), water_species=water_species,
         cumulative=phase.cumulative,
-        group_states=torch.full((4,), 2, dtype=torch.int32, device=device))
+        group_states=torch.full((4,), 2, dtype=torch.int32, device=device), dtp=dtp)
     if observe:
         reservoirs["after_full_step_coupled"] = physical_reservoirs(
             NativeAtmosphere.from_mpas_state(final.native_state, n_cells_solve=ncol),
@@ -1209,6 +1213,30 @@ def _native_coupled_output_fields(previous: CoupledCycleState, phase: NativeCoup
             if name not in excluded and not name.startswith("_")}
 
 
+_SETTLED_GRAPHS = [0]
+
+
+def settle_compiled_heap() -> None:
+    """After a step that compiled a graph, collect once and freeze what survives (``gc.freeze``).
+
+    Compiled regions keep millions of long-lived Python objects (guards, graph modules, kernels), and each
+    compile leaves cyclic garbage. CPython's full collection scans every tracked object, so with that heap
+    one collection took 4-11 s on 12 Intel GPU ranks (about 700 graphs, 18-21 GiB host each). It fell in
+    steps that compiled nothing, at a different time on each rank, and every rank waited for it at the
+    next halo exchange. Collected here, in the step that compiled, the cost stays with the compile; later
+    collections scan only objects made after the freeze. Unfreezing first returns frozen objects that
+    died since to the collector. Eager steps add no graph and do nothing here."""
+    from torch._dynamo.utils import counters
+
+    graphs = int(counters["stats"]["unique_graphs"])
+    if graphs == _SETTLED_GRAPHS[0]:
+        return
+    _SETTLED_GRAPHS[0] = graphs
+    gc.unfreeze()
+    gc.collect()
+    gc.freeze()
+
+
 def run_coupled_interval(previous: CoupledCycleState, *, duration_seconds: int,
     on_overflow: str = "rerun", **arguments) -> CoupledCycleResult:
     """Execute whole source coupling cycles; retain only the last cycle result.
@@ -1242,13 +1270,18 @@ def run_coupled_interval(previous: CoupledCycleState, *, duration_seconds: int,
         phase = _run_native_coupled_start(previous, on_overflow=on_overflow, **arguments)
         output_fields = _native_coupled_output_fields(previous, phase, mesh=arguments["mesh"])
         previous = None  # the start state is not needed again; a caller that hands it over frees it here
+        settle_compiled_heap()
         for _ in range(count - 2):
             phase = _run_native_coupled_step(phase, on_overflow=on_overflow, **arguments)
-        return _run_coupled_operation(phase, {**arguments, "_output_fields": output_fields}, on_overflow=on_overflow,
+            settle_compiled_heap()
+        result = _run_coupled_operation(phase, {**arguments, "_output_fields": output_fields}, on_overflow=on_overflow,
             operator=_finish_native_coupled_interval, state_of=_completed_cycle_state)
+        settle_compiled_heap()
+        return result
     result = None
     for _ in range(count):
         result = None
         result = _run_coupled_operation(previous, arguments, on_overflow=on_overflow)
         previous = result.state
+        settle_compiled_heap()
     return result

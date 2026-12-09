@@ -27,8 +27,13 @@ from rrtmgp_radiation_torch.radiation_group import (
     _lw_band_transport,
     _lw_down_levels,
     _lw_finish_levels,
+    _lw_surface_emitted_power,
     _lw_scatter_down_levels,
     _lw_scatter_up_levels,
+    _lw_reflect_up_levels,
+    _lw_response_reflectivity_levels,
+    _lw_response_up_levels,
+    _lw_response_down_levels,
     _lw_up_levels,
     _mcica_layer_dcorr,
     _mcica_layer_maxrand,
@@ -53,6 +58,7 @@ from .grid import Grid
 from .radiation_seeds import RadiationSeeds
 from ufs_physics_common.compile_policy import compiled
 from ufs_physics_common import compile_policy
+from ufs_physics_common.precision import wide_dtype
 
 from .column_chunks import rows_view, run_column_chunks, run_full_batch, take, warm_due
 from .runtime_policy import (scheme_column_chunk, cycle_observers_enabled, scheme_compile_selected, step_graphs_enabled,
@@ -85,7 +91,10 @@ compile_policy._compiled[_sw_daylit_columns] = _sw_column_regions
 # each band's g-point rows of the level-major inference gas optics (strided views, which normalization would copy).
 _BORROWED_INPUTS = (_longwave_absorption_v17, _longwave_sources_tensor, _sw_daylit_optics, _mcica_layer_maxrand,
                     _mcica_layer_dcorr, _lw_down_levels, _lw_up_levels, _lw_scatter_up_levels, _lw_scatter_down_levels,
-                    _lw_finish_levels, _sw_layer_levels, _sw_adding_levels, _sw_flux_levels, _sw_band_layer_levels,
+                    _lw_reflect_up_levels, _lw_response_reflectivity_levels, _lw_response_up_levels,
+                    _lw_response_down_levels, _lw_finish_levels, _lw_surface_emitted_power,
+                    _sw_layer_levels, _sw_adding_levels,
+                    _sw_flux_levels, _sw_band_layer_levels,
                     _lw_band_transport, _sw_edge_sums)
 
 
@@ -199,10 +208,16 @@ class RadiationCarry:
         coupling.update(
             {
                 name: zeros(ncol, nlev + 1)
-                for name in ("fluxlwUP_radtime", "fluxlwDOWN_radtime")
+                for name in ("fluxlwUP_radtime", "fluxlwDOWN_radtime", "fluxlwUP_response", "fluxlwDOWN_response")
             }
         )
+        coupling["lw_emission_radtime"] = zeros(ncol)
+        coupling["land_net_lw"] = zeros(ncol)
+        coupling["water_lw_emission"] = zeros(ncol)
+        coupling["water_lw_down"] = zeros(ncol)
+        coupling["land_lw_down"] = zeros(ncol)
         coupling["htrlw"] = zeros(ncol, nlev)
+        coupling["radiation_dp"] = zeros(ncol, nlev)
         intdiag = {
             name: zeros(ncol)
             for name in (
@@ -297,6 +312,10 @@ class RadiationCarry:
                      "du_ogwcol", "dv_ogwcol", "du_oblcol", "dv_oblcol", "du_osscol", "dv_osscol",
                      "du_ofdcol", "dv_ofdcol"):
             intdiag[name] = zero.expand(ncol)
+        # GFS_typedefs allocates these even when v1 time-averaging is disabled.
+        for tag in ("ogw", "obl", "oss", "ofd"):
+            for component in ("u", "v"):
+                intdiag[f"d{component}3_{tag}col"] = zero.expand(ncol)
         for name in ("dkt", "dku", "dvdt_ogw", "dudt_obl", "dvdt_obl", "dudt_oss", "dvdt_oss",
                      "dudt_ofd", "dvdt_ofd"):
             intdiag[name] = zero.expand(ncol, nlev)
@@ -390,10 +409,11 @@ def reset_radiation_diagnostics(
         values = call(tuple(diag[name] for name in names), (0.0,) * len(names), None)
         diag.update(zip(names, values))
         return replace(carry, intdiag=diag)
-    hours = torch.full((), fhzero * 3600.0, dtype=torch.float64, device=kdt.device)
-    rad = torch.full((), max(fhswr, fhlwr), dtype=torch.float64, device=kdt.device)
+    clock = wide_dtype(kdt)  # the clock dtype (clock.py)
+    hours = torch.full((), fhzero * 3600.0, dtype=clock, device=kdt.device)
+    rad = torch.full((), max(fhswr, fhlwr), dtype=clock, device=kdt.device)
     short = torch.full(
-        (), min(fhswr, fhlwr) / dtp, dtype=torch.float64, device=kdt.device
+        (), min(fhswr, fhlwr) / dtp, dtype=clock, device=kdt.device
     )
     rad_steps = _nint_nonnegative(short)
     torch_compat.assert_async(rad_steps > 0, "radiation reset interval rounds to zero")
@@ -614,7 +634,7 @@ def _aligned_index(ncol: int, device: torch.device) -> torch.Tensor:
     device, so CPU and GPU run one form and the CPU checks cover the code the GPU runs. Calls with gradients keep
     their columns: their whole-column forms read no slices in place. The padding is 1 to 4 columns (4 for a count
     already a multiple of four), so every count takes the same gathers and copies and the work per column does not
-    depend on the count (checks/test_efficiency.py).
+    depend on the count.
     """
     pad = COLUMN_ALIGNMENT - ncol % COLUMN_ALIGNMENT
     return torch.cat((torch.arange(ncol, device=device), torch.full((pad,), ncol - 1, device=device)))
@@ -680,7 +700,7 @@ def sw_daylit_bound(previous, *, duration_seconds: int, grid: Grid, initial_date
         if not (k % nsswr == 1 or nsswr == 1 or k <= nhfrad):
             continue
         phour = torch.tensor((k - 1) * dtp / 3600.0, dtype=torch.float64)
-        date = advance_utc_date(date0, phour)
+        date = advance_utc_date(date0, torch.tensor((k - 1) * dtp, dtype=torch.float64))
         _, sollag, sindec, cosdec = _solar_state(date, con_pi=CON_PI, device=host)
         coszen, _ = coszmn_with_daily(xlon=xlon, sinlat=sinlat, coslat=coslat,
             solhr=torch.fmod(phour + clock_control["initial_hour"], 24.0), sollag=sollag,
@@ -771,8 +791,10 @@ def run_native_radiation(
         def real(value, names=None):
             kept = value if observed or names is None else {name: value[name] for name in names}
             return rows_view(kept, 0, ncol, axis=-1, ncol=columns.shape[0])
+        # The LW members the coupling below reads.
+        lw_read = (*_RADTIME_FLUXES, "fluxlwUP_response", "fluxlwDOWN_response", "lw_emission_radtime")
         stages = {**stages, "pre": real(stages["pre"], ("coszen", "coszdg", "tsfc_radtime")),
-                  "surface": real(stages["surface"]), "lw": real(stages["lw"], _RADTIME_FLUXES),
+                  "surface": real(stages["surface"]), "lw": real(stages["lw"], lw_read),
                   "cloud_mp": real(stages["cloud_mp"], (*_CLOUD_DIAGNOSTICS, "phy_f3d")), "post": real(stages["post"]),
                   **({name: real(stages[name]) for name in ("cloud_overlap", "diagnostics", "aerosol", "sw")}
                      if observed else {})}
@@ -796,8 +818,10 @@ def run_native_radiation(
             coupling[name] = post[name]
     coupling["tsfc_radtime"] = pre["tsfc_radtime"]
     coupling["htrlw"] = post["htrlwu"].T
-    for name in _RADTIME_FLUXES:
+    coupling["radiation_dp"] = statein.prsi[:, :-1] - statein.prsi[:, 1:]
+    for name in ("fluxlwUP_radtime", "fluxlwDOWN_radtime", "fluxlwUP_response", "fluxlwDOWN_response"):
         coupling[name] = lw[name].T
+    coupling["lw_emission_radtime"] = lw["lw_emission_radtime"]
     diag = dict(carry.intdiag)
     for name in (*_TOP_FLUXES, "total_albedo"):
         diag[name] = post[name]

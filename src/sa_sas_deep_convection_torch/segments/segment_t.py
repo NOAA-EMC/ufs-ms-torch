@@ -11,7 +11,10 @@ from sa_sas_deep_convection_torch import recurrence_chunks as chunks
 from sa_sas_deep_convection_torch.compile import run_compile_island, run_recurrence_chunk, recurrence_chunk_size, ordered_chunks_enabled
 from sa_sas_deep_convection_torch.constants import EPS, EPSM1
 from sa_sas_deep_convection_torch.segments.segment_d import _fpvs_from_table
-from sa_sas_deep_convection_torch.samf_interstitials import convective_rain_scale, rescale_convective_tracers
+from sa_sas_deep_convection_torch.samf_interstitials import (
+    convective_native_temperature, convective_rain_scale, rain_face_geopotentials,
+    rescale_convective_tracers, _native_environment_temperature,
+)
 from sa_sas_deep_convection_torch.state import runtime_dimensions, SaSasDeepConvectionState, require_real, tracer_layout
 from sa_sas_deep_convection_torch.thermo import _fpvs_table_for_device
 
@@ -68,6 +71,10 @@ def run(state: SaSasDeepConvectionState) -> SaSasDeepConvectionState:
 
     qcond = state.require("qcond")
     rainevap = state.require("rainevap")
+    donor_temperature = convective_native_temperature(new_t1, new_q1,
+        state.require("phase_entry_temperature"), state.require("q"), state.require("gq0"),
+        state.require("new_qtr"), tracer_layout(state), state.require("cp"), state.require("rd"),
+        state.require("rv"))
     (
         qeso,
         new_t1,
@@ -123,7 +130,9 @@ def run(state: SaSasDeepConvectionState) -> SaSasDeepConvectionState:
         state.require("cp"),
         state.require("rd"),
         state.require("rv"),
+        state.require("phil"),
         bool(state.config.get("do_ca", False)),
+        donor_temperature,
     )
 
     return state.with_updates(
@@ -135,6 +144,7 @@ def run(state: SaSasDeepConvectionState) -> SaSasDeepConvectionState:
             "new_qtr": rescale_convective_tracers(state.require("new_qtr"), state.require("new_q1"),
                 new_q1, tracer_layout(state).ntk - 1),
             "rn": rn,
+            "precipitation_enthalpy": torch.zeros_like(rn),  # constant-kappa liquid carries no sensible heat
             "rntot": rntot,
             "qevap": qevap,
             "delqev": delqev,
@@ -186,7 +196,9 @@ def _evaporation_wetdep_block(
     cp: torch.Tensor,
     rd: torch.Tensor,
     rv: torch.Tensor,
+    layer_geopotential: torch.Tensor,
     do_ca: bool,
+    donor_temperature: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, ...]:
     KM = qeso.shape[1]
     active = cnvflg != 0.0
@@ -213,7 +225,13 @@ def _evaporation_wetdep_block(
 
     qevap = torch.zeros_like(cnvflg)
     q1_pieces, t1_pieces = [], []
-    inputs = chunks.pack_profiles(del_, new_q1, new_t1, qeso, pwo, pwdo, entry_q, entry_temperature)
+    upper, lower = rain_face_geopotentials(layer_geopotential)
+    if donor_temperature is None:
+        donor_temperature = _native_environment_temperature(new_t1, new_q1, entry_temperature,
+            entry_q, torch.ones_like(new_q1, dtype=torch.bool), cp, rd, rv)[0]
+    upper_temperature = torch.cat((donor_temperature[:, 1:], donor_temperature[:, -1:]), dim=1)
+    inputs = chunks.pack_profiles(del_, new_q1, new_t1, qeso, pwo, pwdo, entry_q,
+        entry_temperature, layer_geopotential, upper, lower, donor_temperature, upper_temperature)
     carry = (rn, qevap, delqev, delq2, qcond, delqbar, deltbar, flg)
     for stop in range(KM, 0, -size):
         start = max(0, stop - size)

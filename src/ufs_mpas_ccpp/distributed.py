@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""The coupled model on spatial MPAS partitions (CPU Gloo or NCCL ranks).
+"""The coupled model on spatial MPAS partitions (CPU Gloo, CUDA NCCL or XPU XCCL ranks).
 
 Physics runs on each rank's owned columns; the dycore runs on owned plus halo rows with the
 maintained distributed dycore (``mpas_pytorch.distributed``). This module adds what the coupling
@@ -23,10 +23,12 @@ import sys
 import traceback
 from contextvars import ContextVar
 from datetime import timedelta
+from pathlib import Path
 from typing import Any, Mapping
 
 import torch
 import torch.distributed as dist
+from mpas_pytorch import devices
 
 _SCOPE: ContextVar[Any] = ContextVar("coupled_partition_exchanger", default=None)
 
@@ -63,6 +65,7 @@ class _Layout:
     owned_ids: tuple[torch.Tensor, ...]  # zero-based global cell IDs of each rank's owned rows
     n_global: int
     max_owned: int
+    group: Any = None  # the transport's process group (None: the default group)
 
 
 _LAYOUTS: dict[int, tuple[Any, _Layout]] = {}
@@ -72,11 +75,11 @@ def _layout(exchanger) -> _Layout:
     hit = _LAYOUTS.get(id(exchanger))
     if hit is not None and hit[0] is exchanger:
         return hit[1]
-    partitions = exchanger.partitions
     device = exchanger.transport.device
-    owned = tuple(p.cells.global_ids[: p.cells.owned_count].to(device) for p in partitions)
-    layout = _Layout(exchanger.transport.rank, len(partitions), owned,
-                     partitions[0].cells.global_count, max(int(ids.numel()) for ids in owned))
+    owned = tuple(ids.to(device) for ids in exchanger.owned_cell_ids)
+    layout = _Layout(exchanger.transport.rank, len(owned), owned,
+                     exchanger.partition.cells.global_count, max(int(ids.numel()) for ids in owned),
+                     getattr(exchanger.transport, "group", None))
     _LAYOUTS[id(exchanger)] = (exchanger, layout)
     return layout
 
@@ -86,7 +89,7 @@ def _all_gather_rows(local: torch.Tensor, layout: _Layout) -> list[torch.Tensor]
     count = local.shape[0]
     padded = torch.cat((local, local.new_zeros((layout.max_owned - count, *local.shape[1:])))).contiguous()
     parts = [torch.empty_like(padded) for _ in range(layout.world_size)]
-    dist.all_gather(parts, padded)
+    dist.all_gather(parts, padded, group=layout.group)
     return parts
 
 
@@ -101,7 +104,7 @@ def _to_global(local: torch.Tensor, layout: _Layout) -> torch.Tensor:
 def _owned_sum(grad: torch.Tensor, layout: _Layout) -> torch.Tensor:
     """Adjoint of a replicated gather: the ranks' cotangents summed in rank order, owned rows."""
     parts = [torch.empty_like(grad) for _ in range(layout.world_size)]
-    dist.all_gather(parts, grad.contiguous())
+    dist.all_gather(parts, grad.contiguous(), group=layout.group)
     total = parts[0]
     for part in parts[1:]:
         total = total + part
@@ -297,8 +300,8 @@ def attach_exchanger(local_case: dict[str, Any], exchanger, *, setup_group=None)
     """Bind the run's halo exchanger (a private config key: outside the continuation identity)."""
     setup_group = setup_group if setup_group is not None else getattr(exchanger, "setup_group", None)
     if dist.is_initialized():
-        if dist.get_backend() == "nccl" and setup_group is None:
-            raise ValueError("NCCL coupling requires a separate Gloo setup/control group")
+        if dist.get_backend() != "gloo" and setup_group is None:
+            raise ValueError(f"{dist.get_backend().upper()} coupling requires a separate Gloo setup/control group")
         if setup_group is not None and (
                 dist.get_backend(setup_group) != "gloo"
                 or dist.get_rank(setup_group) != dist.get_rank()
@@ -309,18 +312,53 @@ def attach_exchanger(local_case: dict[str, Any], exchanger, *, setup_group=None)
     local_case["arguments"]["config"] = local_case["config"]
 
 
+# (size, rank, local rank) variables of the MPI launchers whose ranks ``launch_world`` adopts: MPICH Hydra and Cray
+# PALS with Cray PMI (PMI), Open MPI.
+_MPI_LAUNCHERS = (("PMI_SIZE", "PMI_RANK", "PMI_LOCAL_RANK"),
+                  ("OMPI_COMM_WORLD_SIZE", "OMPI_COMM_WORLD_RANK", "OMPI_COMM_WORLD_LOCAL_RANK"))
+
+
+def launch_world(environ=None) -> int:
+    """The world size of this launch, with ``RANK``, ``WORLD_SIZE`` and ``LOCAL_RANK`` set for ``env://``.
+
+    torchrun's variables come first. Without ``WORLD_SIZE``, an MPI launcher's ranks (``mpiexec`` under PALS, MPICH
+    or Open MPI) are adopted when ``MASTER_ADDR`` and ``MASTER_PORT`` name the rendezvous; a launcher that reports
+    more than one rank without them raises, because every process would otherwise run the whole forecast alone.
+    Cray PALS with PMIx (Aurora's default, ``PALS_PMI=pmix``) gives each rank ``PALS_RANKID`` and
+    ``PALS_LOCAL_RANKID`` but no world size: the job script sets ``WORLD_SIZE`` to the rank count
+    (``scripts/aurora/job.pbs``), and a PALS launch of several ranks without it raises."""
+    environ = os.environ if environ is None else environ
+    if "WORLD_SIZE" in environ:
+        if "RANK" not in environ and "PALS_RANKID" in environ:
+            environ.update(RANK=environ["PALS_RANKID"], LOCAL_RANK=environ["PALS_LOCAL_RANKID"])
+        return int(environ["WORLD_SIZE"])
+    for size, rank, local in _MPI_LAUNCHERS:
+        if int(environ.get(size, "1")) > 1:
+            if not environ.get("MASTER_ADDR") or not environ.get("MASTER_PORT"):
+                raise ValueError(f"an MPI launcher started {environ[size]} ranks ({size}) without MASTER_ADDR and "
+                                 "MASTER_PORT; set both (the job's first host and a free port) or use torchrun")
+            if local not in environ:
+                raise ValueError(f"the MPI launcher sets {size} but not {local}")
+            environ.update(WORLD_SIZE=environ[size], RANK=environ[rank], LOCAL_RANK=environ[local])
+            return int(environ[size])
+    if "PALS_RANKID" in environ and (int(environ["PALS_RANKID"]) > 0 or int(environ.get("PALS_LOCAL_SIZE", "1")) > 1):
+        raise ValueError("Cray PALS started several ranks without a world size (PMIx sets no PMI_SIZE); set "
+                         "WORLD_SIZE to the rank count, as scripts/aurora/job.pbs does")
+    return 1
+
+
 @contextlib.contextmanager
 def forecast_processes(device: str, *, timeout_seconds: int = 300):
-    """Bind torchrun ranks to exclusive GPUs, with Gloo only for CPU setup/control.
+    """Bind the launch's ranks (``launch_world``) to exclusive GPUs, with Gloo for setup and control.
 
-    NCCL carries numerical CUDA communication. CPU uses the same spatial path
-    with Gloo. Only groups created here are destroyed here.
-    A rank that fails prints its error and leaves at once with exit code 1, so
-    torchrun stops every rank: the other ranks may wait for it in a collective,
-    and destroying the groups can wait for them until the timeout.
+    NCCL carries numerical CUDA communication and XCCL Intel XPU communication; a separate CPU Gloo group carries
+    setup and host-control decisions. CPU uses the same spatial path with Gloo only. Only groups created here are
+    destroyed here. A rank that fails prints its error and leaves at once with exit code 1, so the launcher stops
+    every rank: the other ranks may wait for it in a collective, and destroying the groups can wait for them until
+    the timeout.
     """
     target = torch.device(device)
-    world = int(os.environ.get("WORLD_SIZE", "1"))
+    world = launch_world()
     if world < 1 or timeout_seconds <= 0:
         raise ValueError("world size and distributed timeout must be positive")
     if world == 1:
@@ -328,23 +366,22 @@ def forecast_processes(device: str, *, timeout_seconds: int = 300):
         return
     if dist.is_initialized():
         raise ValueError("the CLI must own its process groups; use run_forecast for caller-owned groups")
-    if target.type not in ("cpu", "cuda"):
-        raise ValueError("distributed forecasts require CPU/Gloo or CUDA/NCCL")
-    backend = "gloo"
-    if target.type == "cuda":
+    if target.type not in ("cpu", "cuda", "xpu"):
+        raise ValueError("distributed forecasts require CPU/Gloo, CUDA/NCCL or XPU/XCCL")
+    backend = devices.distributed_backend(target)
+    if devices.is_accelerator(target):
         local = int(os.environ["LOCAL_RANK"])
-        if not torch.cuda.is_available() or not dist.is_nccl_available():
-            raise RuntimeError("CUDA distributed forecasts require CUDA and NCCL")
-        if local < 0 or local >= torch.cuda.device_count() or target.index not in (None, local):
-            raise ValueError("each rank must use its LOCAL_RANK CUDA device")
-        target = torch.device("cuda", local)
-        torch.cuda.set_device(target)
-        backend = "nccl"
+        if not devices.available(target) or not dist.is_backend_available(backend):
+            raise RuntimeError(f"{target.type.upper()} distributed forecasts require {target.type.upper()} and "
+                               f"{backend.upper()}")
+        if local < 0 or local >= devices.module(target).device_count() or target.index not in (None, local):
+            raise ValueError(f"each rank must use its LOCAL_RANK {target.type.upper()} device")
+        target = devices.set_device(torch.device(target.type, local))
     timeout = timedelta(seconds=timeout_seconds)
     setup_group = None
     try:
         dist.init_process_group(backend, timeout=timeout)
-        if backend == "nccl":
+        if backend != "gloo":
             setup_group = dist.new_group(backend="gloo", timeout=timeout)
         yield target, setup_group
     except BaseException as error:
@@ -363,8 +400,11 @@ def forecast_processes(device: str, *, timeout_seconds: int = 300):
 
 def load_distributed_case(path, *, dtype, device, setup_group=None, physics_overrides=None, partition_path=None,
                           owned_order="global"):
-    """Load once on CPU root, then place only each rank's spatial shard on its device.
+    """Each rank's spatial shard of the case on its device.
 
+    A runtime folder is read rank by rank: each rank reads the mesh connectivity, partitions it, and builds its
+    shard from its own rows of the files (``native_case.RankRows``); no rank holds the whole case or another
+    rank's partition. A prepared case file is loaded on CPU root, cut, and sent to each rank.
     ``partition_path`` names an MPAS ``graph.info.part.N`` file (N = world size) that sets the cell
     owners, as METIS writes it; without one, balanced spatial bisection decides. ``owned_order`` orders each
     rank's owned rows (``mpas_pytorch.distributed.partition.OWNED_ORDERS``)."""
@@ -391,10 +431,15 @@ def load_distributed_case(path, *, dtype, device, setup_group=None, physics_over
         raise ValueError(f"distributed precision setup failed: {requests}")
     if len(set(requests)) != 1:
         raise ValueError("all ranks must request the same precision and device type")
+    if Path(path).is_dir():
+        return _load_rank_case(path, dtype=dtype, device=device, setup_group=setup_group,
+                               physics_overrides=physics_overrides, partition_path=partition_path,
+                               owned_order=owned_order)
     payload, failure = None, [None]
     if rank == 0:
         try:
-            case = _partition_input(load_cpu_case(path, physics_overrides=physics_overrides))
+            # The shards are cut at once, so the whole-mesh boundary marker is not built (_partition_input drops it).
+            case = _partition_input(load_cpu_case(path, physics_overrides=physics_overrides, boundary_marker=False))
             case = prepare_case(case, dtype=dtype)
             owners = cell_owners(case["mesh"], world, partition_path)
             partitions = [build_mesh_partition(case["mesh"], owners, rank=r, world_size=world, owned_order=owned_order)
@@ -420,5 +465,42 @@ def load_distributed_case(path, *, dtype, device, setup_group=None, physics_over
     if any(failures):
         raise ValueError(f"distributed device placement failed: {failures}")
     exchanger = DynamicsHaloExchange(partitions, HaloTransport(device))
+    attach_exchanger(case, exchanger, setup_group=setup_group)
+    return case
+
+
+# Cell rings read beyond a partition's own halo: the deepest setup stencil (pv_edge of an outer halo edge) needs 2;
+# one more is margin for options that read further.
+EXTRA_CELL_HALOS = 3
+
+
+def _load_rank_case(path, *, dtype, device, setup_group, physics_overrides, partition_path, owned_order):
+    from mpas_pytorch.distributed.dynamics import DynamicsHaloExchange
+    from mpas_pytorch.distributed.halo import HaloTransport
+    from mpas_pytorch.distributed.partition import build_mesh_partition, cell_owners, read_partition_mesh, read_rows
+    from .case_io import load_cpu_case
+    from .native_case import RankRows, case_grid
+    from .precision import prepare_case
+
+    rank, world = dist.get_rank(), dist.get_world_size()
+    mesh = read_partition_mesh(case_grid(path))
+    owners = cell_owners(mesh, world, partition_path)
+    partition = build_mesh_partition(mesh, owners, rank=rank, world_size=world, owned_order=owned_order)
+    rows = read_rows(partition, EXTRA_CELL_HALOS, mesh, owners)
+    del mesh, owners
+    setup = DynamicsHaloExchange.local(partition, HaloTransport("cpu", group=setup_group), group=setup_group)
+    case = load_cpu_case(path, physics_overrides=physics_overrides, boundary_marker=False,
+                         rank_rows=RankRows(partition, rows, setup, setup_group))
+    case = prepare_case(case, dtype=dtype)
+    failure = None
+    try:
+        case = prepare_case(case, device=device)
+    except Exception as error:
+        failure = f"rank {rank}: {type(error).__name__}: {error}"
+    failures = [None] * world
+    dist.all_gather_object(failures, failure, group=setup_group)
+    if any(failures):
+        raise ValueError(f"distributed device placement failed: {failures}")
+    exchanger = DynamicsHaloExchange.local(partition, HaloTransport(device), group=setup_group)
     attach_exchanger(case, exchanger, setup_group=setup_group)
     return case

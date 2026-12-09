@@ -14,6 +14,7 @@ from typing import Mapping, Sequence
 
 import torch
 from mpas_pytorch import _torch_compat as torch_compat
+from ufs_physics_common.precision import wide_dtype
 
 from .cases import SurfaceCaseConfig
 
@@ -246,6 +247,7 @@ def stability(
     tvs: torch.Tensor,
     *,
     thsfc_loc: bool,
+    gravity: float = GRAV,
 ) -> dict[str, torch.Tensor]:
     one = _c(1.0, z1)
     zero = _c(0.0, z1)
@@ -263,11 +265,11 @@ def stability(
     if thsfc_loc:
         denominator = (thv1 + tvs) * wind * wind
         denominator = _where(wind2 >= 1.0e-12, denominator, (thv1 + tvs) * 1.0e-12)
-        rb = _max((GRAV + GRAV) * dtv * z1 / denominator, -5000.0)
+        rb = _max((gravity + gravity) * dtv * z1 / denominator, -5000.0)
     else:
         denominator = tv1 * wind * wind
         denominator = _where(wind2 >= 1.0e-12, denominator, tv1 * 1.0e-12)
-        rb = _max(GRAV * dtv * z1 / denominator, -5000.0)
+        rb = _max(gravity * dtv * z1 / denominator, -5000.0)
     z0_inverse = one / z0max
     zt_inverse = one / ztmax
     fm0 = torch.log((z0max + z1) * z0_inverse)
@@ -278,11 +280,12 @@ def stability(
     hlinf = _clip(hlinf0, -10.0, 0.0) + _where(hlinf0 > zero, _min(hlinf0, zolmax), torch.zeros_like(hlinf0))
 
     stable = dtv >= zero
-    hl1_init = hlinf
-    tem1s = hlinf * z1i
+    stable_hlinf = _where(stable, hlinf, zero)
+    hl1_init = stable_hlinf
+    tem1s = stable_hlinf * z1i
     hl0inf = z0max * tem1s
     hltinf = ztmax * tem1s
-    aa = torch.sqrt(_max(one + alpha4 * hlinf, 1.0e-30))
+    aa = torch.sqrt(_max(one + alpha4 * stable_hlinf, 1.0e-30))
     aa0 = torch.sqrt(_max(one + alpha4 * hl0inf, 1.0e-30))
     bb = aa
     bb0 = torch.sqrt(_max(one + alpha4 * hltinf, 1.0e-30))
@@ -291,7 +294,7 @@ def stability(
     fms = fm0 - pm
     fhs = fh0 - ph
     hl1_corrected = _min(fms * fms * rb / fhs, zolmax)
-    hl1_stable = _where(hlinf > 0.25, hl1_corrected, hl1_init)
+    hl1_stable = _where(stable_hlinf > 0.25, hl1_corrected, hl1_init)
 
     tem1s2 = hl1_stable * z1i
     hl0 = z0max * tem1s2
@@ -309,9 +312,10 @@ def stability(
     bb2 = torch.sqrt(_max(one + alpha4 * hl12, 1.0e-30))
     ph2_stable = bb0 - bb2 + torch.log((one + bb2) / (one + bb0))
 
-    olinf = z1 / _where(torch.abs(hlinf) < 1.0e-30, torch.full_like(hlinf, -1.0e-30), hlinf)
+    unstable_hlinf = _where(stable, -one, hlinf)
+    olinf = z1 / _where(torch.abs(unstable_hlinf) < 1.0e-30, torch.full_like(hlinf, -1.0e-30), unstable_hlinf)
     tem1u = 50.0 * z0max
-    hlinf_unstable = _where(torch.abs(olinf) <= tem1u, _max(-z1 / tem1u, -10.0), hlinf)
+    hlinf_unstable = _where(torch.abs(olinf) <= tem1u, _max(-z1 / tem1u, -10.0), unstable_hlinf)
     rational = hlinf_unstable >= -0.5
     hl1u = hlinf_unstable
     pmu_r = (-3.975 + 12.32 * hl1u) * hl1u / (one + (-7.755 + 6.041 * hl1u) * hl1u)
@@ -320,7 +324,7 @@ def stability(
     pm10u_r = (-3.975 + 12.32 * hl110u) * hl110u / (one + (-7.755 + 6.041 * hl110u) * hl110u)
     hl12u = (hl1u + hl1u) * z1i
     ph2u_r = (-7.941 + 24.75 * hl12u) * hl12u / (one + (-8.705 + 7.899 * hl12u) * hl12u)
-    hl1_abs = _max(-hlinf_unstable, 1.0e-30)
+    hl1_abs = _where(rational, one, _max(-hlinf_unstable, 1.0e-30))
     sqrt_inv = one / torch.sqrt(hl1_abs)
     pmu_l = torch.log(hl1_abs) + 2.0 * torch.sqrt(sqrt_inv) - 0.8776
     phu_l = torch.log(hl1_abs) + 0.5 * sqrt_inv + 1.386
@@ -406,13 +410,20 @@ def _apply_stability_outputs(
         out[field] = _where(mask, values[name], out[field])
 
 
-def _evaluate_stability(*args, thsfc_loc):
-    # Float32 evaluates in float64 and rounds each output once (no-op in float64). Every column
+def _evaluate_stability(*args, thsfc_loc, active=None):
+    # Float32 evaluates in the wide dtype (float64; float32 itself on MPS) and rounds each output once (no-op in
+    # float64). Every column
     # computes both stability branches and all three surface types; in the discarded lanes float32
     # backward factors (x**-1.5 at the 1e-30 floor, (a/b)/b) overflow, and 0 * inf is NaN.
     working = args[0].dtype
-    if working == torch.float32:
-        args = tuple(value.double() for value in args)
+    if working == torch.float32 and args[0].device.type != "mps":
+        args = tuple(value.to(wide_dtype(value)) for value in args)
+    elif args[0].device.type == "mps" and active is not None:
+        # Unused surface types contain huge fill temperatures. Give those lanes
+        # valid operands before any product, not only a mask on the final flux.
+        defaults = (10., 0., 3000., 300., 300., 1., .01, .01, 299.)
+        args = tuple(torch.where(active, value, torch.full_like(value, default))
+                     for value, default in zip(args, defaults, strict=True))
     values = stability(*args, thsfc_loc=thsfc_loc)
     return {name: value.to(working) for name, value in values.items()}
 
@@ -449,7 +460,7 @@ def sfc_diff_run(fields: Mapping[str, torch.Tensor], cfg: SurfaceCaseConfig) -> 
         zero,
     )
     land = _evaluate_stability(q["z1"], zvfun_lnd, gdx, tv1, thv1, q["wind"], z0_lnd, zt_lnd, tvs_lnd,
-                               thsfc_loc=cfg.thsfc_loc)
+                               thsfc_loc=cfg.thsfc_loc, active=dry_mask)
     out["ztmax_lnd"] = _where(dry_mask, zt_lnd, out["ztmax_lnd"])
     zvfun = _where(dry_mask, zvfun_lnd, zvfun)
     _apply_stability_outputs(out, "lnd", dry_mask, land)
@@ -462,7 +473,7 @@ def sfc_diff_run(fields: Mapping[str, torch.Tensor], cfg: SurfaceCaseConfig) -> 
         tvs_ice = tvs_ice / q["prsik1"]
     tvs_ice = tvs_ice * virtfac
     ice = _evaluate_stability(q["z1"], zero, gdx, tv1, thv1, q["wind"], z0_ice, zt_ice, tvs_ice,
-                              thsfc_loc=cfg.thsfc_loc)
+                              thsfc_loc=cfg.thsfc_loc, active=icy_mask)
     out["ztmax_ice"] = _where(icy_mask, zt_ice, out["ztmax_ice"])
     zvfun = _where(icy_mask, zero, zvfun)
     _apply_stability_outputs(out, "ice", icy_mask, ice)
@@ -491,7 +502,7 @@ def sfc_diff_run(fields: Mapping[str, torch.Tensor], cfg: SurfaceCaseConfig) -> 
         out["zvfun"] = zvfun
         return out
     water = _evaluate_stability(q["z1"], zero, gdx, tv1, thv1, windrel, z0_wat, zt_wat, tvs_wat,
-                                thsfc_loc=cfg.thsfc_loc)
+                                thsfc_loc=cfg.thsfc_loc, active=wet_mask)
     out["ztmax_wat"] = _where(wet_mask, zt_wat, out["ztmax_wat"])
     zvfun = _where(wet_mask, zero, zvfun)
     _apply_stability_outputs(out, "wat", wet_mask, water)

@@ -172,8 +172,8 @@ _DIFFERENTIABLE_INDUCTOR_OPTIONS: dict[str, dict[str, object]] = {
 # default Inductor stores the interior flux [cells, levels-3, scalars] and reads it back: it is reused at two
 # level offsets (more than 4 reads), and its range differs from the update's. With these thresholds the
 # interior flux is formed where it is read (twice, at levels k and k+1): the same operations per
-# element, so the same bits. The divergence itself is assembled with cat, so Inductor still stores it
-# (checks/test_dycore.py::test_explicit_transport_finish_compiles_to_one_kernel).
+# element, so the same bits. The divergence itself is assembled with cat, so Inductor still stores it, and the
+# finish compiles to one kernel.
 _FORWARD_INDUCTOR_OPTIONS: dict[str, dict[str, object]] = {
     "explicit_scalar_transport_vertical_finish_region": {
         "realize_reads_threshold": 64,
@@ -3528,14 +3528,37 @@ def _first_tensor(value: object) -> torch.Tensor | None:
     return next((found for item in items if (found := _first_tensor(item)) is not None), None)
 
 
+def _compile_code_binding(value: object) -> object:
+    """Separate code/guard budgets by structure, not a live mesh's allocation.
+
+    Wrapper/evidence keys retain the complete binding identity. Only the code
+    object is shared: Dynamo still guards and reads each new function's closure.
+    """
+    if isinstance(value, dict):
+        omitted = ({"data_ptr", "version"} if value.get("kind") == "tensor" else
+                   {"identity"} if value.get("kind") == "object" else set())
+        return {key: _compile_code_binding(item) for key, item in value.items() if key not in omitted}
+    if isinstance(value, (tuple, list)):
+        if len(value) == 2 and isinstance(value[0], str) and value[0] == "pinned_tensor":
+            return ("pinned_tensor",)
+        return tuple(_compile_code_binding(item) for item in value)
+    return value
+
+
+@functools.lru_cache(maxsize=None)
+def _specialized_compile_code(code: types.CodeType, token: str) -> types.CodeType:
+    # Retain immutable code only, never closure cells or bound mesh buffers.
+    name = f"{code.co_name}_specialization_{token}"
+    return code.replace(co_name=name, co_qualname=name)
+
+
 def _specialized_compile_function(fn: CompiledFn, token: str) -> CompiledFn:
     """Isolate Dynamo's scalar guards between deliberately separate stage specializations."""
     if isinstance(fn, functools.partial):
         return functools.partial(_specialized_compile_function(fn.func, token), *fn.args, **fn.keywords)
     if not isinstance(fn, types.FunctionType):
         return fn
-    name = f"{fn.__name__}_specialization_{token}"
-    result = types.FunctionType(fn.__code__.replace(co_name=name, co_qualname=name), fn.__globals__,
+    result = types.FunctionType(_specialized_compile_code(fn.__code__, token), fn.__globals__,
                                 fn.__name__, fn.__defaults__, fn.__closure__)
     result.__kwdefaults__ = fn.__kwdefaults__
     result.__annotations__ = fn.__annotations__
@@ -3631,9 +3654,9 @@ def maybe_compile_kernel(
         try:
             # torch.compile wrappers alone share Dynamo's code-object guards: changing stage floats
             # then become dynamic 0-d scalars, read back by Inductor with item() on every step.
-            token = hashlib.sha256(json.dumps(
-                (fn_name, callable_identity_digest, mode, backend, normalized_specialization_key,
-                 bool(allow_reverse_autodiff)), sort_keys=True, default=str).encode()).hexdigest()[:16]
+            token = hashlib.sha256(json.dumps(_compile_code_binding(
+                (fn_name, callable_identity, mode, backend, normalized_specialization_key,
+                 bool(allow_reverse_autodiff))), sort_keys=True, default=str).encode()).hexdigest()[:16]
             regional_fn = _specialized_compile_function(fn, token)
             if backend == "inductor":
                 default_options = dict(

@@ -106,6 +106,12 @@ def advance_physics_dynamics(
         sfcprop=SurfaceMirrorInputs.from_sfcprop(finalized.sfcprop),
     )
     step_config = dycore_step_config(config, mesh, differentiable=differentiable, forward_mode=forward_mode)
+    bindings = tracers.bindings[:min(len(tracers.bindings), committed["scalars"].shape[-1])]
+    step_config["_physics_calorics"] = (
+        tracers.native_qv_index,
+        tuple(binding.mpas_index for binding in bindings if binding.name in ("qc", "qr")),
+        tuple(binding.mpas_index for binding in bindings if binding.name in ("qi", "qs", "qg")),
+    )
     if _native_boundary_output:
         # A partition's owned columns end before its halo rows. Only the
         # true sentinel row is interface-pressure padding.
@@ -146,7 +152,7 @@ STEP_LOCAL_NATIVE_FIELDS = (
     "pb", "pressure_b", "rb", "rtb", "rho_pp", "rho_zz_new", "rr", "rtheta_pp", "ruAvg", "ru_p", "rw_p", "s_max",
     "s_min", "scalar_tend", "scalar_tend_save", "scale_arr", "t", "tend_rho", "tend_rho_zz", "tend_theta_euler",
     "tend_u_euler", "tend_w_euler", "uhAvg", "w_init", "wdtn", "wwAvg", "fnm", "fnp", "rdnw",
-    "tend_ru_physics", "tend_rtheta_physics",
+    "tend_ru_physics", "tend_rtheta_physics", "tend_energy_physics",
 )
 
 
@@ -192,7 +198,7 @@ class MicrophysicsCommitResult:
 
 
 def commit_microphysics(before,surface,statein,prefix,*,mesh,config,domain,
-                        tracers,water_species,cumulative,group_states):
+                        tracers,water_species,cumulative,group_states,dtp):
     """Finalize four cap groups, then commit phase2 and refresh diagnostics.
 
     The generated timestep_final routines have no numerical scheme calls.
@@ -206,5 +212,7 @@ def commit_microphysics(before,surface,statein,prefix,*,mesh,config,domain,
     final_states = torch.ones_like(group_states)
     committed,result = commit_mpas_state(before,surface,statein,prefix.stateout,
         mesh=mesh,config=config,domain=domain,phase=CommitPhase.MICROPHYSICS,
-        tracers=tracers,water_species=water_species,cumulative=cumulative,sfcprop=None)
+        tracers=tracers,water_species=water_species,cumulative=cumulative,sfcprop=None,
+        # TEMPO's input: microphysics_post applied its tendency as gq0 + dtp * ten_q (reverse.py update_source).
+        update_source=prefix.stateout.gq0-dtp*prefix.interstitial["ten_q"])
     return MicrophysicsCommitResult(committed,result,final_states)

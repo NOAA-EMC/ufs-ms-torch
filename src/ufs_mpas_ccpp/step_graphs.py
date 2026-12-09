@@ -47,6 +47,7 @@ from typing import Any
 
 import torch
 from mpas_pytorch import _torch_compat as torch_compat
+from mpas_pytorch import devices
 from mpas_pytorch.cuda_graph_timestep import TimestepGraph, _copy_plan, boundary_changes
 from mpas_pytorch.atmosphere_model import (
     _finite_stamp_matches, _record_finite_stamp, _rebind_diagnostic_solve_receipt,
@@ -59,14 +60,30 @@ from mpas_pytorch.state import _TensorStamp
 from ufs_physics_common import cost_meter
 from ufs_physics_common.compaction import overflowed_regions, reset_overflow
 
-from .cycle import (COMPACTION_LOG, CoupledCycleState, frozen_seed_stream, prepare_step, run_coupled_cycle,
-    run_coupled_interval, step_variant)
+from .cycle import (COMPACTION_LOG, CoupledCycleState, all_finite, frozen_seed_stream, prepare_step,
+    run_coupled_cycle, run_coupled_interval, settle_compiled_heap, step_variant)
 from .distributed import all_ranks, consensus_regions
 from .runtime_policy import overflow_check_steps, raise_compaction, restore_point_on_host, step_graphs_enabled
 
 _PLAIN = (type(None), bool, int, float, str, bytes)
 # Steps run as ordinary steps, graphs recorded and replays, over the process (evidence of use).
 COUNTS = {"ordinary": 0, "recorded": 0, "replayed": 0, "capture_compiles": 0}
+
+
+class NonfiniteStepError(RuntimeError):
+    """A replay window ended with a nonfinite boundary. ``step`` is the first step whose ordinary rerun from the
+    window's restore point is nonfinite (``None`` if every ordinary rerun stayed finite: only the replays failed);
+    ``window_start`` is the step the runner's boundary was restored to."""
+
+    def __init__(self, message: str, *, step: int | None, window_start: int):
+        super().__init__(message)
+        self.step, self.window_start = step, window_start
+
+
+def _boundary_finite(boundary: Mapping[str, Any]) -> torch.Tensor:
+    """Device Boolean: every floating tensor of a flattened boundary is finite."""
+    values = [v for v in boundary.values() if isinstance(v, torch.Tensor) and v.is_floating_point() and v.numel()]
+    return all_finite(values) if values else torch.ones((), dtype=torch.bool)
 # Dynamo's refusal to compile while a CUDA graph records (torch 2.15 ``convert_frame.trace_frame``).
 CAPTURE_COMPILE_MESSAGE = "cannot JIT compile during CUDA graph capture"
 
@@ -343,12 +360,11 @@ class StepGraphRunner:
         """Drop the recorded graphs before an ordinary step: a graph keeps its private pool reserved,
         and an ordinary step beside it would need the eager peak on top of that reserve. Each variant
         records again at its next step (once per variant: after every variant ran an ordinary step,
-        none runs again unless the capacity is raised). On CUDA the freed pool returns to the device."""
+        none runs again unless the capacity is raised). On CUDA and XPU the freed pool returns to the device."""
         if not self.graphs:
             return
         self.graphs.clear()
-        if device.type == "cuda":
-            torch.cuda.empty_cache()
+        devices.empty_cache(device)
 
     def _restore_paths(self) -> list[str]:
         """Boundary tensors a window's replays may write (every steady key's step is considered), one
@@ -373,7 +389,7 @@ class StepGraphRunner:
         self._saved = {}
         saved = {k: torch.empty(self.boundary[k].size(), dtype=self.boundary[k].dtype,
                                 device="cpu" if host else self.boundary[k].device,
-                                pin_memory=host and self.boundary[k].is_cuda)
+                                pin_memory=host and devices.is_accelerator(self.boundary[k].device))
                  for k in self._restore_paths()}
         if saved:
             torch._foreach_copy_(list(saved.values()), [self.boundary[k] for k in saved], non_blocking=host)
@@ -397,18 +413,48 @@ class StepGraphRunner:
             raise RuntimeError("a step graph wrote a boundary tensor left out of its restore point")
         regions = consensus_regions(overflowed_regions(device), exchanger)
         if not regions:
+            # The replays' own output assertions are the dycore's; the schemes' checks are dropped inside compiled
+            # regions. One finite check of the whole boundary per window (a second host read, after the first).
+            if not all_ranks(bool(_boundary_finite(self.boundary)), exchanger):
+                self._restore_window(start)
+                self._locate_nonfinite(start, device, exchanger)
             return False
         for name in regions:
             COMPACTION_LOG.append((start["step"], raise_compaction(name)))
+        self._restore_window(start)
+        self._capacity_raised()
+        self.events.append((start["step"], "overflow"))
+        self.step = start["step"]
+        return True
+
+    def _restore_window(self, start: dict) -> None:
+        """Put the boundary back to the window's restore point (the steps it replayed are undone)."""
         if self._saved:
             torch._foreach_copy_([self.boundary[k] for k in self._saved], list(self._saved.values()),
                                  non_blocking=start["host"])
         _restamp_finite(self.boundary, start["finite"])
         self.stamps = self.live["stamps"] = restamp(self.boundary, self.named[start["key"]])  # new versions
-        self._capacity_raised()
-        self.events.append((start["step"], "overflow"))
-        self.step = start["step"]
-        return True
+
+    def _locate_nonfinite(self, start: dict, device: torch.device, exchanger: Any) -> None:
+        """Rerun a nonfinite window from its restore point with ordinary steps, check each, and raise
+        ``NonfiniteStepError`` naming the first nonfinite step. The runner's boundary stays at the window start."""
+        self._drop_graphs(device)  # an ordinary step runs beside no graph pool
+        dt = self.arguments["config"]["config_dt"]
+        leaves, template = {**self.boundary, **self.stamps}, self.template
+        end, self.step = self.step, start["step"]
+        for step in range(start["step"], end):
+            result = run_coupled_cycle(unflatten_state(template, leaves, step), **self.arguments)
+            output, stamps = flatten_state(result.state)
+            if not all_ranks(bool(_boundary_finite(output)), exchanger):
+                raise NonfiniteStepError(
+                    f"nonfinite coupled state after step {step} (forecast seconds {(step - 1) * dt}-{step * dt}); "
+                    f"the runner's boundary is the window start, step {start['step']}",
+                    step=step, window_start=start["step"])
+            leaves, template = {**output, **stamps}, result.state
+        raise NonfiniteStepError(
+            f"step-graph replays of steps {start['step']}-{end - 1} gave a nonfinite state, but ordinary "
+            f"steps from the same restore point stayed finite; the runner's boundary is step {start['step']}",
+            step=None, window_start=start["step"])
 
     def advance(self, previous: CoupledCycleState, *, duration_seconds: int) -> CoupledCycleState:
         """Advance ``duration_seconds`` with one recorded graph per step variant; returns the last state."""
@@ -440,6 +486,7 @@ class StepGraphRunner:
         exchanger = arguments["config"].get("_halo_exchanger")
         replays = 0
         while self.step < end_step:
+            settle_compiled_heap()  # the previous step's compiles (a no-op unless a graph was added)
             step = self.step
             key = step_variant(step, **arguments)
             if key not in self.steady:
@@ -462,6 +509,11 @@ class StepGraphRunner:
                     self.events.append((step, "overflow"))
                     continue
                 output, out_stamps = flatten_state(result.state)
+                if not all_ranks(bool(_boundary_finite(output)), exchanger):  # the boundary is still the step's input
+                    dt = arguments["config"]["config_dt"]
+                    raise NonfiniteStepError(f"nonfinite coupled state after step {step} (forecast seconds "
+                                             f"{(step - 1) * dt}-{step * dt}), an ordinary step",
+                                             step=step, window_start=step)
                 finite = _finite_paths(output)
                 out_named = stamp_names(output, out_stamps)
                 if all_ranks(not boundary_changes(self.boundary, output) and (
@@ -552,5 +604,6 @@ class StepGraphRunner:
             self.step += 1
             if replays >= overflow_check_steps() or self.step == end_step:
                 self._window_overflowed(device, exchanger)
+        settle_compiled_heap()  # the last step's, inside this call (a benchmark times each call)
         self._last = unflatten_state(self.template, {**self.boundary, **self.stamps}, self.step)
         return self._last

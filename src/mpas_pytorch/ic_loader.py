@@ -14,6 +14,7 @@ from typing import Any
 import numpy as np
 import torch
 
+from mpas_pytorch.distributed.setup import localize_rows, mesh_max, rows_per_rank
 from mpas_pytorch.config_defaults import (
     CONFIG_ALIASES,
     FORTRAN_DEFAULTS,
@@ -270,7 +271,8 @@ def _synthesize_cell_metric_fields(
             2,
             side.unsqueeze(-1).unsqueeze(-1).expand(n_cells, max_edges, 1, levels),
         ).squeeze(2)
-        picked = picked * valid.unsqueeze(-1).to(dtype=source.dtype)
+        # Unused slots hold +0 (a product with 0 would carry the sign of row 0's metric).
+        picked = torch.where(valid.unsqueeze(-1), picked, 0.0)
         pad = torch.zeros(
             (1, max_edges, levels), dtype=source.dtype, device=source.device
         )
@@ -518,7 +520,7 @@ def _trim_advective_stencil_fields(
         return
 
     current_width = min(widths)
-    active_width = int(torch.max(n_adv_cells).item())
+    active_width = int(mesh_max(torch.max(n_adv_cells)).item())
     target_width = max(1, min(current_width, active_width))
     if active_width > current_width:
         raise MpasConfigError(
@@ -565,7 +567,7 @@ def _trim_edge_neighbor_stencil_fields(
         return
 
     current_width = min(widths)
-    active_width = int(torch.max(n_edges_on_edge).item())
+    active_width = int(mesh_max(torch.max(n_edges_on_edge)).item())
     target_width = max(1, min(current_width, active_width))
     if active_width > current_width:
         raise MpasConfigError(
@@ -641,7 +643,7 @@ def _trim_cell_stencil_fields(
         return
 
     current_width = min(widths)
-    active_width = int(torch.max(n_edges_on_cell[:n_cells]).item())
+    active_width = int(mesh_max(torch.max(n_edges_on_cell[:n_cells])).item())
     target_width = max(1, min(current_width, active_width))
     if active_width > current_width:
         raise MpasConfigError(
@@ -774,7 +776,7 @@ def _synthesize_damping_coefs(
     existing = state.get("dss", mesh.get("dss"))
     if isinstance(existing, torch.Tensor):
         active = existing[:n_cells, :n_vert_levels]
-        if torch.any(active != 0):
+        if bool(mesh_max(torch.any(active != 0).to(torch.int64))):
             return
 
     zgrid = state.get("zgrid", mesh.get("zgrid"))
@@ -1216,13 +1218,20 @@ def _reorder_edge_tensor(
     return tensor
 
 
-def _copy_missing_fields(target: dict[str, Any], source_paths: list[Path]) -> None:
+def _read_fields(path, dtype, rows=None) -> dict[str, Any]:
+    fields = load_checkpoint(
+        str(path), dtype=dtype, validated_fields=_VALIDATED_RAW_FIELDS, rows=rows
+    )
+    if rows is not None:
+        localize_rows(fields, rows)
+    return fields
+
+
+def _copy_missing_fields(
+    target: dict[str, Any], source_paths: list[Path], rows=None
+) -> None:
     sources = [
-        load_checkpoint(
-            str(path),
-            dtype=floating_dtype(target),
-            validated_fields=_VALIDATED_RAW_FIELDS,
-        )
+        _read_fields(path, floating_dtype(target), rows)
         for path in source_paths
         if path.exists()
     ]
@@ -1317,8 +1326,39 @@ def load_initial_state(
     dtype: torch.dtype | str = torch.float64,
     experimental: bool = False,
     scalar_field_names: tuple[str, ...] | None = None,
+    rows: dict[str, torch.Tensor] | None = None,
+    group=None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Load raw IC/mesh; explicit tracer layouts require every named IC field."""
+    """Load raw IC/mesh; explicit tracer layouts require every named IC field.
+
+    ``rows`` (ascending zero-based global rows for ``nCells``, ``nEdges`` and ``nVertices``) loads only those
+    rows, as a mesh of its own: connectivity is renumbered to them (``distributed.setup.localize_rows``), and the
+    setup decisions that read every row are taken over ``group`` (Gloo; every rank of it loads its rows, and the
+    rows of all ranks cover the mesh). A row whose stencil leaves the rows read has wrong derived values; the
+    caller keeps only rows whose stencils stay inside.
+    """
+    if rows is None:
+        return _load_initial_state(init_path, grid_path, mesh_support_path, device=device, config=config,
+                                   dtype=dtype, experimental=experimental, scalar_field_names=scalar_field_names)
+    if mesh_support_path is not None:
+        raise ValueError("a row-subset load does not take a mesh support file")
+    with rows_per_rank(group):
+        return _load_initial_state(init_path, grid_path, None, device=device, config=config, dtype=dtype,
+                                   experimental=experimental, scalar_field_names=scalar_field_names, rows=rows)
+
+
+def _load_initial_state(
+    init_path,
+    grid_path,
+    mesh_support_path=None,
+    *,
+    device,
+    config,
+    dtype,
+    experimental,
+    scalar_field_names,
+    rows=None,
+):
     config = validate_config(config)
     dtype = resolve_dtype(dtype)
     validate_runtime_request(
@@ -1334,12 +1374,8 @@ def load_initial_state(
     if not grid_path.exists():
         raise FileNotFoundError(f"Grid file not found: {grid_path}")
 
-    init_raw = load_checkpoint(
-        str(init_path), dtype=dtype, validated_fields=_VALIDATED_RAW_FIELDS
-    )
-    raw_mesh = load_checkpoint(
-        str(grid_path), dtype=dtype, validated_fields=_VALIDATED_RAW_FIELDS
-    )
+    init_raw = _read_fields(init_path, dtype, rows)
+    raw_mesh = _read_fields(grid_path, dtype, rows)
     _check_required_init_fields(init_raw)
     _check_mesh_dim_consistency(init_raw, raw_mesh)
     runtime_mesh = copy.deepcopy(raw_mesh)
@@ -1401,7 +1437,7 @@ def load_initial_state(
     source_paths = [init_path, grid_path]
     if support_path is not None:
         source_paths.append(support_path)
-    _copy_missing_fields(state, source_paths)
+    _copy_missing_fields(state, source_paths, rows)
     _convert_ic_fields(state, scalar_field_names)
 
     padded_state = _pad_indexed_tensors(

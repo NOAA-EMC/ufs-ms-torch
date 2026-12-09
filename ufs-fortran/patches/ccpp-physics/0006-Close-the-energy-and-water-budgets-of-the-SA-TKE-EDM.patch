@@ -1,0 +1,776 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Xiaoxu Tian <ianicweather@gmail.com>
+Date: Wed, 9 Dec 2026 10:08:12 -0500
+Subject: [PATCH] Close the energy and water budgets of the SA-TKE-EDMF PBL
+
+satmedmfvdifq now conserves the mass, water and energy it moves:
+
+- Apply the surface water flux and the surface momentum impulse on the
+  pressure-layer mass of the entry state; transport TKE on the dry mass.
+- Integrate the TKE dissipation over the predictor substeps, pair the shear
+  production with the work of the implicit momentum solve, keep the TKE floor
+  free of artificial dissipation, and limit stable eddy transport by the TKE
+  that is available.
+- Carry the enthalpy of water vapour in the diffusion and the mass-flux heat
+  equations with the heat capacity of the mixture, relative to the
+  physics-entry temperature (tref), with the heat capacities of the dycore's
+  constant-kappa thermodynamics.
+- Take the heat of the surface vapour flux from its donor: the canopy and the
+  ground of the land fraction (land_vapor_flux, land_vapor_heat_flux from
+  Noah-MP, weighted with landfrac when frac_grid is on) and the water and ice
+  surfaces.
+- Conserve the phase energy of the negative-liquid borrowing.
+- Read the longwave heating rate of the physics step after the surface
+  longwave update (updated_tendency_of_air_temperature_due_to_longwave_
+  heating_on_physics_timestep), not the rate of the radiation step.
+---
+ physics/PBL/SATMEDMF/satmedmfvdifq.F    | 509 ++++++++++++++++++++----
+ physics/PBL/SATMEDMF/satmedmfvdifq.meta |  43 +-
+ 2 files changed, 468 insertions(+), 84 deletions(-)
+
+diff --git a/physics/PBL/SATMEDMF/satmedmfvdifq.F b/physics/PBL/SATMEDMF/satmedmfvdifq.F
+index cc6902b..b3ee86b 100644
+--- a/physics/PBL/SATMEDMF/satmedmfvdifq.F
++++ b/physics/PBL/SATMEDMF/satmedmfvdifq.F
+@@ -102,7 +102,8 @@
+      &     ntqv,dtend,dtidx,index_of_temperature,index_of_x_wind,       &
+      &     index_of_y_wind,index_of_process_pbl,gen_tend,ldiag3d,       &
+      &     ten_t, ten_u, ten_v,                                         &
+-     &     errmsg,errflg)
++     &     errmsg,errflg,tref,frac_grid,landfrac,
++     &     land_vapor_heat_flux,land_vapor_flux)
+ 
+ !
+       use machine  , only : kind_phys
+@@ -131,6 +132,12 @@
+      &                     cfrt(:), cclu(:), cpopu(:)
+       !----------------------------------------------
+       real(kind=kind_phys), intent(inout) :: rtg(:,:,:),    tkeh(:,:)
++      real(kind=kind_phys), intent(in) :: tref(:,:)
++      logical, intent(in) :: frac_grid
++      real(kind=kind_phys), intent(in) :: landfrac(:)
++      real(kind=kind_phys), intent(in), optional ::
++     & land_vapor_heat_flux(:),land_vapor_flux(:)
++      real(kind=kind_phys) :: canopy_weight
+       real(kind=kind_phys), intent(in) ::                               &
+      &                     u1(:,:),     v1(:,:),                        &
+      &                     usfco(:),    vsfco(:),                       &
+@@ -217,14 +224,22 @@
+ !
+       real(kind=kind_phys) zi(im,km+1),  zl(im,km),   zm(im,km),
+      &                     xkzo(im,km-1),xkzmo(im,km-1),
+-     &                     xkzm_hx(im),  xkzm_mx(im), tkmnz(im,km-1),
++     &                     xkzm_hx(im),  xkzm_mx(im), tkmnz(im,km),
+      &                     rdzt(im,km-1),rlmnz(im,km),
+      &                     al(im,km-1),  ad(im,km),   au(im,km-1),
+      &                     f1(im,km),    f2(im,km*(ntrac-1))
++      real(kind=kind_phys) native_rhs(im,km),native_upper(im,km-1),
++     &                     native_t(im,km),
++     &                     native_exchange(im,km),native_flux,native_h
++      real(kind=kind_phys) mf_mu,mf_flow,mf_e0,mf_e1,mf_mass,
++     &                     mf_v0,mf_v1,mf_t0,mf_t1
++      integer mf_branch,native_count,native_slot(5),native_j,native_n
++      real(kind=kind_phys) native_cp(5),native_c0,native_c1,
++     &                     mf_q0(ntrac),mf_q1(ntrac),native_carrier
+ !
+       real(kind=kind_phys) elm(im,km),   ele(im,km),
+      &                     ckz(im,km),   chz(im,km),
+-     &                     diss(im,km-1),prod(im,km-1),
++     &                     diss(im,km-1),prod(im,km),
+      &                     bf(im,km-1),  shr2(im,km-1), wush(im,km),
+      &                     xlamue(im,km-1), xlamde(im,km-1),
+      &                     gotvx(im,km), rlam(im,km-1)
+@@ -248,6 +263,15 @@
+      &                     qh(im,km-1,ntrac-1),
+      &                     q_diff(im,0:km-1,ntrac-1)
+       real(kind=kind_phys) rrkp, phkp
++      real(kind=kind_phys) upbl(im,km),vpbl(im,km),shpair(im,km)
++      real(kind=kind_phys) pair_c,pair_p,pair_fu,pair_fv
++      real(kind=kind_phys) pair_du,pair_dv,pair_work
++      real(kind=kind_phys) b_face(im,km-1),b_cost(im,km-1)
++      real(kind=kind_phys) b_other(im,km),b_ratio(im,km-1)
++      real(kind=kind_phys) b_factor(im,km-1),b_limited(im,km-1)
++      real(kind=kind_phys) b_scales(im,km),b_prods(im,km)
++      real(kind=kind_phys) b_current(im,km)
++      real(kind=kind_phys) b_available
+       real(kind=kind_phys) tsumn(im), tsump(im), rtnp(im)
+       real(kind=kind_phys) sfcpbl(im), vez0fun(im)
+ !
+@@ -413,6 +437,20 @@
+ !
+ !************************************************************************
+ ! Initialize CCPP error handling variables
++      if(present(land_vapor_heat_flux).neqv.
++     &   present(land_vapor_flux)) then
++        errmsg='Canopy vapour heat and mass must be supplied together'
++        errflg=1
++        return
++      endif
++      if(present(land_vapor_heat_flux)) then
++        if(size(land_vapor_heat_flux)/=im.or.
++     &     size(land_vapor_flux)/=im) then
++          errmsg='Canopy exchange requires a full rank-local batch'
++          errflg=1
++          return
++        endif
++      endif
+       errmsg = ''
+       errflg = 0
+       rtg(:,:,:) = 0.
+@@ -1866,6 +1904,108 @@
+ 
+       endif !do_canopy .and. cplaqm
+ 
++!> ## Prepare the actual momentum solution before TKE production.
++! Its operands do not change during the intervening tracer solves.
++      do i=1,im
++         ad(i,1) = 1.0 + dt2*rho_a(i)*g/del(i,1)*stress(i)/spd1(i)
++         f1(i,1) = u1(i,1)
++         f2(i,1) = v1(i,1)
++      enddo
++c
++      do k = 1,km1
++        do i=1,im
++          dtodsd  = dt2/del(i,k)
++          dtodsu  = dt2/del(i,k+1)
++          dsig    = prsl(i,k)-prsl(i,k+1)
++          rdz     = rdzt(i,k)
++          tem1    = dsig * dku(i,k) * rdz
++          dsdz2   = tem1*rdz
++          au(i,k) = -dtodsd*dsdz2
++          al(i,k) = -dtodsu*dsdz2
++          ad(i,k) = ad(i,k)-au(i,k)
++          ad(i,k+1)= 1.-al(i,k)
++          tem2    = dsig * rdz
++!
++          if(pcnvflg(i) .and. k < kpbl(i)) then
++             ptem      = 0.5 * tem2 * xmf(i,k)
++             ptem1     = dtodsd * ptem
++             ptem2     = dtodsu * ptem
++             tem       = u1(i,k) + u1(i,k+1)
++             ptem      = ucko(i,k) + ucko(i,k+1)
++             f1(i,k)   = f1(i,k) - (ptem - tem) * ptem1
++             f1(i,k+1) = u1(i,k+1) + (ptem - tem) * ptem2
++             tem       = v1(i,k) + v1(i,k+1)
++             ptem      = vcko(i,k) + vcko(i,k+1)
++             f2(i,k)   = f2(i,k) - (ptem - tem) * ptem1
++             f2(i,k+1) = v1(i,k+1) + (ptem - tem) * ptem2
++          else
++             f1(i,k+1) = u1(i,k+1)
++             f2(i,k+1) = v1(i,k+1)
++          endif
++!
++          if(scuflg(i)) then
++            if(k >= mrad(i) .and. k < krad(i)) then
++              ptem      = 0.5 * tem2 * xmfd(i,k)
++              ptem1     = dtodsd * ptem
++              ptem2     = dtodsu * ptem
++              tem       = u1(i,k) + u1(i,k+1)
++              ptem      = ucdo(i,k) + ucdo(i,k+1)
++              f1(i,k)   = f1(i,k) + (ptem - tem) *ptem1
++              f1(i,k+1) = f1(i,k+1) - (ptem - tem) *ptem2
++              tem       = v1(i,k) + v1(i,k+1)
++              ptem      = vcdo(i,k) + vcdo(i,k+1)
++              f2(i,k)   = f2(i,k) + (ptem - tem) * ptem1
++              f2(i,k+1) = f2(i,k+1) - (ptem - tem) * ptem2
++            endif
++          endif
++!
++        enddo
++      enddo
++c
++!> - Call tridi2() to solve tridiagonal problem for momentum
++c
++      call tridi2(im,km,al,ad,au,f1,f2,au,f1,f2)
++
++      upbl = f1
++      vpbl = f2(:,1:km)
++      shpair = 0.0_kind_phys
++      do k = 1,km1
++        do i = 1,im
++          dsig = prsl(i,k)-prsl(i,k+1)
++          rdz = rdzt(i,k)
++          pair_c = dsig*dku(i,k)*rdz*rdz
++          pair_p = 0.5_kind_phys*(dsig*rdz)
++          pair_fu = -pair_c*(upbl(i,k+1)-upbl(i,k))
++          pair_fv = -pair_c*(vpbl(i,k+1)-vpbl(i,k))
++          if(pcnvflg(i) .and. k < kpbl(i)) then
++            pair_du = (ucko(i,k)+ucko(i,k+1))-
++     &                (u1(i,k)+u1(i,k+1))
++            pair_dv = (vcko(i,k)+vcko(i,k+1))-
++     &                (v1(i,k)+v1(i,k+1))
++            pair_fu = pair_fu + pair_p*xmf(i,k)*pair_du
++            pair_fv = pair_fv + pair_p*xmf(i,k)*pair_dv
++          endif
++          if(scuflg(i) .and. k >= mrad(i) .and. k < krad(i)) then
++            pair_du = (ucdo(i,k)+ucdo(i,k+1))-
++     &                (u1(i,k)+u1(i,k+1))
++            pair_dv = (vcdo(i,k)+vcdo(i,k+1))-
++     &                (v1(i,k)+v1(i,k+1))
++            pair_fu = pair_fu - pair_p*xmfd(i,k)*pair_du
++            pair_fv = pair_fv - pair_p*xmfd(i,k)*pair_dv
++          endif
++          pair_du = 0.5_kind_phys*(u1(i,k+1)+upbl(i,k+1))-
++     &              0.5_kind_phys*(u1(i,k)+upbl(i,k))
++          pair_dv = 0.5_kind_phys*(v1(i,k+1)+vpbl(i,k+1))-
++     &              0.5_kind_phys*(v1(i,k)+vpbl(i,k))
++          pair_work = 0.0_kind_phys-pair_du*pair_fu
++          pair_work = pair_work-pair_dv*pair_fv
++          pair_work = 0.5_kind_phys*pair_work
++          shpair(i,k) = shpair(i,k)+pair_work
++          shpair(i,k+1) = shpair(i,k+1)+pair_work
++        enddo
++      enddo
++      shpair = shpair/(del*(1.0_kind_phys-q1(:,:,1)))
++!
+ !> ## Compute TKE.
+ !!  - Compute a minimum TKE deduced from background diffusivity for momentum.
+ !
+@@ -2016,6 +2156,11 @@
+             endif
+             shrp = shrp + ptem1 + ptem2
+           endif
++          if(.not. sa3dtke) then
++            shrp = shpair(i,k)
++            if(k == 1) shrp = shrp + 0.5_kind_phys*
++     &        (stress(i)*ustar(i)*phims(i)/(vk*zl(i,1)))
++          endif
+           if(tte_edmf) then
+             if(buop > 0.) then
+               prod(i,k) = 2. * buop + shrp
+@@ -2031,6 +2176,8 @@
+ !----------------------------------------------------------------------
+ !>  - First predict te due to te production & dissipation(diss)
+ !
++! Integrate the rate consumed by dissipative heating over all substeps.
++      if(.not. tte_edmf) diss = 0.0_kind_phys
+       if(sa3dtke) then
+ !The following is for SA-3D-TKE
+        dtn = dt2 / float(ndt)
+@@ -2046,9 +2193,12 @@
+            ptem2= tem2 / ele_les(i,k)
+            ptem=(1.0-pftke(i))*ptem2+pftke(i)*ptem1
+            disste = ptem * te(i,k) * tem
+-           tem1 = prod(i,k) + te(i,k) / dtn
++! Dissipation cannot withdraw the protected background reservoir.
++           tem1 = prod(i,k)+def_3(i,k)
++     &          +(te(i,k)-tkmnz(i,k))/dtn
+            disste=max(min(disste, tem1), 0.)
+-           if(.not. tte_edmf) diss(i,k) = disste
++           if(.not. tte_edmf)
++     &         diss(i,k) = diss(i,k) + disste
+ !          tem=2.0*def_3(i,k)
+            tem=def_3(i,k)
+ !          tem=min(tem,1.0)
+@@ -2059,23 +2209,79 @@
+        enddo
+        enddo
+       else
++       prod(:,km) = shpair(:,km)
++       tkmnz(:,km) = 0.0_kind_phys
+        dtn = dt2 / float(ndt)
++! Stable mixing must withdraw existing energy, not a later floor reset.
++       if(.not. tte_edmf) then
++         b_face=max(dkt(:,1:km1)*bf,0.0_kind_phys)
++         b_cost(:,1)=0.5_kind_phys*b_face(:,1)
++         do k=2,km1
++           b_cost(:,k)=0.5_kind_phys*b_face(:,k)+
++     &                    0.5_kind_phys*b_face(:,k-1)
++         enddo
++         b_other(:,1:km1)=prod(:,1:km1)+b_cost
++         b_other(:,km)=prod(:,km)
++         b_scales=0.0_kind_phys
++         b_prods=0.0_kind_phys
++       endif
+        do n = 1, ndt
+-       do k = 1,km1
++       b_current=prod
++       if(.not. tte_edmf) then
++         do k=1,km1
++           do i=1,im
++             b_available=max((te(i,k)-tkmnz(i,k))/dtn+
++     &                        b_other(i,k),0.0_kind_phys)
++             b_ratio(i,k)=1.0_kind_phys
++             if(b_cost(i,k)>0.0_kind_phys) b_ratio(i,k)=
++     &         min(b_available/b_cost(i,k),1.0_kind_phys)
++           enddo
++         enddo
++         do k=1,km1
++           do i=1,im
++             b_factor(i,k)=b_ratio(i,k)
++             if(k<km1) b_factor(i,k)=
++     &         min(b_factor(i,k),b_ratio(i,k+1))
++             if(b_face(i,k)<=0.0_kind_phys)
++     &         b_factor(i,k)=1.0_kind_phys
++           enddo
++         enddo
++         b_limited=b_face*b_factor
++         b_current(:,1)=b_other(:,1)-
++     &                    0.5_kind_phys*b_limited(:,1)
++         do k=2,km1
++           b_current(:,k)=b_other(:,k)-
++     &       (0.5_kind_phys*b_limited(:,k)+
++     &        0.5_kind_phys*b_limited(:,k-1))
++         enddo
++         b_current(:,km)=b_other(:,km)
++         b_scales(:,1:km1)=b_scales(:,1:km1)+b_factor
++         b_prods=b_prods+b_current
++       endif
++       do k = 1,km
+         do i=1,im
+            tem = sqrt(te(i,k))
+-           ptem = ce0 / ele(i,k)
++           ptem = 0.0_kind_phys
++           if(k < km) ptem = ce0 / ele(i,k)
+            disste = ptem * te(i,k) * tem
+-           tem1 = prod(i,k) + te(i,k) / dtn
++           tem1 = b_current(i,k)
++     &          +(te(i,k)-tkmnz(i,k))/dtn
+            disste = max(min(disste, tem1), 0.)
+-           if(.not. tte_edmf) diss(i,k) = disste
+-           te(i,k) = te(i,k) + dtn * (prod(i,k)-disste)
++           if(.not. tte_edmf .and. k < km)
++     &         diss(i,k) = diss(i,k) + disste
++           te(i,k) = te(i,k) + dtn * (b_current(i,k)-disste)
+            te(i,k) = max(te(i,k), tkmnz(i,k))
+ !          te(i,k) = max(te(i,k), tkmin)
+         enddo
+        enddo
+        enddo
++       if(.not. tte_edmf) then
++         dkt(:,1:km1)=dkt(:,1:km1)*
++     &               (b_scales(:,1:km1)/float(ndt))
++         prod=b_prods/float(ndt)
++       endif
+       endif !sa3dtke
++      if(.not. tte_edmf) diss = diss / float(ndt)
+ !
+ ! TKE dissipation for dissipative heating computation in TTE-EDMF
+ !
+@@ -2267,8 +2473,8 @@
+ !
+       do k = 1,km1
+         do i=1,im
+-          dtodsd  = dt2/del(i,k)
+-          dtodsu  = dt2/del(i,k+1)
++          dtodsd  = dt2/(del(i,k)*(1.0_kind_phys-q1(i,k,1)))
++          dtodsu  = dt2/(del(i,k+1)*(1.0_kind_phys-q1(i,k+1,1)))
+           dsig    = prsl(i,k)-prsl(i,k+1)
+           rdz     = rdzt(i,k)
+           tem1    = dsig * dkq(i,k) * rdz
+@@ -2339,7 +2545,8 @@ c
+           endif
+           if((pcnvflg(i) .or. scuflg(i)) .and.
+      &       (k >= kbx .and. k <= kmx)) then
+-            tem = f1(i,k) * del(i,k) * gravi
++            tem = f1(i,k) * (del(i,k)*
++     &            (1.0_kind_phys-q1(i,k,1))) * gravi
+             if(f1(i,k) < 0.) tsumn(i) = tsumn(i) + tem
+             if(f1(i,k) > 0.) tsump(i) = tsump(i) + tem
+           endif
+@@ -2394,7 +2601,8 @@ c
+       enddo
+       do k = 1,km
+         do i = 1,im
+-          tem = f1(i,k) * del(i,k) * gravi
++          tem = f1(i,k) * (del(i,k)*
++     &          (1.0_kind_phys-q1(i,k,1))) * gravi
+           if(f1(i,k) < 0.) tsumn(i) = tsumn(i) + tem
+           if(f1(i,k) > 0.) tsump(i) = tsump(i) + tem
+         enddo
+@@ -2443,8 +2651,8 @@ c
+ c
+       do i=1,im
+          ad(i,1) = 1.
+-         f1(i,1) = t1(i,1)   + dtdz1(i) * heat(i)
+-         f2(i,1) = q1(i,1,1) + dtdz1(i) * evap(i)
++         f1(i,1) = t1(i,1)   + dt2*rho_a(i)*g/del(i,1)*heat(i)
++         f2(i,1) = q1(i,1,1) + dt2*rho_a(i)*g/del(i,1)*evap(i)
+       enddo
+       if(ntrac1 >= 2) then
+         do n = 2, ntrac1
+@@ -2566,7 +2774,194 @@ c
+ c
+ !> - Call tridin() to solve tridiagonal problem for heat and moisture
+ c
++      native_rhs = f1
++      native_upper = au
+       call tridin(im,km,ntrac1,al,ad,au,f1,f2,au,f1,f2)
++! Constant-kappa species calorics; ntcw/ntiw/ntrw index the consumed table.
++      native_count=0
++      if(ntcw>0) then
++        native_count=native_count+1
++        native_slot(native_count)=ntcw
++        native_cp(native_count)=0._kind_phys
++      endif
++      if(ntrw>0) then
++        native_count=native_count+1
++        native_slot(native_count)=ntrw
++        native_cp(native_count)=0._kind_phys
++      endif
++      if(ntiw>0) then
++        native_count=native_count+1
++        native_slot(native_count)=ntiw
++        native_cp(native_count)=0._kind_phys
++      endif
++! The TEMPO packed table adds snow and graupel at slots five and six.
++      if(ntrac==10.and.ntcw==2.and.ntrw==4.and.ntiw==3) then
++        native_slot(4:5)=(/5,6/)
++        native_cp(4:5)=0._kind_phys
++        native_count=5
++      endif
++! Native ED vapor enthalpy RHS: use the actual solved water flux.
++      native_exchange = 0._kind_phys
++      do k=1,km
++        do i=1,im
++          native_c0=(cp-rd)*(1._kind_phys-q1(i,k,1))
++     &      +((cp-rd)*(rv/rd))*q1(i,k,1)
++          do native_j=1,native_count
++            native_n=native_slot(native_j)
++            native_c0=native_c0+native_cp(native_j)*q1(i,k,native_n)
++          enddo
++          native_t(i,k)=tref(i,k)+cp*(t1(i,k)-tref(i,k))/native_c0
++        enddo
++      enddo
++      do k=1,km1
++        do i=1,im
++          native_flux=(prsl(i,k)-prsl(i,k+1))*dkt(i,k)
++     &      *rdzt(i,k)*rdzt(i,k)/g*(f2(i,k+1)-f2(i,k))
++          native_h=0.5_kind_phys*(native_t(i,k)+native_t(i,k+1))
++          mf_e0=(rv*tref(i,k)+((cp-rd)*(rv/rd)+rv)
++     &      *(native_h-tref(i,k)))*native_flux
++          mf_e1=-(rv*tref(i,k+1)+((cp-rd)*(rv/rd)+rv)
++     &      *(native_h-tref(i,k+1)))*native_flux
++          do native_j=1,native_count
++            native_n=native_slot(native_j)
++            is=(native_n-1)*km
++            native_flux=(prsl(i,k)-prsl(i,k+1))*dkt(i,k)
++     &        *rdzt(i,k)*rdzt(i,k)/g*(f2(i,k+1+is)-f2(i,k+is))
++            mf_e0=mf_e0+native_cp(native_j)
++     &        *(native_h-tref(i,k))*native_flux
++            mf_e1=mf_e1-native_cp(native_j)
++     &        *(native_h-tref(i,k+1))*native_flux
++          enddo
++          native_exchange(i,k)=native_exchange(i,k)+mf_e0
++          native_exchange(i,k+1)=native_exchange(i,k+1)+mf_e1
++        enddo
++      enddo
++      do k=1,km
++        do i=1,im
++          native_rhs(i,k)=native_rhs(i,k)
++     &      +dt2*native_exchange(i,k)/(cp*(del(i,k)/g))
++        enddo
++      enddo
++! Native plume vapor enthalpy, before the same implicit heat solve.
++      native_exchange=0._kind_phys
++      do k=1,km1
++        do i=1,im
++          mf_mu=(prsl(i,k)-prsl(i,k+1))*rdzt(i,k)/g
++          mf_flow=0._kind_phys
++          kmx=max(kpbl(i),krad(i))
++          if((pcnvflg(i).or.scuflg(i)).and.k<kmx) then
++            mf_flow=-mf_mu*(xmf(i,k)-xmfd(i,k))*q_half(i,k,1)
++          endif
++          native_h=0.5_kind_phys*(native_t(i,k)+native_t(i,k+1))
++          mf_e0=(rv*tref(i,k)+((cp-rd)*(rv/rd)+rv)
++     &      *(native_h-tref(i,k)))*mf_flow
++          mf_e1=(rv*tref(i,k+1)+((cp-rd)*(rv/rd)+rv)
++     &      *(native_h-tref(i,k+1)))*mf_flow
++          native_carrier=0._kind_phys
++          if((pcnvflg(i).or.scuflg(i)).and.k<kmx) then
++            native_carrier=-mf_mu*(xmf(i,k)-xmfd(i,k))
++          endif
++          do native_j=1,native_count
++            native_n=native_slot(native_j)
++            mf_flow=0._kind_phys
++            if((pcnvflg(i).or.scuflg(i)).and.k<kmx) then
++              mf_flow=native_carrier*q_half(i,k,native_n)
++            endif
++            mf_e0=mf_e0+native_cp(native_j)
++     &        *(native_h-tref(i,k))*mf_flow
++            mf_e1=mf_e1+native_cp(native_j)
++     &        *(native_h-tref(i,k+1))*mf_flow
++          enddo
++          do mf_branch=1,2
++            mf_v0=0._kind_phys
++            mf_v1=0._kind_phys
++            mf_t0=tref(i,k)
++            mf_t1=tref(i,k+1)
++            mf_mass=0._kind_phys
++            mf_q0=0._kind_phys
++            mf_q1=0._kind_phys
++            if(mf_branch==1) then
++              if(pcnvflg(i).and.k<kpbl(i)) then
++                mf_v0=qcko(i,k,1)
++                mf_v1=qcko(i,k+1,1)
++                mf_t0=tcko(i,k)
++                mf_t1=tcko(i,k+1)
++                mf_mass=0.5_kind_phys*mf_mu*xmf(i,k)
++                mf_q0=qcko(i,k,:)
++                mf_q1=qcko(i,k+1,:)
++              endif
++            else
++              if(scuflg(i).and.k>=mrad(i).and.k<krad(i)) then
++                mf_v0=qcdo(i,k,1)
++                mf_v1=qcdo(i,k+1,1)
++                mf_t0=tcdo(i,k)
++                mf_t1=tcdo(i,k+1)
++                mf_mass=0.5_kind_phys*mf_mu*(-xmfd(i,k))
++                mf_q0=qcdo(i,k,:)
++                mf_q1=qcdo(i,k+1,:)
++              endif
++            endif
++            native_c0=(cp-rd)*(1._kind_phys-mf_v0)
++     &        +((cp-rd)*(rv/rd))*mf_v0
++            native_c1=(cp-rd)*(1._kind_phys-mf_v1)
++     &        +((cp-rd)*(rv/rd))*mf_v1
++            do native_j=1,native_count
++              native_n=native_slot(native_j)
++              native_c0=native_c0
++     &          +native_cp(native_j)*mf_q0(native_n)
++              native_c1=native_c1
++     &          +native_cp(native_j)*mf_q1(native_n)
++            enddo
++            mf_t0=tref(i,k)+cp*(mf_t0-tref(i,k))/native_c0
++            mf_t1=tref(i,k+1)+cp*(mf_t1-tref(i,k+1))/native_c1
++            mf_flow=mf_mass*(mf_v0+mf_v1)
++            mf_e0=mf_e0+rv*tref(i,k)*mf_flow
++     &        +((cp-rd)*(rv/rd)+rv)*mf_mass*(mf_v0*(mf_t0-tref(i,k))
++     &        +mf_v1*(mf_t1-tref(i,k)))
++            mf_e1=mf_e1+rv*tref(i,k+1)*mf_flow
++     &        +((cp-rd)*(rv/rd)+rv)*mf_mass*(mf_v0*(mf_t0-tref(i,k+1))
++     &        +mf_v1*(mf_t1-tref(i,k+1)))
++            do native_j=1,native_count
++              native_n=native_slot(native_j)
++              mf_e0=mf_e0+native_cp(native_j)*mf_mass
++     &          *(mf_q0(native_n)*(mf_t0-tref(i,k))
++     &          +mf_q1(native_n)*(mf_t1-tref(i,k)))
++              mf_e1=mf_e1+native_cp(native_j)*mf_mass
++     &          *(mf_q0(native_n)*(mf_t0-tref(i,k+1))
++     &          +mf_q1(native_n)*(mf_t1-tref(i,k+1)))
++            enddo
++          enddo
++          native_exchange(i,k)=native_exchange(i,k)-mf_e0
++          native_exchange(i,k+1)=native_exchange(i,k+1)+mf_e1
++        enddo
++      enddo
++      do k=1,km
++        do i=1,im
++          native_rhs(i,k)=native_rhs(i,k)
++     &      +dt2*native_exchange(i,k)/(cp*(del(i,k)/g))
++        enddo
++      enddo
++! End native plume vapor enthalpy.
++! Native surface vapor enthalpy.
++      do i=1,im
++        native_flux=prsl(i,1)/(rd*t1(i,1)
++     &    *(1._kind_phys+fv*max(q1(i,1,1),qmin)))*evap(i)
++        native_h=(rv*tref(i,1)+((cp-rd)*(rv/rd)+rv)
++     &    *(native_t(i,1)-tref(i,1)))*native_flux
++        if(present(land_vapor_heat_flux).and.
++     &     present(land_vapor_flux)) then
++          canopy_weight=1._kind_phys
++          if(frac_grid) canopy_weight=landfrac(i)
++          native_h=native_h+canopy_weight*(land_vapor_heat_flux(i)
++     &      -(hvap+((cp-rd)*(rv/rd)+rv)
++     &      *(native_t(i,1)-273.16_kind_phys))*land_vapor_flux(i))
++        endif
++        native_rhs(i,1)=native_rhs(i,1)
++     &    +dt2*native_h/(cp*(del(i,1)/g))
++      enddo
++! End native surface vapor enthalpy.
++      call tridi1(im,km,al,ad,native_upper,native_rhs,au,f1)
++! End native ED vapor enthalpy RHS.
+ !
+ ! Negative moisture is set to zero after borrowing it from
+ !   positive values within the mass-flux transport layers
+@@ -2699,14 +3094,17 @@ c
+             if((pcnvflg(i) .or. scuflg(i)) .and.
+      &         (k >= kbx .and. k <= kmx)) then
+               if(f2(i,k+is) < 0.) then
++                tem1 = (hvap-rv*273.16_kind_phys
++     &            +((cp-rd)*(rv/rd))
++     &            *(tref(i,k)-273.16_kind_phys))/cp
+                 tem = f2(i,k) + f2(i,k+is)
+                 if(tem >= 0.0) then
+                   f2(i,k) = tem
+-                  f1(i,k) = f1(i,k) - elocp * f2(i,k+is)
++                  f1(i,k) = f1(i,k) - tem1 * f2(i,k+is)
+                   f2(i,k+is) = 0.
+                 elseif (f2(i,k) > 0.0) then
+                   f2(i,k+is) = tem
+-                  f1(i,k) = f1(i,k) + elocp * f2(i,k)
++                  f1(i,k) = f1(i,k) + tem1 * f2(i,k)
+                   f2(i,k) = 0.
+                 endif
+               endif
+@@ -2736,14 +3134,17 @@ c
+             if((pcnvflg(i) .or. scuflg(i)) .and.
+      &         (k >= kbx .and. k <= kmx)) then
+               if(f2(i,k+is) < 0.) then
++                tem1 = (hvap-rv*273.16_kind_phys
++     &            +((cp-rd)*(rv/rd))
++     &            *(tref(i,k)-273.16_kind_phys))/cp
+                 tem = f2(i,k) + f2(i,k+is)
+                 if(tem >= 0.0) then
+                   f2(i,k) = tem
+-                  f1(i,k) = f1(i,k) - elocp * f2(i,k+is)
++                  f1(i,k) = f1(i,k) - tem1 * f2(i,k+is)
+                   f2(i,k+is) = 0.
+                 elseif (f2(i,k) > 0.0) then
+                   f2(i,k+is) = tem
+-                  f1(i,k) = f1(i,k) + elocp * f2(i,k)
++                  f1(i,k) = f1(i,k) + tem1 * f2(i,k)
+                   f2(i,k) = 0.
+                 endif
+               endif
+@@ -2952,67 +3353,9 @@ c
+         endif
+       endif
+ c
+-!> ## Compute tridiagonal matrix elements for momentum
+-c
+-      do i=1,im
+-         ad(i,1) = 1.0 + dtdz1(i) * stress(i) / spd1(i)
+-         f1(i,1) = u1(i,1)
+-         f2(i,1) = v1(i,1)
+-      enddo
+-c
+-      do k = 1,km1
+-        do i=1,im
+-          dtodsd  = dt2/del(i,k)
+-          dtodsu  = dt2/del(i,k+1)
+-          dsig    = prsl(i,k)-prsl(i,k+1)
+-          rdz     = rdzt(i,k)
+-          tem1    = dsig * dku(i,k) * rdz
+-          dsdz2   = tem1*rdz
+-          au(i,k) = -dtodsd*dsdz2
+-          al(i,k) = -dtodsu*dsdz2
+-          ad(i,k) = ad(i,k)-au(i,k)
+-          ad(i,k+1)= 1.-al(i,k)
+-          tem2    = dsig * rdz
+-!
+-          if(pcnvflg(i) .and. k < kpbl(i)) then
+-             ptem      = 0.5 * tem2 * xmf(i,k)
+-             ptem1     = dtodsd * ptem
+-             ptem2     = dtodsu * ptem
+-             tem       = u1(i,k) + u1(i,k+1)
+-             ptem      = ucko(i,k) + ucko(i,k+1)
+-             f1(i,k)   = f1(i,k) - (ptem - tem) * ptem1
+-             f1(i,k+1) = u1(i,k+1) + (ptem - tem) * ptem2
+-             tem       = v1(i,k) + v1(i,k+1)
+-             ptem      = vcko(i,k) + vcko(i,k+1)
+-             f2(i,k)   = f2(i,k) - (ptem - tem) * ptem1
+-             f2(i,k+1) = v1(i,k+1) + (ptem - tem) * ptem2
+-          else
+-             f1(i,k+1) = u1(i,k+1)
+-             f2(i,k+1) = v1(i,k+1)
+-          endif
+-!
+-          if(scuflg(i)) then
+-            if(k >= mrad(i) .and. k < krad(i)) then
+-              ptem      = 0.5 * tem2 * xmfd(i,k)
+-              ptem1     = dtodsd * ptem
+-              ptem2     = dtodsu * ptem
+-              tem       = u1(i,k) + u1(i,k+1)
+-              ptem      = ucdo(i,k) + ucdo(i,k+1)
+-              f1(i,k)   = f1(i,k) + (ptem - tem) *ptem1
+-              f1(i,k+1) = f1(i,k+1) - (ptem - tem) *ptem2
+-              tem       = v1(i,k) + v1(i,k+1)
+-              ptem      = vcdo(i,k) + vcdo(i,k+1)
+-              f2(i,k)   = f2(i,k) + (ptem - tem) * ptem1
+-              f2(i,k+1) = f2(i,k+1) - (ptem - tem) * ptem2
+-            endif
+-          endif
+-!
+-        enddo
+-      enddo
+-c
+-!> - Call tridi2() to solve tridiagonal problem for momentum
+-c
+-      call tridi2(im,km,al,ad,au,f1,f2,au,f1,f2)
++!> ## Recover the prepared momentum solution.
++      f1 = upbl
++      f2(:,1:km) = vpbl
+ c
+ !> - Recover the tendencies of momentum
+ c
+@@ -3032,8 +3375,8 @@ c
+         enddo
+       else
+         do i = 1,im
+-          dusfc(i) = -1.*rho_a(i)*stress(i)*u1(i,1)/spd1(i)
+-          dvsfc(i) = -1.*rho_a(i)*stress(i)*v1(i,1)/spd1(i)
++          dusfc(i) = -1.*rho_a(i)*stress(i)*f1(i,1)/spd1(i)
++          dvsfc(i) = -1.*rho_a(i)*stress(i)*f2(i,1)/spd1(i)
+         enddo
+       endif
+ !
+diff --git a/physics/PBL/SATMEDMF/satmedmfvdifq.meta b/physics/PBL/SATMEDMF/satmedmfvdifq.meta
+index b3dcd12..a2e1b74 100644
+--- a/physics/PBL/SATMEDMF/satmedmfvdifq.meta
++++ b/physics/PBL/SATMEDMF/satmedmfvdifq.meta
+@@ -48,6 +48,39 @@
+ [ccpp-arg-table]
+   name = satmedmfvdifq_run
+   type = scheme
++[frac_grid]
++  standard_name = flag_for_fractional_landmask
++  long_name = flag for fractional grid
++  units = flag
++  dimensions = ()
++  type = logical
++  intent = in
++[landfrac]
++  standard_name = land_area_fraction
++  long_name = fraction of horizontal grid area occupied by land
++  units = frac
++  dimensions = (horizontal_loop_extent)
++  type = real
++  kind = kind_phys
++  intent = in
++[land_vapor_heat_flux]
++  standard_name = land_vapor_boundary_heat_flux
++  long_name = heat exported with canopy evaporation and transpiration
++  units = W m-2
++  dimensions = (land_vapor_exchange_dimension)
++  type = real
++  kind = kind_phys
++  intent = in
++  optional = True
++[land_vapor_flux]
++  standard_name = land_vapor_boundary_mass_flux
++  long_name = water exported with canopy evaporation and transpiration
++  units = kg m-2 s-1
++  dimensions = (land_vapor_exchange_dimension)
++  type = real
++  kind = kind_phys
++  intent = in
++  optional = True
+ [im]
+   standard_name = horizontal_loop_extent
+   long_name = horizontal loop extent
+@@ -224,6 +257,14 @@
+   dimensions = ()
+   type = logical
+   intent = in
++[tref]
++  standard_name = physics_timestep_initial_air_temperature
++  long_name = physics group entry air temperature
++  units = K
++  dimensions = (horizontal_loop_extent,vertical_layer_dimension)
++  type = real
++  kind = kind_phys
++  intent = in
+ [t1]
+   standard_name = air_temperature
+   long_name = layer mean air temperature
+@@ -273,7 +314,7 @@
+   kind = kind_phys
+   intent = in
+ [hlw]
+-  standard_name = tendency_of_air_temperature_due_to_longwave_heating_on_radiation_timestep
++  standard_name = updated_tendency_of_air_temperature_due_to_longwave_heating_on_physics_timestep
+   long_name = total sky longwave heating rate
+   units = K s-1
+   dimensions = (horizontal_loop_extent,vertical_layer_dimension)

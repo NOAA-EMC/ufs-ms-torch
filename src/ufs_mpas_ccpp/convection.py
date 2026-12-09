@@ -77,6 +77,7 @@ def convection_core(fields, *, control, shallow=False):
     # Source optional sigma/omega, MYNN, MG and CA arguments are null here.
     zero = t.new_zeros(())
     zero_profile, zero_column = zero.expand_as(t), zero.expand(t.shape[0])
+    f["precipitation_enthalpy"] = zero_column
     for name in ("qmicro", "sigmain", "sigmaout", "omegain", "omegaout",
                  "qlcn", "qicn", "w_upi", "cf_upi", "cnv_mfd", "cnv_dqldt",
                  "clcn", "cnv_fice", "cnv_ndrop", "cnv_nice"):
@@ -108,7 +109,7 @@ def convection_core(fields, *, control, shallow=False):
     config = {**control, "tracer_layout": layout.as_config(),
               "ndtend": f["dtend"].shape[2]}
     names = ("ten_t", "ten_u", "ten_v", "ten_q", "dqtr", "rn", "kbot", "ktop",
-             "kcnv", "ud_mf", "dt_mf", "cnvw", "cnvc")
+             "kcnv", "ud_mf", "dt_mf", "cnvw", "cnvc", "precipitation_enthalpy")
     if not shallow:
         names += ("dd_mf", "cldwrk", "rainevap")
     # Each scheme runs past its trigger on the triggered columns only.
@@ -391,6 +392,9 @@ def apply_convection(statein, grid, prefix, *, hpbl, ud_mf, prevsq, dtp, dtf,
     diagnostics = {**carry.intdiag, **{name: post[name] for name in post if name in carry.intdiag}}
     coupling = carry.coupling if shallow else {**carry.coupling, "condition": core["rainevap"]}
     result = replace(prefix,
+        sfcprop=replace(prefix.sfcprop,
+            **{"pheatshal" if shallow else "pheatdeep":
+               torch.where(core["rn"] > 0., core["precipitation_enthalpy"], 0.)}),
         stateout=replace(state, **{name: post[name] for name in ("gt0", "gu0", "gv0", "gq0")}),
         interstitial=updated_work,
         carry=replace(carry, cnvw=post["cnvw"], phy_f3d=phy, intdiag=diagnostics, coupling=coupling))

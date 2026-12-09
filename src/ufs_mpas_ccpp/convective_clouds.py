@@ -8,6 +8,7 @@ from math import pi
 
 import torch
 from mpas_pytorch import _torch_compat as torch_compat
+from ufs_physics_common.precision import wide_dtype
 
 from .containers import static_tensor
 from .clock import _nint_nonnegative
@@ -168,16 +169,16 @@ def convective_cloud_clock(kdt,lsswr,fhour,*,nsswr,fhswr):
     """GFS_phys_time_vary's four cnvc90 initialize/accumulate/convert modes."""
     if type(nsswr) is not int or nsswr < 1:
         raise ValueError("cloud clock requires a positive static SW interval")
-    # fhour is the float64 clock; fhswr a scalar control in either working dtype.
+    # fhour is the clock (clock.py: float64, float32 on MPS); fhswr a scalar control in either working dtype.
     for name,value,dtype in (("kdt",kdt,(torch.int32,)),("lsswr",lsswr,(torch.bool,)),
-                             ("fhour",fhour,(torch.float64,)),("fhswr",fhswr,WORKING_DTYPES)):
+                             ("fhour",fhour,(wide_dtype(fhour),)),("fhswr",fhswr,WORKING_DTYPES)):
         if value.shape != () or value.dtype not in dtype or value.device != fhour.device:
             raise ValueError(f"invalid cloud clock {name}")
     torch_compat.assert_async(torch.isfinite(fhour) & torch.isfinite(fhswr) & (fhswr > 0.) & (fhour >= 0.) & (kdt > 0),
                         "invalid cloud clock interval")
-    elapsed = torch.minimum(torch.minimum(fhswr/3600.,fhour),fhour.new_full((), 99.))
+    elapsed = torch.minimum(torch.minimum(fhswr/torch.full_like(fhswr,3600.),fhour),fhour.new_full((), 99.))
     convert = torch.remainder(kdt,nsswr) == 0
-    return torch.where(lsswr,1100.,100.)+torch.where(convert,elapsed,0.)
+    return torch.where(lsswr,elapsed.new_full((),1100.),100.)+torch.where(convert,elapsed,0.)
 
 
 def cnvc90(history, *, clstp, rainc, kbot, ktop, prsi):

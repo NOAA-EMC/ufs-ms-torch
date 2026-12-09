@@ -123,6 +123,8 @@ class MpasDeviceError(MpasConfigError):
                 "Install PyTorch with CUDA support, ensure a CUDA device is visible, "
                 "or pass device='cpu'."
             )
+        if self.requested.startswith("xpu"):
+            return "Install PyTorch with XPU support, ensure an Intel GPU is visible, or pass device='cpu'."
         if self.requested.startswith("mps"):
             return "Enable Apple Metal support or pass device='cpu'."
         return "Use an available device such as device='cpu'."

@@ -47,7 +47,6 @@ on the numerical device. This does not close skipped-step lifecycle ownership.
 from __future__ import annotations
 
 import math
-import weakref
 from dataclasses import dataclass, replace
 from typing import Any, Mapping
 
@@ -116,6 +115,7 @@ from .setup import _coszmn, _solar_state
 from .shortwave import _increment_shortwave_same_spectral_kernel, compute_shortwave_cloud_optics_byband
 from .tables import RrtmgpTableBundle
 from ufs_physics_common.compaction import run_compacted
+from ufs_physics_common.precision import wide_dtype
 from .diagnostics import radiation_surface, cloud_diagnostics, radiation_fluxr
 from .merra2 import NBDLW, NBDSW, _aerosol_preparation, merra2_aer_nm, merra2_aod550, merra2_band_optics, merra2_sw_optics
 
@@ -620,11 +620,6 @@ def _tracer(gq0: torch.Tensor, index_1based: int) -> torch.Tensor:
     return gq0[index_1based - 1]
 
 
-# id(bundle) -> (weak reference to the bundle, metadata). An id is reused once its object is freed, so a hit
-# counts only while the reference still points at this bundle; the entry goes when the bundle is freed.
-_TABLE_METADATA_CACHE: dict[int, tuple[weakref.ReferenceType[RrtmgpTableBundle], dict[str, Any]]] = {}
-
-
 @torch.inference_mode(False)
 def _table_metadata(bundle: RrtmgpTableBundle) -> dict[str, Any]:
     """Host copies of constant coefficient-table metadata, read once per bundle.
@@ -634,10 +629,8 @@ def _table_metadata(bundle: RrtmgpTableBundle) -> dict[str, Any]:
     the one-time read keeps every later call free of device-to-host transfers.
     """
 
-    key = id(bundle)
-    cached = _TABLE_METADATA_CACHE.get(key)
-    if cached is not None and cached[0]() is bundle:
-        return cached[1]
+    if bundle._metadata is not None:
+        return bundle._metadata
     lw_gas = bundle.files["lw_gas"].tensors
     lw_cloud = bundle.files["lw_cloud"].tensors
     sw_gas_table = reduce_gas_optics_table(bundle.files["sw_gas"])
@@ -669,8 +662,9 @@ def _table_metadata(bundle: RrtmgpTableBundle) -> dict[str, Any]:
         raise ValueError("LW g-points do not form contiguous bands of one flavor pair")
     meta["lw_band_flavors"] = bands
 
-    # The callback runs while the bundle is freed, before its id can go to another object.
-    _TABLE_METADATA_CACHE[key] = (weakref.ref(bundle, lambda _: _TABLE_METADATA_CACHE.pop(key, None)), meta)
+    # Table-owned constants survive for exactly this bundle's lifetime. Dynamo
+    # guards their contents rather than a temporary object's id in a global cache.
+    object.__setattr__(bundle, "_metadata", meta)
     return meta
 
 
@@ -796,7 +790,7 @@ def run_rrtmgp_pre(
         "coszen": coszen,
         "coszdg": coszdg,
         "day": day,
-        "raddt": torch.full((), min(config.fhswr, config.fhlwr), dtype=torch.float64, device=prsl.device),
+        "raddt": torch.full((), min(config.fhswr, config.fhlwr), dtype=wide_dtype(prsl), device=prsl.device),
         "sfc_emiss_byband": sfc_emiss_byband,
     }
 
@@ -1544,14 +1538,31 @@ def _lw_up_levels(trans, source, upward):
     return tuple(up)
 
 
-def _lw_scatter_up_levels(trans, source_up, source_dn, cn, down, upward):
+def _lw_scatter_up_levels(trans, source_up, source_dn, cn, down, upward, product, reflectivity):
     up = []
     for k in range(len(trans)):
         an = 1.0 - trans[k] * trans[k]
+        reflectivity = reflectivity + ((product * cn[k]) * an) * product
+        product = trans[k] * product
         adj = cn[k] * (an * down[k] - trans[k] * source_dn[k] - source_up[k])
         upward = trans[k] * upward + source_up[k] + adj
         up.append(upward)
-    return tuple(up)
+    return tuple(up), product, reflectivity
+
+
+def _lw_surface_feedback(sfc_emis, sfc_src, upward, downward, reflectivity):
+    denominator = 1.0 - (1.0 - sfc_emis) * reflectivity
+    torch_compat.assert_async((torch.isfinite(denominator) & (denominator > 0.0)).all(),
+                              "invalid LW surface reflection feedback")
+    return (sfc_emis * sfc_src + (1.0 - sfc_emis) * downward - upward) / denominator
+
+
+def _lw_reflect_up_levels(trans, up, product, correction):
+    result = []
+    for t, value in zip(trans, up):
+        product = t * product
+        result.append(value + product * correction)
+    return tuple(result), product
 
 
 def _lw_scatter_down_levels(trans, source_up, source_dn, cn, up, downward, *, scale=None, width=None,
@@ -1584,6 +1595,82 @@ def _lw_scatter_down_levels(trans, source_up, source_dn, cn, up, downward, *, sc
 def _lw_finish_levels(up, down, *, scale, band_lims_gpt):
     return (_sum_gpoints_by_band_then_bands(scale * torch.stack(up, dim=1), band_lims_gpt),
             _sum_gpoints_by_band_then_bands(scale * torch.stack(down, dim=1), band_lims_gpt))
+
+
+def _lw_surface_emitted_power(sfc_emis, sfc_src, *, band_lims_gpt):
+    return _sum_gpoints_by_band_then_bands(PI_RTE * sfc_emis * sfc_src, band_lims_gpt)
+
+
+def _lw_response_reflectivity_levels(trans, cn, product, reflectivity):
+    for t, c in zip(trans, cn):
+        reflectivity = reflectivity + ((product * c) * (1.0 - t * t)) * product
+        product = t * product
+    return product, reflectivity
+
+
+def _lw_response_up_levels(trans, upward):
+    up = []
+    for t in trans:
+        upward = t * upward
+        up.append(upward)
+    return tuple(up)
+
+
+def _lw_response_down_levels(trans, cn, up, downward):
+    down = [None] * len(trans)
+    for k in range(len(trans) - 1, -1, -1):
+        downward = trans[k] * downward + (cn[k] * (1.0 - trans[k] * trans[k])) * up[k]
+        down[k] = downward
+    return tuple(down)
+
+
+def _lw_surface_source_response(*, transport_optics, sfc_emis, sfc_src,
+                                weight=1.0, region=None, band_lims_gpt=None,
+                                level_axis=None):
+    """Derivative of the canonical frozen-optics fluxes under ``sfc_src * (1+a)``.
+
+    Both flux directions include the same final-sweep surface reflection as ``_lw_solve``.
+    This is an exact source-amplitude response, not a finite surface-temperature derivative:
+    changing temperature also changes the normalized emission spectrum. Atmospheric sources
+    and all transport coefficients stay fixed. The runtime uses explicit tensor recurrences,
+    not an AD transform or a second radiative-transfer engine.
+    """
+    call = (lambda fn: fn) if region is None else region
+    level_axis = (1 if region is None else 0) if level_axis is None else level_axis
+    trans, _, _, cn = transport_optics
+    width_free = _any_width if region is not None and band_lims_gpt is not None else (lambda values: values)
+    trans = width_free(trans.unbind(level_axis))
+    width_free((sfc_emis, sfc_src))
+    nlay = len(trans)
+    zero = torch.zeros_like(sfc_src)
+    width_free((zero,))
+    if cn is None:
+        reflectivity = zero
+    else:
+        cn = width_free(cn.unbind(level_axis))
+        product, reflectivity = torch.ones_like(sfc_src), zero
+        width_free((product, reflectivity))
+        for lo in range(0, nlay, 4):
+            top = min(lo + 4, nlay)
+            product, reflectivity = call(_lw_response_reflectivity_levels)(
+                trans[lo:top], cn[lo:top], product, reflectivity)
+            width_free((product, reflectivity))
+    upward = call(_lw_surface_feedback)(sfc_emis, sfc_src, zero, zero, reflectivity)
+    width_free((upward,))
+    up = [upward] + [None] * nlay
+    for lo in range(0, nlay, 4):
+        top = min(lo + 4, nlay)
+        up[lo + 1:top + 1] = width_free(call(_lw_response_up_levels)(trans[lo:top], up[lo]))
+    down = [zero] * (nlay + 1)
+    if cn is not None:
+        for top in range(nlay, 0, -4):
+            lo = max(top - 4, 0)
+            down[lo:top] = width_free(call(_lw_response_down_levels)(trans[lo:top], cn[lo:top],
+                                                                   tuple(up[lo:top]), down[top]))
+    if band_lims_gpt is not None:
+        return call(_lw_finish_levels)(tuple(up), tuple(down), scale=PI_RTE * weight,
+                                        band_lims_gpt=band_lims_gpt)
+    return PI_RTE * weight * torch.stack(up, dim=1), PI_RTE * weight * torch.stack(down, dim=1)
 
 
 def _lw_solve(*, transport_optics, sfc_emis: torch.Tensor, sfc_src: torch.Tensor,
@@ -1637,11 +1724,36 @@ def _lw_solve(*, transport_optics, sfc_emis: torch.Tensor, sfc_src: torch.Tensor
         cn = width_free(cn.unbind(level_axis))
         top_down = dn[nlay]
         dn[0] = None
+        product, reflectivity = torch.ones_like(sfc_src), torch.zeros_like(sfc_src)
+        width_free((product, reflectivity))
         for lo in range(0, nlay, 4):
             top = min(lo + 4, nlay)
-            up[lo + 1:top + 1] = width_free(call(_lw_scatter_up_levels)(trans[lo:top], source_up[lo:top],
-                source_dn[lo:top], cn[lo:top], tuple(dn[lo + 1:top + 1]), up[lo]))
+            values, product, reflectivity = call(_lw_scatter_up_levels)(trans[lo:top], source_up[lo:top],
+                source_dn[lo:top], cn[lo:top], tuple(dn[lo + 1:top + 1]), up[lo], product, reflectivity)
+            up[lo + 1:top + 1] = width_free(values)
+            width_free((product, reflectivity))
             dn[lo + 1:top + 1] = [None] * (top - lo)
+        # Close reflection against the final scattered downwelling flux, not the first sweep.
+        # Only one level of the provisional down sweep survives each block.
+        downward = top_down
+        for top in range(nlay, 0, -4):
+            lo = max(top - 4, 0)
+            downward = call(_lw_scatter_down_levels)(trans[lo:top], source_up[lo:top],
+                source_dn[lo:top], cn[lo:top], tuple(up[lo:top]), downward)[0]
+            width_free((downward,))
+        width_free((sfc_emis, sfc_src))
+        correction = call(_lw_surface_feedback)(sfc_emis, sfc_src, up[0], downward, reflectivity)
+        width_free((correction,))
+        up[0] = up[0] + correction
+        product = torch.ones_like(sfc_src)
+        width_free((product, up[0]))
+        for lo in range(0, nlay, 4):
+            top = min(lo + 4, nlay)
+            values, product = call(_lw_reflect_up_levels)(trans[lo:top], tuple(up[lo + 1:top + 1]),
+                                                         product, correction)
+            up[lo + 1:top + 1] = width_free(values)
+            width_free((product,))
+        del product, reflectivity, correction, downward, values
         dn[nlay] = top_down
         del top_down
         finish_top = nlay
@@ -1703,29 +1815,38 @@ def _sw_layer_levels(tau_s, w0, g_s, mu0_s, positive, direct):
     k = torch.sqrt(torch.clamp_min((gamma1 - gamma2) * (gamma1 + gamma2), min_k))
     exp_minusktau = torch.exp(-tau_s * k)
     exp_minus2ktau = exp_minusktau * exp_minusktau
-    rt_term = 1.0 / (k * (1.0 + exp_minus2ktau) + gamma1 * (1.0 - exp_minus2ktau))
-    rdif = rt_term * gamma2 * (1.0 - exp_minus2ktau)
+    layer_loss = -torch.expm1(-2.0 * tau_s * k)
+    rt_term = 1.0 / (k * (1.0 + exp_minus2ktau) + gamma1 * layer_loss)
+    rdif = rt_term * gamma2 * layer_loss
     tdif = rt_term * 2.0 * k * exp_minusktau
     k_mu = k * mu0_s
-    one_minus_kmu2 = 1.0 - k_mu * k_mu
-    denom = torch.where(torch.abs(one_minus_kmu2) >= WP_EPS, one_minus_kmu2, WP_EPS)
-    rt_term = w0 * rt_term / denom
     gamma3 = (2.0 - 3.0 * mu0_s * g_s) * 0.25
     gamma4 = 1.0 - gamma3
     alpha1 = gamma1 * gamma4 + gamma2 * gamma3
     alpha2 = gamma1 * gamma3 + gamma2 * gamma4
     k_gamma3 = k * gamma3
     k_gamma4 = k * gamma4
-    t_noscat = torch.exp(-tau_s / mu0_s)
+    direct_depth = tau_s / mu0_s
+    t_noscat = torch.exp(-direct_depth)
+    delta = (1.0 - k_mu) * direct_depth
+    near = delta.abs() < .01
+    # The divided exponential has a regular value and derivative at k*mu0=1.
+    small = torch.where(near, delta, 0.0)
+    d2 = small * small
+    d3, d4 = d2 * small, d2 * d2
+    d5 = d4 * small
+    series = 1.0 - small * .5 + d2 / 6.0 - d3 / 24.0 + d4 / 120.0 - d5 / 720.0
+    safe_delta = torch.where(near, 1.0, delta.abs())
+    divided_exp = torch.where(near, exp_minusktau * series,
+        torch.where(delta >= 0.0, exp_minusktau, t_noscat) * (-torch.expm1(-delta.abs())) / safe_delta)
+    rt_term = w0 * rt_term / (1.0 + k_mu)
     rdir = rt_term * (
-        (1.0 - k_mu) * (alpha2 + k_gamma3)
-        - (1.0 + k_mu) * (alpha2 - k_gamma3) * exp_minus2ktau
-        - 2.0 * (k_gamma3 - alpha2 * k_mu) * exp_minusktau * t_noscat
+        (alpha2 + k_gamma3) * layer_loss
+        + 2.0 * (k_gamma3 - alpha2 * k_mu) * exp_minusktau * direct_depth * divided_exp
     )
-    tdir = -rt_term * (
-        (1.0 + k_mu) * (alpha1 + k_gamma4) * t_noscat
-        - (1.0 - k_mu) * (alpha1 - k_gamma4) * exp_minus2ktau * t_noscat
-        - 2.0 * (k_gamma4 + alpha1 * k_mu) * exp_minusktau
+    tdir = rt_term * (
+        (1.0 + k_mu) * (alpha1 + k_gamma4) * direct_depth * divided_exp
+        - (alpha1 - k_gamma4) * exp_minusktau * (-torch.expm1(-tau_s * k - direct_depth))
     )
     rdir = torch.clamp_min(torch.minimum(rdir, 1.0 - t_noscat), zero)
     tdir = torch.clamp_min(torch.minimum(tdir, 1.0 - t_noscat - rdir), zero)
@@ -2644,7 +2765,8 @@ def _lw_band_transport(clr_tau, mask, c_tau, c_ssa, c_g, secant, pfrac, lay_plan
     return _lw_transport_optics(fields, level_first=True)
 
 
-def _lw_solve_banded(inputs, *, sfc_emis, sfc_src, region, band_lims_gpt, weight: float = 1.0, aerosol=None):
+def _lw_solve_banded(inputs, *, sfc_emis, sfc_src, region, band_lims_gpt, weight: float = 1.0, aerosol=None,
+                     surface_response=False):
     """``_lw_solve`` of the all-sky transport one band at a time (inference).
 
     ``inputs`` are the whole-spectrum fields the transport starts from (``_lw_band_transport``); ``aerosol``: band
@@ -2664,6 +2786,7 @@ def _lw_solve_banded(inputs, *, sfc_emis, sfc_src, region, band_lims_gpt, weight
     width_free = (lambda values: values) if region is None else _any_width
     width = max(int(hi) - int(lo) + 1 for lo, hi in band_lims_gpt)
     flux_up = flux_dn = None
+    response = None
     sums = None  # with a region: the per-level sums of the bands so far (``_lw_solve`` level_sums)
     for band, (lo, hi) in enumerate(band_lims_gpt):
         g = slice(int(lo) - 1, int(hi))
@@ -2676,6 +2799,11 @@ def _lw_solve_banded(inputs, *, sfc_emis, sfc_src, region, band_lims_gpt, weight
         up, dn = _lw_solve(sfc_emis=sfc_emis[g], sfc_src=sfc_src[g], weight=weight, region=region,
                            band_lims_gpt=[(1, int(hi) - int(lo) + 1)], transport_optics=transport, level_sums=width,
                            previous=sums, level_axis=1)
+        if surface_response:
+            current = _lw_surface_source_response(transport_optics=transport, sfc_emis=sfc_emis[g],
+                sfc_src=sfc_src[g], weight=weight, region=region,
+                band_lims_gpt=[(1, int(hi) - int(lo) + 1)], level_axis=1)
+            response = current if response is None else tuple(a + b for a, b in zip(response, current))
         del transport
         if region is not None:
             sums = up, dn
@@ -2683,8 +2811,8 @@ def _lw_solve_banded(inputs, *, sfc_emis, sfc_src, region, band_lims_gpt, weight
             flux_up = up if flux_up is None else flux_up + up
             flux_dn = dn if flux_dn is None else flux_dn + dn
     if region is not None:
-        return torch.cat(sums[0], dim=0), torch.cat(sums[1], dim=0)
-    return flux_up, flux_dn
+        flux_up, flux_dn = torch.cat(sums[0], dim=0), torch.cat(sums[1], dim=0)
+    return (flux_up, flux_dn, *(response or ()))
 
 
 def _lw_columns(columns: dict[str, torch.Tensor], *, tables: RrtmgpTableBundle,
@@ -2723,11 +2851,16 @@ def _lw_columns(columns: dict[str, torch.Tensor], *, tables: RrtmgpTableBundle,
         secant = tau.new_full((table.ngpt, tau.shape[2]), GAUSS_DS_1)
         inputs = (tau, mask, c_tau, c_ssa, c_g, secant, gas.pop("pfrac"), planck_by_band[1], planck_by_band[2])
         del tau, mask, c_tau, c_ssa, c_g, cloudy, planck_by_band
-        flux_all_up, flux_all_dn = _lw_solve_banded(inputs, sfc_emis=sfc_emis, sfc_src=gas["sfc_source"],
-                                                  region=region, band_lims_gpt=limits, aerosol=aerosol)
+        solved = _lw_solve_banded(
+            inputs, sfc_emis=sfc_emis, sfc_src=gas["sfc_source"], region=region,
+            band_lims_gpt=limits, aerosol=aerosol, surface_response=True)
+        flux_all_up, flux_all_dn, response_up, response_dn = solved
+        emission = call(_lw_surface_emitted_power)(sfc_emis, gas["sfc_source"], band_lims_gpt=limits)
         del inputs, gas, aerosol
-        return dict(zip(_LW_OUTPUTS, (flux_all_up, flux_all_dn, torch.zeros_like(flux_all_up),
-                                      torch.zeros_like(flux_all_dn))))
+        return {**dict(zip(_LW_OUTPUTS, (flux_all_up, flux_all_dn, torch.zeros_like(flux_all_up),
+                                         torch.zeros_like(flux_all_dn)))),
+                "fluxlwUP_response": response_up, "fluxlwDOWN_response": response_dn,
+                "lw_emission_radtime": emission}
     clr_tau, sfc_emis, c_tau, c_ssa, c_g, cloudy = call(_lw_column_optics)(
         columns, gas.pop("tau"), tables=tables, config=config)
     del planck_by_band
@@ -2745,12 +2878,17 @@ def _lw_columns(columns: dict[str, torch.Tensor], *, tables: RrtmgpTableBundle,
     del clr_tau, c_tau, c_ssa, c_g, cloudy
     flux_all_up, flux_all_dn = _lw_solve(sfc_emis=sfc_emis, sfc_src=gas["sfc_source"],
         region=region, band_lims_gpt=limits, transport_optics=transport)
+    response_up, response_dn = _lw_surface_source_response(sfc_emis=sfc_emis, sfc_src=gas["sfc_source"],
+        region=region, band_lims_gpt=limits, transport_optics=transport)
+    emission = call(_lw_surface_emitted_power)(sfc_emis, gas["sfc_source"], band_lims_gpt=limits)
     del transport, gas
     if not config.lwhtr:
         # doLWclrsky false (rrtmgp_lw_main.F90:495): no clear-sky solve.
         flux_clr_up = torch.zeros_like(flux_all_up)
         flux_clr_dn = torch.zeros_like(flux_all_dn)
-    return dict(zip(_LW_OUTPUTS, (flux_all_up, flux_all_dn, flux_clr_up, flux_clr_dn)))
+    return {**dict(zip(_LW_OUTPUTS, (flux_all_up, flux_all_dn, flux_clr_up, flux_clr_dn))),
+            "fluxlwUP_response": response_up, "fluxlwDOWN_response": response_dn,
+            "lw_emission_radtime": emission}
 
 
 # ---------------------------------------------------------------------------
@@ -2770,9 +2908,8 @@ def run_radiation_post(
 
     p_lev = state["prsi"]
     day = pre["day"]
-    # GFS_rrtmgp_pre sets iTOA = nLev for the bottom-up host; the post scheme
-    # indexes the interface arrays with it, i.e. the interface below the model top.
-    i_toa = p_lev.shape[0] - 2
+    # Fluxes have nlay+1 interfaces; the last interface bounds all heated layers.
+    i_toa = p_lev.shape[0] - 1
     out: dict[str, torch.Tensor] = {}
     htrlwc = compute_heating_rate(lw["fluxlwUP_clrsky"], lw["fluxlwDOWN_clrsky"], p_lev) if config.lwhtr else state["lwhc_prev"]
     htrlw = compute_heating_rate(lw["fluxlwUP_allsky"], lw["fluxlwDOWN_allsky"], p_lev)

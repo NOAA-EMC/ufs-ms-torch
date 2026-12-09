@@ -10,6 +10,7 @@ from typing import Any
 
 import torch
 from mpas_pytorch import _torch_compat as torch_compat
+from mpas_pytorch import devices
 
 from mpas_pytorch.constants import DTYPE
 from mpas_pytorch.exceptions import MpasConfigError, MpasUnsupportedCapabilityError
@@ -36,14 +37,13 @@ def working_power(base: torch.Tensor, exponent: float) -> torch.Tensor:
 
 
 def assert_async(predicate: torch.Tensor, message: str) -> None:
-    """``torch._assert_async``; MPS has no kernel for it, so there the check reads the predicate.
-
-    Raises ``RuntimeError(message)`` on every device, as ``torch._assert_async`` does.
+    """``torch._assert_async`` on every device, without a host read: a false predicate raises ``RuntimeError(message)``
+    where the device reports it (on CPU at the call; on CUDA and MPS at a later synchronization, an
+    ``AcceleratorError``, a ``RuntimeError``). The MPS kernel rejects messages of 250 characters or more: there a longer
+    one keeps its first 245 characters and ends with "...)".
     """
-    if predicate.device.type == "mps":
-        if not bool(predicate):
-            raise RuntimeError(message)
-        return
+    if predicate.device.type == "mps" and len(message) >= 250:
+        message = message[:245] + "...)"
     torch_compat.assert_async(predicate, message)
 
 def resolve_dtype(dtype: torch.dtype | str = DTYPE) -> torch.dtype:
@@ -68,7 +68,7 @@ class ExecutionPolicy:
     def __post_init__(self) -> None:
         dtype = resolve_dtype(self.dtype)
         device = torch.device(self.device)
-        if device.type not in ("cpu", "cuda", "mps"):
+        if device.type not in ("cpu", "cuda", "xpu", "mps"):
             raise MpasConfigError(f"Unsupported compute device {device}")
         if device.type == "mps" and dtype != torch.float32:
             raise MpasConfigError("MPS execution requires float32")
@@ -76,8 +76,8 @@ class ExecutionPolicy:
             device = torch.device("cpu")
         elif device.type == "mps" and device.index is None:
             device = torch.device("mps", 0)
-        elif device.type == "cuda" and device.index is None:
-            device = torch.device("cuda", torch.cuda.current_device())
+        else:
+            device = devices.indexed(device)
         object.__setattr__(self, "dtype", dtype)
         object.__setattr__(self, "device", device)
 
@@ -155,9 +155,7 @@ def require_workspace_precision(
     def canonical_device(value: torch.device) -> torch.device:
         if value.type == "mps" and value.index is None:
             return torch.device("mps", 0)
-        if value.type == "cuda" and value.index is None:
-            return torch.device("cuda", torch.cuda.current_device())
-        return value
+        return devices.indexed(value)
 
     device = canonical_device(device)
     workspace_device = getattr(workspace, "device", None)

@@ -11,6 +11,8 @@ from functools import lru_cache
 from pathlib import Path
 
 import torch
+from mpas_pytorch import devices
+from ufs_physics_common.precision import wide_dtype
 
 
 PACKAGE_TABLE_VARIANT = "package_current"
@@ -112,8 +114,8 @@ def _parsed_table(table_variant: str) -> dict[str, object]:
 def _canonical_device(device: torch.device | str) -> tuple[str, int | None]:
     dev = torch.device(device)
     index = dev.index
-    if dev.type == "cuda" and index is None and torch.cuda.is_available():
-        index = int(torch.cuda.current_device())
+    if devices.is_accelerator(dev) and index is None and devices.available(dev):
+        index = int(devices.indexed(dev).index)
     return dev.type, index
 
 
@@ -159,11 +161,13 @@ def noahmp_table_bundle(
     *,
     device: torch.device,
     table_variant: str = PACKAGE_TABLE_VARIANT,
-    dtype: torch.dtype = torch.float64,
+    dtype: torch.dtype | None = None,
 ) -> NoahMpTableBundle:
     """Return the read-only Noah-MP driver tables, cached per device and working dtype.
 
-    The cache avoids rebuilding and copying many small constants on every call.
+    The cache avoids rebuilding and copying many small constants on every call. The default dtype is float64
+    (float32 on MPS, which has no float64: ``ufs_physics_common.precision.wide_dtype``).
     """
 
+    dtype = wide_dtype(device) if dtype is None else dtype
     return _cached_noahmp_table_bundle(*_canonical_device(device), table_variant, dtype)

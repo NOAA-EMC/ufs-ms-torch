@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Xiaoxu Tian <ianicweather@gmail.com>
+Date: Wed, 9 Dec 2026 10:07:52 -0500
+Subject: [PATCH] Return the kinetic energy of SAMF momentum transport as heat
+
+The convective momentum transport of deep and shallow SAMF changes the
+resolved wind of the feedback layers, and the kinetic energy it removes was
+lost; the PBL and the gravity-wave drag return theirs as heat. In each
+feedback layer, after the wind update,
+
+  ptem   = 0.5*((new_u1-u1)*(new_u1+u1) + (new_v1-v1)*(new_v1+v1))
+  new_t1 = new_t1 - ptem/cp
+
+so the layer keeps its total energy. The sum is written as products of the
+differences and sums, as in ufs-ms-torch, so both models round it the same.
+---
+ physics/CONV/SAMF/samfdeepcnv.f | 5 +++++
+ physics/CONV/SAMF/samfshalcnv.f | 5 +++++
+ 2 files changed, 10 insertions(+)
+
+diff --git a/physics/CONV/SAMF/samfdeepcnv.f b/physics/CONV/SAMF/samfdeepcnv.f
+index 223464a..a968552 100644
+--- a/physics/CONV/SAMF/samfdeepcnv.f
++++ b/physics/CONV/SAMF/samfdeepcnv.f
+@@ -3401,6 +3401,11 @@ c
+ !             v1(i,k) = v1(i,k) + dellav(i,k) * tem
+               new_u1(i,k) = u1(i,k) + tem2 * dellau(i,k)
+               new_v1(i,k) = v1(i,k) + tem2 * dellav(i,k)
++! Momentum transport heat: the resolved kinetic energy that the transport removes returns as local heat,
++! as the PBL and GWD schemes return theirs.
++              ptem = 0.5*((new_u1(i,k)-u1(i,k))*(new_u1(i,k)+u1(i,k))
++     &          +(new_v1(i,k)-v1(i,k))*(new_v1(i,k)+v1(i,k)))
++              new_t1(i,k) = new_t1(i,k) - ptem/cp
+               dp = 1000. * del(i,k)
+               tem = xmb(i) * dp / grav
+               delhbar(i) = delhbar(i) + tem * dellah(i,k)
+diff --git a/physics/CONV/SAMF/samfshalcnv.f b/physics/CONV/SAMF/samfshalcnv.f
+index 4c9a9ae..1cd17c6 100644
+--- a/physics/CONV/SAMF/samfshalcnv.f
++++ b/physics/CONV/SAMF/samfshalcnv.f
+@@ -2344,6 +2344,11 @@ c
+ !             v1(i,k) = v1(i,k) + dellav(i,k) * xmb(i) * dt2 * tem
+               new_u1(i,k) = u1(i,k) + dellau(i,k) * xmb(i) * dt2
+               new_v1(i,k) = v1(i,k) + dellav(i,k) * xmb(i) * dt2
++! Momentum transport heat: the resolved kinetic energy that the transport removes returns as local heat,
++! as the PBL and GWD schemes return theirs.
++              ptem = 0.5*((new_u1(i,k)-u1(i,k))*(new_u1(i,k)+u1(i,k))
++     &          +(new_v1(i,k)-v1(i,k))*(new_v1(i,k)+v1(i,k)))
++              new_t1(i,k) = new_t1(i,k) - ptem/cp
+               dp = 1000. * del(i,k)
+               tem = xmb(i) * dp / grav
+               delhbar(i) = delhbar(i) + tem * dellah(i,k)

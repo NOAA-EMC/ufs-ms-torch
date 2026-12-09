@@ -1,9 +1,19 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Power operands in the state precision, without tensor host reads."""
+"""Power operands in the state precision, without tensor host reads; the wide dtype of a device."""
 
 import torch
+
+
+def wide_dtype(reference: torch.Tensor | torch.device | str) -> torch.dtype:
+    """float64 on a device that holds it (CPU, CUDA), float32 on MPS, which has no float64.
+
+    The dtype of the clock and calendar in every working dtype, and of FP32's wide evaluations (FP64 operations
+    rounded once to FP32, as ``working_power``): on MPS these run natively in FP32. FP64 runs are unchanged.
+    """
+    device = reference.device if isinstance(reference, torch.Tensor) else torch.device(reference)
+    return torch.float32 if device.type == "mps" else torch.float64
 
 
 def working_power(base: torch.Tensor | float, exponent: torch.Tensor | float) -> torch.Tensor:

@@ -28,10 +28,16 @@ def _freeze(values):
     return tuple(_freeze(v) for v in values) if isinstance(values, (list, tuple)) else values
 
 
+# The device assertion rejects messages of this many characters or more: CUDA and XPU 255, MPS 250.
+_MESSAGE_LIMITS = {"cuda": 255, "mps": 250, "xpu": 255}
+
+
 def device_message(message: str, device: torch.device) -> str:
-    """``message`` for a device assertion on ``device``: CUDA rejects messages of 255 characters or more, so there
-    a longer one keeps its first 250 characters and ends with "...)"."""
-    return message[:250] + "...)" if device.type == "cuda" and len(message) >= 255 else message
+    """``message`` for a device assertion on ``device``: CUDA and XPU reject messages of 255 characters or more, MPS
+    of 250 or more, so there a longer one keeps its first limit - 5 characters (250 on CUDA and XPU, 245 on MPS) and
+    ends with "...)"."""
+    limit = _MESSAGE_LIMITS.get(device.type)
+    return message[:limit - 5] + "...)" if limit is not None and len(message) >= limit else message
 
 
 def _finite_flags(primals):
@@ -47,7 +53,8 @@ def assert_all_finite(values: Mapping[str, torch.Tensor], label: str, *, exclude
     """One device assertion for many fields; the message lists the checked fields.
 
     ``exclude`` names fields not checked here (the pass-through ``dtend`` diagnostic array, whose
-    full read would dominate the check). On CUDA a long list is cut short (``device_message``).
+    full read would dominate the check). CUDA, XPU and MPS bound assertion messages at 255/255/250
+    characters. Shorten only the diagnostic list, never the checked fields.
     """
     names = [name for name, value in values.items()
              if value.is_floating_point() and value.numel() and name not in exclude]

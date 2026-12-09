@@ -32,10 +32,14 @@ be differentiated in reverse and forward mode.
    `verify` with the same arguments checks the folder again.
 4. Run on one GPU, or with `torchrun` on several, and read the speed from the run record of each process.
 
-Two cases are ready: 60 km (163,842 cells) and 24 km (1,024,002 cells). On one RTX PRO 6000 the 60 km case
-runs at 3.28 s per forecast hour (0.33 s per step) in float32 after the first compile. That first compile takes
-about 75 minutes, and about 8 minutes from a warm compile cache; `cases/README.md` shows how to keep the cache
-and shorten it. For a forecast of a few hours, run without `--compile`.
+Two cases are ready: 60 km (163,842 cells) and 24 km (1,024,002 cells). Their namelists set the gravity-wave drag
+strength (`cdmbgwd(1:2)`, `knob_ugwp_tauamp`) for the mean cell spacing of each mesh, interpolated from the
+resolution table of the UFS global workflow.
+
+With release 0.3.0, one RTX PRO 6000 ran the 60 km case at 3.28 s per forecast hour (0.33 s per step) in float32
+after the first compile, which took about 75 minutes, or about 8 minutes from a warm compile cache. The physics
+added since then has not been timed. `cases/README.md` shows how to keep the compile cache and shorten the compile.
+For a forecast of a few hours, run without `--compile`.
 
 ## Ocean: MOM6
 
@@ -126,22 +130,31 @@ negative values.
 
 The forecast writes `history.<time>.nc` with the prognostic fields and
 `diag.<time>.nc` with surface diagnostics at each output time, with the cells
-and edges in MPAS mesh order. Options: `--device cuda`, `--dtype f32`,
-`--compile` and `--threads N`.
+and edges in MPAS mesh order. Options: `--device cuda` or `--device xpu`,
+`--dtype f32`, `--compile` and `--threads N`.
 
 ## Several processes
 
-Start one process per GPU or CPU rank with `torchrun` and add
-`--no-step-graphs`. By default the mesh is split by spatial bisection. To use a
-METIS partition, give the MPAS `graph.info.part.N` file for N ranks:
+Start one process per GPU or CPU rank with `torchrun`, or with `mpiexec`: the
+ranks of Cray PALS (PMI or PMIx), MPICH (PMI) and Open MPI are taken from their
+environment when `MASTER_ADDR` and `MASTER_PORT` name the first host and a free
+port (under PALS with PMIx, also set `WORLD_SIZE` to the rank count). On CUDA,
+add `--no-step-graphs`. By default the mesh is split by spatial bisection. To use
+a METIS partition, give the MPAS `graph.info.part.N` file for N ranks:
 
 ```bash
 torchrun --nproc_per_node 4 -m ufs_mpas_ccpp.forecast RUN_DIR OUT_DIR --hours 6 \
     --no-step-graphs --partition MESH.graph.info.part.4
 ```
 
-Each rank writes its own cells to `OUT_DIR/rankNNNNN/`, with `global_cell_id`
-and `global_edge_id` to place them on the mesh.
+Each rank reads only its own part of the run folder. Each rank writes its own
+cells to `OUT_DIR/rankNNNNN/`, with `global_cell_id` and `global_edge_id` to
+place them on the mesh.
+
+On Intel GPUs, give `--device xpu` with PyTorch 2.15.0 built for XPU, and start
+one rank per GPU tile; the ranks communicate with XCCL.
+[`scripts/aurora/job.pbs`](scripts/aurora/job.pbs) runs a forecast this way on
+ALCF Aurora (12 ranks per node); set the project in its `#PBS -A` line first.
 
 From Python, `ufs_mpas_ccpp.forecast.run_forecast` runs the same forecast.
 `ufs_mpas_ccpp.native_case.build_native_case` returns the model state and
@@ -163,55 +176,169 @@ passed as `parameter_scales` in both `arguments["physics_arguments"]` and
 
 ## Changes from the GFS v17 physics
 
-The physics follows the GFS v17 CCPP code except in the places below. Each
-change closes the water or energy budget of the coupled model, or avoids an
-invalid table lookup, and each can change results relative to GFS v17. A
-comment at each site in the code describes the upstream behaviour, the reason
-and the effect.
+The physics follows the GFS v17 CCPP code except in the places below. These changes are on by default, and the
+Fortran model in [`ufs-fortran/`](ufs-fortran/README.md) carries the same changes as patches. Most of them close
+the water or energy budget of the coupled model; the others avoid an invalid table lookup or value. Each can
+change results relative to GFS v17. Comments at the changed code describe the upstream behaviour, the reason and
+the effect.
 
-Coupling
+**Coupling**
 
-- The temperature change of each physics scheme is applied as MPAS internal
-  energy on the mass the physics saw, instead of setting the MPAS temperature to
-  the GFS temperature, so the dynamics keeps the heat each scheme supplies.
+- The heat of each physics scheme reaches MPAS as internal energy on the mass the physics saw, instead of by
+  setting the MPAS temperature to the GFS temperature. It arrives as an energy rate that each Runge-Kutta stage
+  converts with its current Exner function, and it includes the energy change that the new vapour amount causes
+  at fixed theta_m, so the dynamics reaches the temperature that the physics heat implies.
+- Physics wind changes reach the MPAS edge winds through the transpose of the MPAS cell-wind reconstruction,
+  weighted by the kinetic-energy mass of the moist air at the start of the physics step, instead of an average of
+  the two neighbouring cells. The kinetic energy the edges gain then equals the work the physics does on the cell
+  winds.
+- The commit to MPAS keeps the dry-air mass of each layer, so the water that the physics adds to or removes from a
+  layer changes its mass. The work of lifting that water is taken from the layer's heat, and water that evaporates
+  at the surface enters with the potential energy of the surface.
+- Radiative heating held between radiation calls is scaled to the current layer mass, so each layer keeps
+  absorbing the same energy while its mass changes.
+- Between radiation calls, the held longwave profile is updated with the actual emission of each surface (land,
+  sea ice and open water) through a fixed-optics surface response, and its atmospheric emission is scaled with the
+  lowest-layer air temperature. The change in atmospheric heating is applied before the PBL, the PBL uses the
+  updated longwave heating rate, and NSST and sea ice receive the downward flux of the same solution.
+- Precipitation brings the land its energy in the atmosphere's thermodynamics, where condensate carries no
+  sensible heat: frozen precipitation carries only the heat of fusion it lacks. Noah-MP therefore receives rain
+  and snow at 273.16 K instead of at the air temperature.
+- Noah-MP gives the atmosphere the heat that its water vapour carries (from the canopy, the ground and glaciers,
+  including the heat of the water it came from), and the PBL uses it as the surface vapour heat over land.
 
-Convection (SAMF)
+**Dynamics**
 
-- A water reconciliation after deep and shallow convection makes each column's
-  water change match its convective rain, with the matching latent heat. A large
-  correction stops the run.
-- Detrained condensate that freezes releases its heat of fusion.
-- Rain that evaporates adds exactly its water to the vapour and cools the air by
-  the latent heat at the temperature at the start of the physics step.
-- At the plume launch levels, the water exchange removed from the column uses
-  the humidity the plume was launched with, so the column water is conserved.
+- The kinetic energy that the MPAS momentum mixing (second- and fourth-order horizontal, and vertical) removes
+  returns as heat, in the first of the two cells beside each edge (`cellsOnEdge(1)`). Standalone MPAS is
+  unchanged.
 
-Microphysics (TEMPO)
+**Convection (SAMF)**
 
-- Phase changes heat or cool the air with the MPAS latent heats and the mass at
-  the start of the physics step, including freezing and melting of falling
-  hydrometeors.
-- Freezing and deposition use the MPAS heats of fusion and sublimation.
-- The sedimentation reconstruction resets a negative upper face value, so
-  falling mass is conserved.
-- Melting and freezing act only on amounts above the scheme's presence
-  threshold, so round-off remnants do not change number or heat.
-- Cloud water that settles to the ground counts as surface precipitation.
+- A water reconciliation after deep and shallow convection makes each column's water change match its convective
+  rain, with the matching latent heat. A large correction stops the run.
+- Detrained condensate that freezes releases its heat of fusion. Rain that evaporates adds exactly its water to
+  the vapour and cools the air by the latent heat at the temperature at the start of the physics step.
+- At the plume launch levels, the water and tracer exchange removed from the column uses the humidity and tracer
+  values the plume was launched with, so the column water is conserved.
+- The latent heat of the environmental vapour transport uses the limited vapour flux that the scheme applies, not
+  the centred flux. Vapour moved by the environmental return flow, by the deep and shallow plumes (including the
+  shallow-plume launch face) and by positivity borrowing carries the heat content of the air it comes from.
+- Water that the plumes and the environment move up or down, and convective rain that falls through the column,
+  turn their potential-energy change into heat in the layers they cross. The kinetic energy that convective
+  momentum transport removes returns as local heat.
+- Feedback and positivity borrowing act on the pressure mass at the start of the physics step, and convective TKE
+  transport is applied per dry-air mass.
 
-Land (Noah-MP)
+**Boundary layer (SA-TKE-EDMF)**
 
-- The moisture flux to the atmosphere is the water Noah-MP removes from the land
-  (canopy evaporation, transpiration and direct evaporation), not the latent
-  heat divided by one heat of vaporization.
-- Water lost in the soil-water solve without a physical flux is reported as a
-  separate budget term and is not added to runoff.
+- The kinetic energy that the implicit momentum diffusion removes returns as local friction heat. The cases set
+  `dspheat = .false.`, because the TKE dissipation heat would return the same energy a second time. TKE shear
+  production equals the work of the implicit momentum flux. With `dspheat` on, the dissipation heat is the mean
+  over the predictor substeps instead of the last substep's rate.
+- Dissipation cannot consume TKE below the background floor. Where the TKE cannot supply the stable buoyancy
+  flux, the heat and tracer diffusivity is reduced to what it can supply. TKE is stored per dry-air mass.
+- Surface heat, water and momentum fluxes are applied on the pressure-layer mass that the diffusion solve uses,
+  not on the geometric depth of the lowest layer. The reported surface stress is the stress applied to the
+  solved wind.
+- Vapour moved by eddy diffusion, by the updraft and downdraft mass fluxes and from the surface carries its heat
+  content into the heat equation. Negative condensate that is filled from vapour releases its latent heat at the
+  temperature at the start of the physics step.
+- The saturation vapour pressure is capped at the layer pressure, as the radiation cloud schemes cap it, so the
+  saturation humidity stays finite near the stratopause.
 
-Radiation (RRTMGP)
+**Gravity-wave drag**
 
-- Cloud particle radii are bounded by the shortwave table limits before the
-  shortwave lookup, so no column is left without cloud optics.
-- The latitude index of the CO2 table is bounded at both ends, so a polar column
-  reads the first table row.
+- The orographic drags of the GSL drag suite (large-scale, blocking, small-scale and turbulent form drag) return
+  the finite work of their combined forces on the wind as heat.
+- UGWP v1 non-stationary waves that are reflected in the column deposit no momentum. The viscous heating of the
+  wave eddy diffusion is the kinetic energy that each finite diffusion step removes.
+- At the UGWP v1 launch layer, the wave heating is converted to K/s and the eddy diffusivity from W/kg to m2/s, as
+  above it. The wave eddy diffusion has no flux through the edges of the diffused layers, so it conserves momentum
+  and heat, and the buoyancy frequency and shear use the spacing between layer centres.
+
+**Microphysics (TEMPO)**
+
+- Phase changes heat or cool the air with the MPAS latent heats (fusion and sublimation for freezing and
+  deposition) and the mass at the start of the physics step, including freezing and melting of falling
+  hydrometeors. Melting and freezing act only on amounts above the scheme's presence threshold, so round-off
+  remnants do not change number or heat.
+- Cloud-water condensation and evaporation solve the phase equilibrium at constant volume with the MPAS energy
+  and equation of state, within the water present, instead of three Newton steps on the scheme's approximate
+  saturation equation at fixed pressure.
+- The process rates use the MPAS temperature and pressure, and the dry-air density stays at the value of the
+  host layer mass during the step.
+- Sedimentation returns the gravitational work of the falling mass as heat, and the reconstruction resets a
+  negative upper face value, so falling mass is conserved.
+- Cloud water settles in substeps within its Courant limit, and cloud water that reaches the ground counts as
+  surface precipitation. Values at the scheme's presence floor do not count as cloud water in settling,
+  condensation or evaporation.
+- The surface receives all fallout of every step, including trace amounts. Rain-snow collection is limited as
+  one event. After each rain and graupel sedimentation substep, the scheme's checks no longer delete trace mass
+  or put the presence floor back into the falling mass.
+- Snow at the surface no longer includes ice: rain, ice, snow and graupel are separate amounts, and the total is
+  their sum.
+
+**Land (Noah-MP)**
+
+- The moisture flux to the atmosphere is the water Noah-MP removes from the land (canopy evaporation,
+  transpiration and direct evaporation), not the latent heat divided by one heat of vaporization.
+- Noah-MP uses the atmosphere's heats of vaporization, sublimation and fusion and the same heat capacities of
+  liquid water and ice.
+- The frozen fraction of precipitation is the frozen amount divided by the total precipitation, convective rain
+  included.
+- Precipitation that the canopy intercepts exchanges heat with the canopy, and drip exchanges heat with the
+  ground once, without the 20 W m-2 limit.
+- The canopy stores heat in its biomass and intercepted water from its temperature at the start of the step.
+  Canopy water melts or freezes from that stored heat, root water arrives with its heat, and evaporation,
+  transpiration and dew are solved with the canopy heat inside the water available. Plant biomass that snow
+  buries keeps its heat and exchanges it with the snow layer that contains it.
+- Rain and frost bring their heat into the snow, and melting and freezing inside the snow use the snow's own
+  heat. Combining and dividing snow layers keep their heat, thin snow shares heat with the top soil layer, and
+  snow that drains completely keeps its water and heat. Trace snow and trace canopy water are kept, not deleted.
+- Soil water carries its heat when it flows between layers, infiltrates, enters or leaves the aquifer (which now
+  has a temperature) or goes to the roots. Liquid flows and root uptake are limited to the liquid available.
+- When the top soil layer's liquid cannot supply soil evaporation, its ice supplies it and the heat of fusion is
+  taken from the soil. On frozen ground, when the top layer's ice cannot supply the evaporation, its liquid
+  supplies the rest and the unused heat of fusion returns to the soil. Where rooted liquid cannot supply
+  transpiration, rooted ice melts in place.
+- On glaciers, precipitation, melting and freezing, percolation, sublimation and frost carry their heat.
+  Sublimation is limited to the ice in the top layer.
+- Outside glaciers, the surface-exchange similarity functions have no minimum temperature contrast. The stable
+  branch is solved iteratively, the unstable branch uses the Paulson functions, and the below-canopy stability
+  reaches the exact neutral limit.
+- The ground-to-canopy-air resistance has the scheme's own division guard as a floor, so it stays finite at very
+  small roughness.
+- Water lost in the soil-water solve without a physical flux is reported as a separate budget diagnostic;
+  runoff is unchanged.
+
+**Sea ice**
+
+- The ice surface temperature is solved with the full longwave emission and with the downward longwave that
+  responds to that emission.
+- Sublimation is explicit, shared with the PBL and limited to the snow and ice present. It removes snow first and
+  then ice with their heat, and frost deposits as snow.
+- Melt heat goes through the snow and ice layers in turn, each with its own heat content. Snow flooded below the
+  waterline becomes ice after melting, with its heat, and ice that melts away leaves its snow. Heat left over
+  after all the ice has melted is not applied, as this release has no ocean model.
+- Sea ice advances once per physics step; the second surface pass repeats only the surface layer and NSST.
+- At a cold start, the ice interior temperatures come from steady conduction through the snow and ice, and the
+  grid-box skin temperature comes from the tile temperatures that the first surface call uses.
+
+**Radiation (RRTMGP)**
+
+- Cloud particle radii are bounded by the shortwave table limits before the shortwave lookup, so no column is
+  left without cloud optics.
+- The latitude index of the CO2 table is bounded at both ends, so a polar column reads the first table row.
+- In the longwave solve with scattering, surface reflection is closed against the final downward flux.
+- The shortwave two-stream direct-beam terms use their exact limit where k*mu0 is near 1, instead of a
+  substituted epsilon.
+- The top-of-atmosphere flux diagnostics (outgoing longwave, total albedo) are taken at the top interface of the
+  model.
+
+**Ozone**
+
+- The 2015 ozone photochemistry update is floored at zero.
 
 ## Fortran model
 
@@ -224,9 +351,10 @@ cases.
 CPU in float64 is the reference configuration. There ufs-ms-torch and the Fortran
 model of `ufs-fortran/` give identical history files when PyTorch uses the system math
 library for `exp`, `log` and `pow`; with the stock wheels they differ by round-off, and
-the differences grow as round-off differences do (`ufs-fortran/README.md`). GPU and
-float32 runs work; their accuracy against the Fortran model is not yet established. Limited-area
-configurations with lateral boundary conditions are not supported.
+the differences grow as round-off differences do (`ufs-fortran/README.md`). GPU runs
+(CUDA and Intel XPU) and float32 runs work; their accuracy against the Fortran model is
+not yet established. Limited-area configurations with lateral boundary conditions are
+not supported.
 
 ## Tests
 
@@ -236,7 +364,7 @@ python -m pytest
 ```
 
 The tests need no input data. Continuous integration runs them, with a lint
-check, on Python 3.11 and 3.12 for every push and pull request.
+check, on Python 3.11 and 3.12 for every pull request and every push to `main`.
 
 ## License
 

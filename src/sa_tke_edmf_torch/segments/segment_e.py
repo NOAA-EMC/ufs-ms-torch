@@ -6,12 +6,21 @@
 from __future__ import annotations
 
 import torch
-from ufs_physics_common.precision import working_power
+from ufs_physics_common.precision import wide_dtype, working_power
 
 from sa_tke_edmf_torch.autodiff import safe_positive_denominator, safe_sqrt_nonnegative
 from sa_tke_edmf_torch.compile import run_compile_island
 from sa_tke_edmf_torch.constants import FV, GRAV, source_real
 from sa_tke_edmf_torch.state import SaTkeEdmfState, require_float64
+
+
+def _unstable_phih(zol: torch.Tensor, active: torch.Tensor) -> torch.Tensor:
+    denominator = safe_positive_denominator(1.0 - 16.0 * zol)
+    if zol.device.type == "mps":
+        value = 1.0 / torch.where(active, denominator, torch.ones_like(denominator))
+    else:
+        value = (1.0 / denominator.to(wide_dtype(zol))).to(zol.dtype)
+    return safe_sqrt_nonnegative(value)
 
 
 def _mean_tke(tke: torch.Tensor, zi: torch.Tensor, kpbl: torch.Tensor) -> torch.Tensor:
@@ -208,15 +217,14 @@ def _surface_similarity_block(
     zol = torch.where(sfcflg, torch.minimum(zol, torch.full_like(zol, -1.0e-8)), torch.maximum(zol, torch.full_like(zol, 1.0e-8)))
     phihs = torch.where(
         sfcflg,
-        # Float64 reciprocal rounded once (no-op in float64): its backward 1/x**2 at the floor overflows float32.
-        safe_sqrt_nonnegative((1.0 / safe_positive_denominator(1.0 - 16.0 * zol).double()).to(dtype)),
+        _unstable_phih(zol, sfcflg),
         1.0 + 5.0 * zol,
     )
     phims = torch.where(sfcflg, safe_sqrt_nonnegative(phihs), phihs)
     zol1 = zol * F32_0P1 * hpbl / safe_positive_denominator(zl[:, 0])
     phih = torch.where(
         sfcflg,
-        safe_sqrt_nonnegative((1.0 / safe_positive_denominator(1.0 - 16.0 * zol1).double()).to(dtype)),
+        _unstable_phih(zol1, sfcflg),
         1.0 + 5.0 * zol1,
     )
     phim = torch.where(sfcflg, safe_sqrt_nonnegative(phih), phih)

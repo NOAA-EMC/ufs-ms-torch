@@ -307,7 +307,7 @@ def _wave_level(flux, vueff, ksrc, level, umfp, bn2_next, vzmet, fden_next,
     active = level >= ksrc
     act2 = active[:, None]
     fluxes = []
-    fpu_new = heat_sum = flux.new_zeros(flux.shape[1:])
+    fpu_new = heat_sum = reflected = flux.new_zeros(flux.shape[1:])
     for inc in range(flux.shape[0]):
         flux_m = flux[inc]
         live = ~(flux_m < 0.0) & act2
@@ -318,6 +318,9 @@ def _wave_level(flux, vueff, ksrc, level, umfp, bn2_next, vzmet, fden_next,
         v_wdp = v_kxw * v_cdp
         kzw2 = (bn2_next[:, None] - v_wdp * v_wdp) / torch.where(prop, cdf2, 1.0)
         good = prop & (kzw2 > mkz2min)
+        # Turning waves leave this upward-only column without mean-flow drag.
+        # Keep their incident flux separate from critical-level absorption.
+        reflected = torch.where(prop & ~good, reflected + flux_m * zdci[inc], reflected)
         kzw2_s = torch.where(good, kzw2, 1.0)
         v_kzw = torch.sqrt(kzw2_s)
         cd = torch.sqrt(torch.where(good, cdf2, 1.0))
@@ -352,22 +355,33 @@ def _wave_level(flux, vueff, ksrc, level, umfp, bn2_next, vzmet, fden_next,
     fpu_new = torch.where(fpu_new > previous, previous, fpu_new)
     return (flux, torch.where(active[:, None], fpu_new, fpu_seed),
             torch.where(active[:, None], heat_sum, heat_seed),
-            torch.where(active, mixing + vueff_next, vueff_next))
+            torch.where(active, mixing + vueff_next, vueff_next), reflected)
 
 
 def _eddy_diffusion(uold, vold, told, bdif, bt_dif, adif, cdif, dtdif, inner, nstab,
                     *, nstab_cap: int):
     """The complete ordered diffusion loop over all columns and levels."""
     levs = uold.shape[1] - 1
+    viscous_energy = torch.zeros_like(uold)
     prev = lambda x: torch.cat((x[:, :1], x[:, :-1]), dim=1)  # noqa: E731
     nxtk = lambda x: torch.cat((x[:, 1:], x[:, -1:]), dim=1)  # noqa: E731
     for ist in range(1, nstab_cap + 1):
         run = (ist <= nstab)[:, None]
-        unew = uold * bdif + prev(uold) * adif + nxtk(uold) * cdif
-        vnew = vold * bdif + prev(vold) * adif + nxtk(vold) * cdif
+        um, up = prev(uold)-uold, nxtk(uold)-uold
+        vm, vp = prev(vold)-vold, nxtk(vold)-vold
+        dt = dtdif[:, None]
+        du, dv = dt*(adif*um+cdif*up), dt*(adif*vm+cdif*vp)
+        # Convex-stencil variance: local viscous production in J/kg. This
+        # includes the finite Euler step, without subtracting endpoint energies.
+        dissipated = .5*dt*(bdif*(du*du+dv*dv)
+            +adif*((um-du)*(um-du)+(vm-dv)*(vm-dv))
+            +cdif*((up-du)*(up-du)+(vp-dv)*(vp-dv)))
+        viscous_energy = viscous_energy+torch.where(run & inner, dissipated, 0.)
+        unew = uold + du
+        vnew = vold + dv
         tnew = told * bt_dif + (prev(told) * adif + nxtk(told) * cdif) * IPR_KTGW
-        un = torch.where(inner, unew * dtdif[:, None], uold)
-        vn = torch.where(inner, vnew * dtdif[:, None], vold)
+        un = torch.where(inner, unew, uold)
+        vn = torch.where(inner, vnew, vold)
         tn = torch.where(inner, tnew * dtdif[:, None], told)
         un = torch.cat((un[:, :levs], un[:, levs - 1:levs]), dim=1)
         vn = torch.cat((vn[:, :levs], vn[:, levs - 1:levs]), dim=1)
@@ -375,7 +389,7 @@ def _eddy_diffusion(uold, vold, told, bdif, bt_dif, adif, cdif, dtdif, inner, ns
         uold = torch.where(run, un, uold)
         vold = torch.where(run, vn, vold)
         told = torch.where(run, tn, told)
-    return uold, vold, told
+    return uold, vold, told, viscous_energy
 
 
 def _ngw_prepare(fields: Mapping[str, torch.Tensor], tau_ngw: torch.Tensor, *, dtp: torch.Tensor,
@@ -431,7 +445,7 @@ def _ngw_prepare(fields: Mapping[str, torch.Tensor], tau_ngw: torch.Tensor, *, d
     rhomid = PL[:, 2:] * s["rdi"] / T[:, 2:]
     rhoint = PI[:, 2:levs + 1] * s["rdi"] * zthm
     dz_meti = ZI[:, 3:] - ZI[:, 2:levs + 1]
-    dz_met = ZM[:, 2:] - ZI[:, 1:levs]
+    dz_met = ZM[:, 2:] - ZM[:, 1:-1]
     zdelm = one / dz_met
     bn2 = s["grav2cpd"] * zthm * (1.0 + s["rcpdl"] * (tvc - tvm) * zdelm)
     bn2 = torch.clamp_min(torch.clamp_max(bn2, s["bnv2max"]), s["bnv2min"])
@@ -529,13 +543,14 @@ def ngw_solv2(fields: Mapping[str, torch.Tensor], tau_ngw: torch.Tensor, *, dtp:
     # fpu(iaz, jk) for interfaces 1..levs+1 and dfdz(iaz, jk) for layers 1..levs.
     fpu = [row[:, None].expand(ncol, nazd) for row in fpu_seed.unbind(0)]
     dfdz = [zero_az] * (levs + 1)
+    reflected = [zero_az] * (levs + 1)
     vueff_k = list(vueff_rows.unbind(0))
     umfp_k, bn2_k, vzmet_k, fden_k, wrk3_k = (
         value.unbind(0) for value in (umfp_l, bn2_l, vzmet_l, fden_l, wrk3_l))
     kion_k = kion[0].unbind(0)
     level = compile_policy.compiled(_wave_level) if _regional_compile else _wave_level
     for jk in range(kstart, levs + 1):  # layers below ksrc are no-ops
-        flux, fpu[jk + 1], dfdz[jk], vueff_k[jk + 1] = level(
+        flux, fpu[jk + 1], dfdz[jk], vueff_k[jk + 1], reflected[jk] = level(
             flux, vueff_k[jk], ksrc, levels[jk - 1], umfp_k[jk + 1], bn2_k[jk + 1], vzmet_k[jk],
             fden_k[jk + 1], wrk3_k[jk], bn2_k[jk], kion_k[jk], zci,
             c2f2, ucrit_max, zdci, s["v_kxw"], s["mkz2min"],
@@ -543,19 +558,22 @@ def ngw_solv2(fields: Mapping[str, torch.Tensor], tau_ngw: torch.Tensor, *, dtp:
         )
     post = compile_policy.compiled(_ngw_diffusion_prepare) if _regional_compile else _ngw_diffusion_prepare
     (uold, vold, told, bdif, bt_dif, adif, cdif, dtdif, inner, nstab, pdudt, pdvdt, pdtdt, dked, kvint, dzm) = post(
-        tuple(fpu), tuple(dfdz), ksrc, U, V, T, Q, ZM, WRK3, BN2, AKT, DZI, DZM, RHOM, RHOI, dtp, s)
+        tuple(fpu), tuple(dfdz), ksrc, U, V, T, Q, ZM, WRK3, BN2, AKT, DZI, DZM, RHOM, RHOI, dtp, s,
+        tuple(reflected))
     torch_compat.assert_async((nstab <= NSTAB_MAX).all(), "UGWP v1 eddy-diffusion substeps above the ported cap")
     note_overflow("gwd.ugwp_v1_nstab", (nstab > nstab_cap).any())
     diffuse = compile_policy.compiled(_eddy_diffusion) if _regional_compile else _eddy_diffusion
-    uold, vold, told = diffuse(uold, vold, told, bdif, bt_dif, adif, cdif, dtdif, inner, nstab,
-                              nstab_cap=nstab_cap)
+    uold, vold, told, viscous_energy = diffuse(uold, vold, told, bdif, bt_dif, adif, cdif, dtdif, inner, nstab,
+                                              nstab_cap=nstab_cap)
     finish = compile_policy.compiled(_ngw_finish) if _regional_compile else _ngw_finish
-    pdudt, pdvdt, pdtdt = finish(uold, vold, told, U, V, T, dzm, kvint, inner, pdudt, pdvdt, pdtdt, dtp, s["rcpd"])
+    pdudt, pdvdt, pdtdt = finish(uold, vold, told, U, V, T, dzm, kvint, inner, pdudt, pdvdt, pdtdt,
+                                dtp, s["rcpd"], viscous_energy)
     return {"pdudt": pdudt, "pdvdt": pdvdt, "pdtdt": pdtdt, "dked": dked,
             "zngw": zngw, "ksrc": ksrc, "nstab": nstab}
 
 
-def _ngw_diffusion_prepare(fpu, dfdz, ksrc, U, V, T, Q, ZM, WRK3, BN2, AKT, DZI, DZM, RHOM, RHOI, dtp, s):
+def _ngw_diffusion_prepare(fpu, dfdz, ksrc, U, V, T, Q, ZM, WRK3, BN2, AKT, DZI, DZM, RHOM, RHOI, dtp, s,
+                           reflected):
     ncol, padded = U.shape
     levs = padded - 1
     atm, dev = U, U.device
@@ -566,25 +584,32 @@ def _ngw_diffusion_prepare(fpu, dfdz, ksrc, U, V, T, Q, ZM, WRK3, BN2, AKT, DZI,
     FPU = torch.stack(fpu, dim=1)  # [ncol, levs+2, nazd]
     taux, tauy = atm.new_zeros((ncol, levs + 2)), atm.new_zeros((ncol, levs + 2))
     raw = atm.new_zeros((ncol, levs + 1))
+    reflect_x, reflect_y = torch.zeros_like(raw), torch.zeros_like(raw)
     DF = torch.stack(dfdz, dim=1)
+    RF = torch.stack(reflected, dim=1)
     for iaz in range(nazd):
         taux = taux + FPU[:, :, iaz] * cosang[iaz]
         tauy = tauy + FPU[:, :, iaz] * sinang[iaz]
         raw = raw + DF[:, :, iaz]
+        reflect_x = reflect_x + RF[:, :, iaz] * cosang[iaz]
+        reflect_y = reflect_y + RF[:, :, iaz] * sinang[iaz]
     lev = torch.arange(levs + 1, device=dev)[None, :]  # one-based layer numbers, 0 = padding
     K = ksrc[:, None]
     above = (lev > K) & (lev <= levs)
     at_src = lev == K
     zdelp = WRK3[:, :levs + 1] * s["gw_eff"]
-    ax = _clip((taux[:, 1:] - taux[:, :-1]) * zdelp, MAX_AXYZ)
-    ay = _clip((tauy[:, 1:] - tauy[:, :-1]) * zdelp, MAX_AXYZ)
+    ax = _clip((taux[:, 1:] - taux[:, :-1] + reflect_x) * zdelp, MAX_AXYZ)
+    ay = _clip((tauy[:, 1:] - tauy[:, :-1] + reflect_y) * zdelp, MAX_AXYZ)
     pdudt = torch.where(above, -ax, 0.0)
     pdvdt = torch.where(above, -ay, 0.0)
     heated = _clip(raw * s["gw_eff"], MAX_EPS)
-    pdtdt = torch.where(above, heated, torch.where(at_src, raw, 0.0))
+    # The launch layer skips the above-launch thermal budget. Convert its
+    # spectral W/kg to K/s before told consumes this tendency.
+    pdtdt = torch.where(above, heated, torch.where(at_src, raw * s["rcpd"], 0.0))
     qmid = pdtdt
     scaled = torch.clamp_max(torch.clamp_min(raw / BN2[:, :levs + 1], DKED_MIN), DKED_MAX)
-    dked = torch.where(above, scaled, torch.where(at_src, raw, 0.0))
+    # Every consumed layer needs diffusivity (epsilon/N^2), including launch.
+    dked = torch.where(above | at_src, scaled, 0.0)
     # 1-2-1 smoothing of the diffusivity above the launch level.
     nxt = torch.cat((dked[:, 1:], dked[:, -1:]), dim=1)
     prv = torch.cat((dked[:, :1], dked[:, :-1]), dim=1)
@@ -636,8 +661,10 @@ def _ngw_diffusion_prepare(fpu, dfdz, ksrc, U, V, T, Q, ZM, WRK3, BN2, AKT, DZI,
     turb = kvint[:, :levs + 1] * RHOI[:, :levs + 1] * dzmetf
     turbp = kvint[:, 1:levs + 2] * RHOI[:, 1:levs + 2] * dzmetf
     rows = (lev >= km1) & (lev <= levs - 1)
-    adif = torch.where(rows, turb * dzmetm, 0.0)
-    cdif = torch.where(rows, turbp * dzmetp, 0.0)
+    # Only K..levs-1 receive diffusion increments. Their untouched neighbors
+    # cannot supply momentum or heat through unmatched end fluxes.
+    adif = torch.where(rows & (lev > K), turb * dzmetm, 0.0)
+    cdif = torch.where(rows & (lev < levs - 1), turbp * dzmetp, 0.0)
     acdif = adif + cdif
     rdtp = one / dtp
     w1c = acdif * 1.0
@@ -654,18 +681,13 @@ def _ngw_diffusion_prepare(fpu, dfdz, ksrc, U, V, T, Q, ZM, WRK3, BN2, AKT, DZI,
             dked[:, 1:].contiguous(), kvint, dzm)
 
 
-def _ngw_finish(uold, vold, told, U, V, T, dzm, kvint, inner, pdudt, pdvdt, pdtdt, dtp, rcpd):
-    levs = U.shape[1] - 1
+def _ngw_finish(uold, vold, told, U, V, T, dzm, kvint, inner, pdudt, pdvdt, pdtdt, dtp, rcpd, viscous_energy):
     one = U.new_full((), 1.0)
     rdtp = one / dtp
-    prev = lambda x: torch.cat((x[:, :1], x[:, :-1]), dim=1)  # noqa: E731
-    nxtk = lambda x: torch.cat((x[:, 1:], x[:, -1:]), dim=1)  # noqa: E731
     ze2 = _clip(rdtp * (uold - U), MAX_AXYZ)
     ze1v = _clip(rdtp * (vold - V), MAX_AXYZ)
     heat_t = _clip(rdtp * (told - T), MAXDTDT)
-    uzf, vzf = nxtk(uold) - prev(uold), nxtk(vold) - prev(vold)
-    zinv = one / (nxtk(dzm) + dzm)
-    mf = rcpd * kvint[:, :levs + 1] * (uzf * uzf + vzf * vzf) * zinv * zinv
+    mf = rcpd * rdtp * viscous_energy
     # Layers 1..levs formed as their own arrays (as dked in _ngw_diffusion_prepare), not strided views: the
     # selections on those layers only, so no full-height result is stored and copied (0.23 ms per
     # 60 km step on a GPU). The same values per element.

@@ -19,8 +19,11 @@ from ufs_physics_common import compaction
 from ufs_physics_common.compaction import buffer_positions, merge_by_gather, note_overflow
 from ufs_physics_common.compile_policy import stored
 from ufs_physics_common.ordered_sum import level_prefix
-from ufs_physics_common.precision import working_power
-from ufs_physics_common.thermo import phase_latent_heat
+from ufs_physics_common.precision import wide_dtype, working_power
+from ufs_physics_common.thermo import (
+    FUSION_HEAT, water_heat_capacities,
+    moist_heat_capacity, phase_latent_heat,
+)
 
 from tempo_torch.coefficients import constants
 from tempo_torch.coefficients import CHECKPOINT_FIELDS
@@ -41,6 +44,8 @@ DEFAULT_LONG_DT_EULERIAN_SEDIMENTATION_SUBSTEPS = 24
 DEFAULT_LONG_DT_EULERIAN_THRESHOLD_SECONDS = 120.0
 DEFAULT_PRODUCTION_SEMI_SEDIMENTATION_SUBSTEPS = 1
 DEFAULT_SNOW_SEDIMENTATION_SUBSTEPS = 4
+DEFAULT_CLOUD_SEDIMENTATION_SUBSTEPS = 4
+DEFAULT_CLOUD_FALL_SPEED = 0.2
 # The caps above were checked against the Fortran TEMPO only for dt <= 120 s,
 # nz=59. Fortran substeps each column int(dt*vt/dz + 1) times
 # (module_mp_tempo_main.F90 rain/graupel/snow_fallspeed), divided by 10 on the
@@ -59,6 +64,7 @@ SEDIMENTATION_SUBSTEP_OVERFLOW = "sedimentation_substep_overflow"
 # Overflow regions of the static loop bounds: rain and graupel share one bound, snow has its own.
 SEDIMENTATION_BOUND_RAIN_GRAUPEL = "tempo.bound.rain_graupel"
 SEDIMENTATION_BOUND_SNOW = "tempo.bound.snow"
+SEDIMENTATION_BOUND_CLOUD = "tempo.bound.cloud"
 # Sources a semi-Lagrangian destination may span (kt - kb + 1). Unbounded by default: every supported vertical
 # depth retains its full source range. A caller sets a bound for a call (mp_tempo_run's
 # semi_lagrangian_window_sources); a wider destination sets overflow region tempo.window and is rerun.
@@ -1227,6 +1233,7 @@ def run_tempo_native(
     min_layer_depth: float | None = None,
     max_sedimentation_fall_speed: float = DEFAULT_MAX_SEDIMENTATION_FALL_SPEED,
     max_snow_sedimentation_fall_speed: float | None = None,
+    max_cloud_sedimentation_fall_speed: float = DEFAULT_CLOUD_FALL_SPEED,
     radar_and_effective_radii: bool = True,
     parameter_scales: Mapping[str, torch.Tensor] | None = None,
 ) -> TorchSegmentSResult:
@@ -1282,6 +1289,11 @@ def run_tempo_native(
         max_fall_speed=(max_sedimentation_fall_speed if max_snow_sedimentation_fall_speed is None
                         else max_snow_sedimentation_fall_speed),
     )
+    cloud_sedimentation_substeps = DEFAULT_CLOUD_SEDIMENTATION_SUBSTEPS
+    if min_layer_depth is not None:
+        cloud_sedimentation_substeps = max(cloud_sedimentation_substeps, sedimentation_substep_bound(
+            dt=dt, min_layer_depth=min_layer_depth, semi_sedi_flag=False,
+            max_fall_speed=max_cloud_sedimentation_fall_speed))
 
     b_result = run_b(state, is_first_step=is_first_step)
     c_result = run_c(b_result, dt=dt, is_first_step=is_first_step)
@@ -1414,6 +1426,7 @@ def run_tempo_native(
         semi_sedi_flag=semi_sedi_flag,
         max_sedimentation_substeps=sedimentation_substeps,
         max_snow_sedimentation_substeps=snow_sedimentation_substeps,
+        max_cloud_sedimentation_substeps=cloud_sedimentation_substeps,
         compact_base=True,
         av_s_scale=av_s_scale,
     )
@@ -1537,14 +1550,12 @@ def run_c(
     zero_diagnostic = torch.zeros((1,), **_factory(reference)).expand(ncol)
     diagnostics = {name: zero_diagnostic for name in constants.PRECIP_DIAG_FIELDS}
 
-    temp = input_state["t"]
-    pres = input_state["p"]
     qv = torch.clamp_min(input_state["qv"], _scalar(constants.MIN_QV, reference))
-    rho = (
-        _scalar(constants.ROVERRV, reference)
-        * pres
-        / (_scalar(constants.RDRY, reference) * temp * (qv + _scalar(constants.ROVERRV, reference)))
-    )
+    rho = _dry_air_density(input_state)
+    temp, pres = _native_temperature_pressure(input_state, input_state["t"], qv, rho)
+    if rho.shape != temp.shape or rho.dtype != temp.dtype or rho.device != temp.device:
+        raise ValueError("TEMPO dry density must match the column fields")
+    torch._assert_async((torch.isfinite(rho) & (rho > 0.)).all(), "invalid TEMPO dry density")
     false_tensor = torch.zeros(profile_shape, dtype=torch.bool, device=reference.device)
     workspace = TorchSegmentCWorkspace(
         tend_work=tend_work,
@@ -1697,11 +1708,18 @@ def _rain_check_and_update_kernel(
     lane_group: str | None = "rain",
     _const_SCALAR_CRG_1=_SCALAR_CRG[1],
     _const_SCALAR_CRG_2=_SCALAR_CRG[2],
+    *,
+    transported: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, ...]:
-    active = qr_old + qrt_old * dt > constants.R1
-    qr_active = qr_old + qrt_old * dt
-    rr_active = qr_active * rho
-    raw_nr = (nr_old + nrt_old * dt) * rho
+    if transported is None:
+        qr_active = qr_old + qrt_old * dt
+        rr_active = qr_active * rho
+        raw_nr = (nr_old + nrt_old * dt) * rho
+    else:
+        # Reconstructing an accepted number floor from tendencies can cross the floor by roundoff.
+        rr_active, raw_nr = transported
+        qr_active = rr_active / rho
+    active = qr_active > constants.R1
     nr0 = torch.clamp_min(raw_nr, constants.R2)
     hit0 = nr0 <= constants.R2
     lam_hit0 = float(3.0 + constants.MU_R + 0.672) / 0.001
@@ -1711,11 +1729,12 @@ def _rain_check_and_update_kernel(
     raw_ratio = float(constants.AM_R * _const_SCALAR_CRG_2 * constants.ORG2) * nr1 / torch.where(
         active, rr_active, torch.ones_like(rr_active)
     )
-    # Lane group "rain" (``lane_group``): the power runs on the active lanes only; every output is masked by
-    # ``active``, and the inactive lanes' 1 ** OBMR is 1 either way.
-    lam1 = _power_lanes(torch.where(active, raw_ratio, torch.ones_like(raw_ratio)), constants.OBMR,
-                        active, lane_group)
-    mvd1 = torch.div(float(3.0 + constants.MU_R + 0.672), lam1)
+    # The number-floor branch prescribes 1 mm. Re-inverting its mass-scaled number creates false FP32 slopes.
+    size_from_number = active & ~hit0
+    lam_candidate = _power_lanes(torch.where(size_from_number, raw_ratio, torch.ones_like(raw_ratio)),
+                                 constants.OBMR, size_from_number, lane_group)
+    lam1 = torch.where(hit0, lam_hit0, lam_candidate)
+    mvd1 = torch.where(hit0, 0.001, torch.div(float(3.0 + constants.MU_R + 0.672), lam1))
     high = mvd1 > constants.D0R_MAX
     low = ~high & (mvd1 < float(constants.D0R * 0.75))
     mvd_limit = torch.clamp(mvd1, min=float(constants.D0R * 0.75), max=constants.D0R_MAX)
@@ -2085,11 +2104,17 @@ def _cloud_nuc_no_cache(nc: torch.Tensor) -> torch.Tensor:
 
 def _cloud_lam_no_cache(nc_work: torch.Tensor, rc: torch.Tensor, nu_c: torch.Tensor, ccg1_table: torch.Tensor, ocg1_table: torch.Tensor) -> torch.Tensor:
     index = nu_c.to(torch.int64) - 1
+    if nc_work.device.type == "mps":
+        # Factor the power before division: its FP32 reverse pass must not form
+        # the overflowing derivative of an intermediate nc/rc ratio.
+        numerator = nc_work * constants.AM_R * ccg1_table[index] * ocg1_table[index]
+        exponent = constants.OBMR
+        return working_power(numerator, exponent) * working_power(rc, -exponent)
     # Evaluated in float64 and rounded once (the working_power policy): with rc near 1e-12 and nc at its
     # maximum, the division's backward factor (x/rc)/rc exceeds the float32 range although the derivative
     # of the result does not. The casts are no-ops in float64.
-    ratio = (nc_work.double() * constants.AM_R * ccg1_table[index].double() * ocg1_table[index].double()
-             / rc.double())
+    ratio = (nc_work.to(wide_dtype(nc_work)) * constants.AM_R * ccg1_table[index].to(wide_dtype(nc_work)) * ocg1_table[index].to(wide_dtype(nc_work))
+             / rc.to(wide_dtype(nc_work)))
     return working_power(ratio, constants.OBMR).to(nc_work.dtype)
 
 
@@ -2400,6 +2425,14 @@ def rain_snow_rain_graupel_tendencies(
     )
 
 
+def _rain_snow_collection_ratio(rain, snow, rr, rs, odt):
+    # Limit the collection event together; independently capped recipients create water.
+    rain_loss, snow_loss = rain < 0., snow < 0.
+    rain_ratio = torch.where(rain_loss, -rr * odt / torch.where(rain_loss, rain, 1.), 1.)
+    snow_ratio = torch.where(snow_loss, -rs * odt / torch.where(snow_loss, snow, 1.), 1.)
+    return torch.minimum(torch.minimum(rain_ratio, snow_ratio), torch.ones_like(rain))
+
+
 def _rain_snow_rain_graupel_tendencies_eager(
     *,
     temp: torch.Tensor,
@@ -2436,16 +2469,19 @@ def _rain_snow_rain_graupel_tendencies_eager(
     tcs_racs1 = _table_gather_array(arrays["tcs_racs1"], temp, idx_s, idx_t, idx_r1, idx_r)
     tms_sacr1 = _table_gather_array(arrays["tms_sacr1"], temp, idx_s, idx_t, idx_r1, idx_r)
 
-    prr_rcs_cold = _max_first(-rr * _scalar(odt, rr), -(tmr_racs2 + tcr_sacr2 + tmr_racs1 + tcr_sacr1))
-    prs_rcs_cold = _max_first(-rs * _scalar(odt, rs), tmr_racs2 + tcr_sacr2 - tcs_racs1 - tms_sacr1)
-    prg_rcs_cold = _min_first((rr + rs) * _scalar(odt, rr), tmr_racs1 + tcr_sacr1 + tcs_racs1 + tms_sacr1)
+    prr_rcs_cold = -(tmr_racs2 + tcr_sacr2 + tmr_racs1 + tcr_sacr1)
+    prs_rcs_cold = tmr_racs2 + tcr_sacr2 - tcs_racs1 - tms_sacr1
+    ratio = _rain_snow_collection_ratio(prr_rcs_cold, prs_rcs_cold, rr, rs, odt)
+    prr_rcs_cold = prr_rcs_cold * ratio
+    prs_rcs_cold = prs_rcs_cold * ratio
+    prg_rcs_cold = (tmr_racs1 + tcr_sacr1 + tcs_racs1 + tms_sacr1) * ratio
     pnr_rcs_cold = _min_first(
         nr * _scalar(odt, nr),
         _table_gather_array(arrays["tnr_racs1"], temp, idx_s, idx_t, idx_r1, idx_r)
         + _table_gather_array(arrays["tnr_racs2"], temp, idx_s, idx_t, idx_r1, idx_r)
         + _table_gather_array(arrays["tnr_sacr1"], temp, idx_s, idx_t, idx_r1, idx_r)
         + _table_gather_array(arrays["tnr_sacr2"], temp, idx_s, idx_t, idx_r1, idx_r),
-    )
+    ) * ratio
     prs_rcs_warm = _max_first(-rs * _scalar(odt, rs), -tcs_racs1 - tms_sacr1 + tmr_racs2 + tcr_sacr2)
     _masked_update_mapping(
         updated,
@@ -3376,7 +3412,8 @@ def _riming_tendencies_kernel(
     rime_dens_g = (0.051 + 0.114 * const_ri_g - 0.0055 * const_ri_g * const_ri_g) * 1000.0
     graupel_large = graupel_cloud & (xdg > constants.D0G)
     stoke_log = (stoke_g >= 0.4) & (stoke_g <= 10.0)
-    ef_gw = torch.where(stoke_log, 0.55 * torch.log10(torch.where(stoke_log, 2.51 * stoke_g, 1.0)), torch.where(stoke_g < 0.4, 0.0, 0.77))
+    ef_gw = torch.where(stoke_log, 0.55 * torch.log10(torch.where(stoke_log, 2.51 * stoke_g, 1.0)),
+                        torch.where(stoke_g < 0.4, stoke_g.new_zeros(()), stoke_g.new_full((), 0.77)))
     ef_gw = torch.where(temp > constants.T0, ef_gw * 0.1, ef_gw)
     t1_qg_qc = float(constants.PI * 0.25) * av_g * cgg8
     # Preserve the original reciprocal product before the collection products.
@@ -3762,11 +3799,14 @@ def run_n(
         tend=tend,
         tendencies=tendencies,
         odt=odt,
+        phase_temperature=phase_temperature,
     )
 
-    temp = input_state["t"] + tendencies["tten"] * resolved_dt
-    qv = torch.clamp_min(input_state["qv"] + tendencies["qvten"] * resolved_dt, _scalar(constants.MIN_QV, temp))
-    rho = _scalar(constants.ROVERRV, temp) * c_base.pres / (_scalar(constants.RDRY, temp) * temp * (qv + _scalar(constants.ROVERRV, temp)))
+    heat_temperature = input_state["t"] + tendencies["tten"] * resolved_dt
+    qv = torch.clamp_min(input_state["qv"] + tendencies["qvten"] * resolved_dt, _scalar(constants.MIN_QV, heat_temperature))
+    rho = c_base.rho
+    liquid, ice = _current_condensate(input_state, tendencies, resolved_dt)
+    temp, pres = _native_temperature_pressure(input_state, heat_temperature, qv, rho, liquid, ice)
 
     cloud, graupel = cloud_graupel_check_and_update(
         rho=rho,
@@ -3837,7 +3877,7 @@ def run_n(
     snow_moment_function = _compute_sedimentation_snow_moments if production_sedimentation_moments else compute_snow_moments
     snow_moments = snow_moment_function(rs=snow["rs"], temp=temp, l_qs=snow["l_qs"], template=e_workspace.snow_moments)
 
-    thermo, supersaturated = thermo_vars(qv=qv, temp=temp, pres=c_base.pres, rho=rho)
+    thermo, supersaturated = thermo_vars(qv=qv, temp=temp, pres=pres, rho=rho)
     tend_work, tend_views = _contiguous_tend_work_tensor(tend)
 
     workspace = TorchSegmentNWorkspace(
@@ -3888,22 +3928,12 @@ def run_n(
 def native_vapor_phase_heat_coefficients(
     temperature_entry: torch.Tensor, gas_mass_scale: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Latent heat and inverse heat capacity of TEMPO's vapor/liquid phase changes in the coupled model.
+    """Entry species-energy difference and inverse GFS heat-proxy capacity.
 
-    Two terms used by the phase-heat code of this module:
-
-    * physics-group entry state: the temperature and specific humidity at the start of the physics call, before
-      any scheme of the call changes them (``mp_tempo_run``'s ``tgrs_entry`` and ``spechum_entry``); they stay
-      fixed for the whole call.
-    * MPAS moist thermodynamics: the internal energy of moist air in the MPAS dycore (constant kappa = Rd/cp, with
-      the heat capacities of dry air, vapor and condensate that MPAS uses), which the coupled model conserves when
-      it applies the physics tendencies.
-
-    ``latent`` (J/kg) is the heat that MPAS moist thermodynamics releases when 1 kg of vapor becomes liquid at the
-    entry temperature ``temperature_entry``: LVAP0 - Rv*273.16 + (cp - Rd)*(Rv/Rd)*(T - 273.16). The second value,
-    1/(cp*``gas_mass_scale``), turns a heat per dry mass into a temperature tendency of the gas; ``gas_mass_scale``
-    is the gas mass per dry mass at entry, 1/(1 - q_entry). Neither value depends on the vapor or heating the call
-    accumulates. The phase rates keep TEMPO's own thermodynamics.
+    The proxy stores heat per frozen entry gas mass. The receiving mixture
+    uses all final water heat capacities in ``_native_temperature_pressure``.
+    Evaluating species energies at the same entry temperature retains the exact
+    finite composition/temperature cross term without a residual correction.
     """
     cp = _scalar(constants.CP, temperature_entry)
     rd = _scalar(constants.RDRY, temperature_entry)
@@ -3971,9 +4001,8 @@ def run_o(
     thermo = dict(n_result.workspace.thermo)
     phase_heat_temperature = input_state["phase_heat_reference_temperature"]
     phase_heat_mass = input_state["terminal_heat_mass_scale"]
-    # Physics change: cloud condensation and rain evaporation heat with MPAS's latent heat and the entry gas mass,
-    # not upstream TEMPO's lvap(T) and 1/(cp*(1+qv)) of the current state, so that MPAS conserves energy across the
-    # phase change; the rates do not change.
+    # The proxy carries heat per entry gas mass; the rates use the committed native
+    # temperature and pressure.
     phase_lvap, phase_ocp = native_vapor_phase_heat_coefficients(phase_heat_temperature, phase_heat_mass)
     idx_d = _int_scalar(0, temp)
     idx_c = _int_scalar(0, temp)
@@ -4002,6 +4031,8 @@ def run_o(
             rc=n_result.workspace.rc,
             nc=n_result.workspace.nc,
             tend=tend,
+            heat_capacity=moist_heat_capacity(qv, *_current_condensate(input_state, tendencies, resolved_dt),
+                cp=float(constants.CP), rd=float(constants.RDRY), rv=float(constants.RV)),
             dt=resolved_dt,
             odt=odt,
             idx_d=None,
@@ -4328,8 +4359,12 @@ def _rain_semilagrangian_recurrence_update_step_kernel(
         odt,
         rain_power,
         None,
+        transported=(rr, nr),
     )
     l_qr = torch.where(step_active, l_qr_next, l_qr)
+    # Moment bounds must not remove rain or restore a density floor into transport.
+    rr_check = rr
+    qrten_check = qrten
     rr, nr, nr1d, ilamr, mvd_r, qrten, nrten = _masked_merge_components(step_active, (rr, nr, nr1d, ilamr, mvd_r, qrten, nrten), (rr_check, nr_check, nr1d_next, ilamr_check, mvd_r_check, qrten_check, nrten_check))
     vtrr_next, vtnr_next, _, _ = _rain_fallspeed_zero_tail_kernel(
         rhof,
@@ -4800,6 +4835,7 @@ def _graupel_semilagrangian_recurrence_step_single_kernel(
     ) = graupel_values
     l_qg = torch.where(step_active, l_qg_next, l_qg)
     idx_bg = torch.where(step_active, idx_check, idx_bg)
+    rg_check, qgten_check = rg, qgten
     rg, ng, rb, ilamg, mvd_g, qgten, ngten, qbten = _masked_merge_components(step_active, (rg, ng, rb, ilamg, mvd_g, qgten, ngten, qbten), (rg_check, ng_check, rb_check, ilamg_check, mvd_g_check, qgten_check, ngten_check, qbten_check))
     vtrg_next, vtng_next, _, _ = _graupel_fallspeed_single_zero_tail_kernel(
         rhof,
@@ -4858,7 +4894,7 @@ def _p2_rain_setup(
     diagnostics = dict(o_result.workspace.diagnostics)
     fallspeeds = dict(o_result.workspace.fallspeeds)
     l_qr = o_result.workspace.l_qr
-    rr = o_result.workspace.rr
+    rr = torch.where(l_qr, o_result.workspace.rr, 0.0) if semi_sedi_flag else o_result.workspace.rr
     nr = o_result.workspace.nr
     nr1d = o_result.workspace.nr1d
     ilamr = o_result.workspace.ilamr
@@ -4900,7 +4936,7 @@ def _p2_rain_setup(
             diagnostics["rain_precip"],
             vtrr,
             vtnr,
-            _species_limit_tensor((constants.R1, constants.R2), reference=rain_xr_reference),
+            _species_limit_tensor((0.0, constants.R2), reference=rain_xr_reference),
             _int_arange(0, rr.shape[1], rr)[None, :],
             _int_arange(1, rr.shape[1] + 1, rr)[None, :],
             substeps_sedi,
@@ -5140,7 +5176,7 @@ def _p4_graupel_setup(
     diagnostics = dict(p2_mappings["diagnostics"])
     fallspeeds = dict(p2_mappings["fallspeeds"])
     l_qg = o_workspace.l_qg
-    rg = o_workspace.rg
+    rg = torch.where(l_qg, o_workspace.rg, 0.0) if semi_sedi_flag else o_workspace.rg
     ng = o_workspace.ng
     rb = o_workspace.rb
     idx_bg = o_workspace.idx_bg
@@ -5189,7 +5225,7 @@ def _p4_graupel_setup(
             diagnostics["graupel_liquid_equiv_precip"],
             vtrg,
             vtng,
-            _species_limit_tensor((constants.R1, constants.R2, volume_limit), reference=graupel_xr_reference),
+            _species_limit_tensor((0.0, constants.R2, volume_limit), reference=graupel_xr_reference),
             _tensor(_STATIC_GRAUPEL_AM_G, rg),
             _tensor(_STATIC_GRAUPEL_CGG, rg),
             _int_arange(0, rg.shape[1], rg)[None, :],
@@ -5264,6 +5300,7 @@ def run_p5(
     semi_sedi_flag: bool = False,
     max_sedimentation_substeps: int | None = None,
     max_snow_sedimentation_substeps: int | None = None,
+    max_cloud_sedimentation_substeps: int = DEFAULT_CLOUD_SEDIMENTATION_SUBSTEPS,
     compact_base: bool = False,
     av_s_scale: torch.Tensor | None = None,
 ) -> TorchSegmentP5Result:
@@ -5271,6 +5308,8 @@ def run_p5(
         raise ValueError("Segment P5 max_sedimentation_substeps must be positive")
     if max_snow_sedimentation_substeps is not None and max_snow_sedimentation_substeps < 1:
         raise ValueError("Segment P5 max_snow_sedimentation_substeps must be positive")
+    if max_cloud_sedimentation_substeps < 1:
+        raise ValueError("Segment P5 max_cloud_sedimentation_substeps must be positive")
     upstream_result = (
         _segment_p4_result(
             state,
@@ -5345,6 +5384,11 @@ def run_p5(
     o_thermo = o_workspace.thermo
     o_snow_moments = o_workspace.snow_moments
     o_ncsave = o_workspace.ncsave
+    # Keep the workspace local: a generator capture makes its later deletion
+    # DELETE_DEREF bytecode, which the shared Torch compiler cannot trace.
+    sedimentation_names = ("qcten", "qrten", "qiten", "qsten", "qgten")
+    sedimentation_entry = (o_workspace.tendencies["qcten"], o_workspace.tendencies["qrten"],
+        o_workspace.tendencies["qiten"], o_workspace.tendencies["qsten"], o_workspace.tendencies["qgten"])
     rain_rr = rain_workspace.rr
     rain_vtrr = rain_workspace.vtrr
     vtboost = o_workspace.vtboost
@@ -5394,18 +5438,35 @@ def run_p5(
         vt=vtrc,
         vtn=vtnc,
     )
-    (
-        ri,
-        ni,
-        tendencies["qiten"],
-        tendencies["niten"],
-        diagnostics["ice_liquid_equiv_precip"],
-        rc,
-        nc,
-        tendencies["qcten"],
-        tendencies["ncten"],
-        diagnostics["cloud_precip"],
-    ) = _p5_ice_cloud_sedimentation_kernel(ri, ni, vtri[:, : ri.shape[1]], vtni[:, : ni.shape[1]], tendencies["qiten"], tendencies["niten"], ice_steps, ice_ktop, diagnostics["ice_liquid_equiv_precip"], rc, nc, vtrc[:, : rc.shape[1]], vtnc[:, : nc.shape[1]], tendencies["qcten"], tendencies["ncten"], cloud_ktop, diagnostics["cloud_precip"], input_state["dz"], o_rho, resolved_dt)
+    ri, ni, tendencies["qiten"], tendencies["niten"], diagnostics["ice_liquid_equiv_precip"] = (
+        _sedimentation_pair_components_active_step(
+            ri, ni, vtri, vtni, input_state["dz"], o_rho,
+            tendencies["qiten"], tendencies["niten"], ice_steps, ice_ktop,
+            diagnostics["ice_liquid_equiv_precip"], resolved_dt, constants.R1, constants.R2))
+    # Coefficient floors are not falling cloud mass. The same explicit recurrence
+    # needs CFL substeps at long physics timesteps, even for slow fog settling.
+    rc = torch.where(l_qc, rc, 0.0)
+    cloud_steps = _cloud_sedimentation_steps(vtrc, vtnc, input_state["dz"], resolved_dt)
+    rc, nc, tendencies["qcten"], tendencies["ncten"], diagnostics["cloud_precip"] = (
+        _cloud_sedimentation_recurrence(
+            rc, nc, vtrc, vtnc, input_state["dz"], o_rho,
+            tendencies["qcten"], tendencies["ncten"], cloud_steps, cloud_ktop,
+            diagnostics["cloud_precip"], max_cloud_sedimentation_substeps, resolved_dt))
+    _record_sedimentation_substep_overflow(diagnostics, cloud_steps, max_cloud_sedimentation_substeps,
+                                           _column_activity(l_qc), region=SEDIMENTATION_BOUND_CLOUD)
+
+    sedimentation_tendency = tendencies[sedimentation_names[0]] - sedimentation_entry[0]
+    for name, before in zip(sedimentation_names[1:], sedimentation_entry[1:], strict=True):
+        sedimentation_tendency = sedimentation_tendency + (tendencies[name] - before)
+    heat_mass_scale = (input_state["terminal_heat_mass_scale"] if "terminal_heat_mass_scale" in input_state
+                       else 1.0 + input_state["qv"])
+    inverse = 1.0 / (_scalar(constants.CP, o_temp) * heat_mass_scale)
+    tendencies["tten"] = tendencies["tten"] + sedimentation_gravity_heating(
+        sedimentation_tendency, o_rho, input_state["dz"], inverse)
+    # Constant-kappa condensates carry no sensible heat: only frozen mass carries its reference energy.
+    diagnostics["precipitation_enthalpy"] = -FUSION_HEAT * (
+        diagnostics["ice_liquid_equiv_precip"] + diagnostics["snow_liquid_equiv_precip"]
+        + diagnostics["graupel_liquid_equiv_precip"])
 
     fallspeeds = {**fallspeeds, "vtrs": vtrs, "vtri": vtri, "vtni": vtni, "vtrc": vtrc, "vtnc": vtnc}
     tend_work, tend_views = _contiguous_tend_work_tensor(tend)
@@ -5515,6 +5576,9 @@ def run_q(
     tendencies = dict(p5_tendencies)
     diagnostics = dict(p5_diagnostics)
     fallspeeds = dict(p5_fallspeeds)
+    liquid, ice = _current_condensate(input_state, tendencies, resolved_dt)
+    temp, _ = _native_temperature_pressure(input_state,
+        input_state["t"] + tendencies["tten"] * resolved_dt, qv, o_rho, liquid, ice)
     if not turn_off_micro:
         tendencies = {
             **tendencies,
@@ -5536,14 +5600,15 @@ def run_q(
             dt=resolved_dt,
             odt=odt,
             ncsave=o_ncsave,
+            phase_temperature=input_state["phase_heat_reference_temperature"],
             ),
         }
 
     t1d = input_state["t"] + tendencies["tten"] * _scalar(resolved_dt, temp)
     qv1d = torch.clamp_min(input_state["qv"] + tendencies["qvten"] * _scalar(resolved_dt, temp), _scalar(constants.MIN_QV, temp))
-    rho = _scalar(constants.ROVERRV, temp) * input_state["p"] / (
-        _scalar(constants.RDRY, temp) * temp * (qv + _scalar(constants.ROVERRV, temp))
-    )
+    rho = _dry_air_density(input_state)
+    liquid, ice = _current_condensate(input_state, tendencies, resolved_dt)
+    temp, _ = _native_temperature_pressure(input_state, t1d, qv1d, rho, liquid, ice)
     cloud, graupel = cloud_graupel_check_and_update(
         rho=rho,
         qc1d=input_state["qc"],
@@ -5970,12 +6035,17 @@ def check_over_depletion_tendencies(
     rain_sump = -updated["prg_rfz"] - updated["pri_rfz"] - updated["prr_rci"] + updated["prr_rcs"] + updated["prr_rcg"]
     rain_mask = l_qr & (rain_sump < -rr * _scalar(odt, rr))
     rain_denominator = torch.where(rain_mask, rain_sump, torch.ones_like(rain_sump))
-    updated = _scale_tendencies_if(updated, ("prg_rfz", "pbg_rfz", "pri_rfz", "prr_rci", "prr_rcs", "prr_rcg"), rain_mask, (-rr * _scalar(odt, rr)) / rain_denominator)
+    rain_ratio = (-rr * _scalar(odt, rr)) / rain_denominator
+    updated = _scale_tendencies_if(updated, ("prg_rfz", "pbg_rfz", "pri_rfz", "prr_rci", "prr_rcs", "prr_rcg"), rain_mask, rain_ratio)
+    cold = temp < _scalar(constants.T0, temp)
+    updated = _scale_tendencies_if(updated, ("prs_rcs", "prg_rcs", "pnr_rcs", "png_rcs", "pbg_rcs"), rain_mask & cold, rain_ratio)
 
     snow_sump = updated["prs_sde"] - updated["prs_ihm"] - updated["prr_sml"] + updated["prs_rcs"]
     snow_mask = l_qs & (snow_sump < -rs * _scalar(odt, rs))
     snow_denominator = torch.where(snow_mask, snow_sump, torch.ones_like(snow_sump))
-    updated = _scale_tendencies_if(updated, ("prs_sde", "prs_ihm", "prr_sml", "prs_rcs"), snow_mask, (-rs * _scalar(odt, rs)) / snow_denominator)
+    snow_ratio = (-rs * _scalar(odt, rs)) / snow_denominator
+    updated = _scale_tendencies_if(updated, ("prs_sde", "prs_ihm", "prr_sml", "prs_rcs"), snow_mask, snow_ratio)
+    updated = _scale_tendencies_if(updated, ("prr_rcs", "prg_rcs", "pnr_rcs", "png_rcs", "pbg_rcs"), snow_mask & cold, snow_ratio)
 
     graupel_sump = updated["prg_gde"] - updated["prg_ihm"] - updated["prr_gml"] + updated["prg_rcg"]
     graupel_mask = l_qg & (graupel_sump < -rg * _scalar(odt, rg))
@@ -6006,13 +6076,11 @@ def sum_tendencies_tensor(
     tend: Mapping[str, torch.Tensor],
     tendencies: Mapping[str, torch.Tensor],
     ice_limiter: tuple[torch.Tensor, ...] | None = None,
+    phase_temperature: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor]:
     updated = dict(tendencies)
     orho = 1.0 / rho
-    # Physics change: upstream TEMPO takes lfus2 = LSUB - lvap and the constant LSUB for vapor/ice. In MPAS moist
-    # thermodynamics the liquid/ice heat is LFUS and the vapor/ice heat lvap + LFUS; with the upstream values
-    # deposition heats too much and freezing too little.
-    lfus2 = _scalar(constants.LFUS, temp)
+    lfus2 = FUSION_HEAT  # constant-kappa: liquid and ice heat capacities are zero
     lsub = lvap + lfus2
     updated["qvten"] = updated["qvten"] + (
         -tend["pri_inu"] - tend["pri_iha"] - tend["pri_ide"] - tend["prs_ide"] - tend["prs_sde"] - tend["prg_gde"]
@@ -6063,7 +6131,7 @@ def sum_tendencies_tensor(
         )
     ) * orho
     warm_tten = (
-        _scalar(constants.LFUS, temp) * ocp * (-tend["prr_sml"] - tend["prr_gml"] - tend["prr_rcg"] - tend["prr_rcs"])
+        lfus2 * ocp * (-tend["prr_sml"] - tend["prr_gml"] - tend["prr_rcg"] - tend["prr_rcs"])
         + lsub * ocp * (tend["prs_sde"] + tend["prg_gde"])
     ) * orho
     updated["tten"] = updated["tten"] + torch.where(temp < _scalar(constants.T0, temp), cold_tten, warm_tten)
@@ -6092,6 +6160,7 @@ def limit_and_sum_tendencies_tensor(
     tend: Mapping[str, torch.Tensor],
     tendencies: Mapping[str, torch.Tensor],
     odt: float,
+    phase_temperature: torch.Tensor | None = None,
 ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
     limited, ice_limiter = check_over_depletion_tendencies(
         rho=rho,
@@ -6120,6 +6189,7 @@ def limit_and_sum_tendencies_tensor(
         tend=limited,
         tendencies=tendencies,
         ice_limiter=ice_limiter,
+        phase_temperature=phase_temperature,
     )
 
 
@@ -6236,17 +6306,53 @@ def cloud_graupel_check_and_update(
     )
 
 
-def _cloud_condensation_newton_update(
-    clap: torch.Tensor,
-    *,
-    qv: torch.Tensor,
-    qvs: torch.Tensor,
-    lvt2: torch.Tensor,
+def _native_cloud_condensation_amount(
+    rho: torch.Tensor, temp: torch.Tensor, qv: torch.Tensor, liquid: torch.Tensor,
+    qvs: torch.Tensor, lvt2: torch.Tensor, heat_capacity: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    exp_value = torch.exp(lvt2 * clap)
-    fcd = qvs * exp_value - qv + clap
-    dfcd = qvs * lvt2 * exp_value + 1.0
-    return clap - fcd / dfcd
+    """Solve finite constant-volume phase equilibrium within the actual water inventory.
+
+    Positive transfer condenses vapor. The caloric equation and EOS use the same
+    constant-kappa state as the final MPAS commit; the Cp expression only
+    initializes Newton. Every iterate stays inside the funded liquid/vapor interval.
+    """
+    rd, rv = float(constants.RDRY), float(constants.RV)
+    capacity_before = (moist_heat_capacity(qv, liquid, 0., cp=float(constants.CP), rd=rd, rv=rv)
+                       if heat_capacity is None else heat_capacity)
+    capacity_change = -water_heat_capacities(cp=float(constants.CP), rd=rd, rv=rv)[0]
+    latent = float(constants.LVAP0) - rv * 273.16 - capacity_change * (temp - 273.16)
+    condensing = qv > qvs
+    lower = torch.where(condensing, 0., -liquid)
+    upper = torch.where(condensing, torch.clamp_min(qv - float(constants.MIN_QV), 0.), 0.)
+    funded_lower = lower
+    amount = torch.minimum(torch.maximum((qv - qvs) / (1. + lvt2 * qvs), lower), upper)
+    for _ in range(8):
+        vapor = qv - amount
+        capacity = capacity_before + capacity_change * amount
+        temperature = temp + latent * amount / capacity
+        gas_constant = rd + rv * vapor
+        pressure = rho * gas_constant * temperature
+        es, des = _liquid_saturation_pressure(temperature)
+        capped = es >= .15 * pressure
+        es = torch.minimum(es, .15 * pressure)
+        saturation = .622 * es / (pressure - es)
+        dtemp = (float(constants.LVAP0) - rv * 273.16 - capacity_change * (temperature - 273.16)) / capacity
+        dpressure = rho * (gas_constant * dtemp - rv * temperature)
+        dsaturation = torch.where(capped, 0.,
+            .622 * (des * dtemp * pressure - es * dpressure) / ((pressure - es) * (pressure - es)))
+        residual = saturation - vapor
+        lower = torch.where(residual < 0., amount, lower)
+        upper = torch.where(residual > 0., amount, upper)
+        candidate = amount - residual / (1. + dsaturation)
+        amount = torch.where((candidate < lower) | (candidate > upper), .5 * (lower + upper), candidate)
+    vapor = qv - funded_lower
+    capacity = capacity_before + capacity_change * funded_lower
+    temperature = temp + latent * funded_lower / capacity
+    pressure = rho * (rd + rv * vapor) * temperature
+    es, _ = _liquid_saturation_pressure(temperature)
+    es = torch.minimum(es, .15 * pressure)
+    saturation = .622 * es / (pressure - es)
+    return torch.where(saturation >= vapor, funded_lower, amount)
 
 
 def cloud_condensation_step_tensor(
@@ -6267,6 +6373,7 @@ def cloud_condensation_step_tensor(
     tend: Mapping[str, torch.Tensor],
     dt: float,
     odt: float,
+    heat_capacity: torch.Tensor | None = None,
     idx_d: torch.Tensor | None = None,
     idx_c: torch.Tensor | None = None,
     idx_n: torch.Tensor | None = None,
@@ -6275,6 +6382,10 @@ def cloud_condensation_step_tensor(
     idx_d_values = _int_scalar(0, temp) if idx_d is None else idx_d
     idx_c_values = _int_scalar(0, temp) if idx_c is None else idx_c
     idx_n_values = _int_scalar(0, temp) if idx_n is None else idx_n
+    # Singleton buffers avoid Dynamo's value-reading CPU scalar guards.
+    idx_d_values = idx_d_values.reshape(1) if idx_d_values.ndim == 0 else idx_d_values
+    idx_c_values = idx_c_values.reshape(1) if idx_c_values.ndim == 0 else idx_c_values
+    idx_n_values = idx_n_values.reshape(1) if idx_n_values.ndim == 0 else idx_n_values
     leading_args = (
         rho,
         temp,
@@ -6300,7 +6411,10 @@ def cloud_condensation_step_tensor(
         float(dt),
         float(odt),
     )
-    values = _cloud_condensation_step_kernel(*leading_args, ncsave, *trailing_args)
+    capacity = (moist_heat_capacity(qv, torch.where(l_qc, rc / rho, 0.), 0.,
+        cp=float(constants.CP), rd=float(constants.RDRY), rv=float(constants.RV))
+        if heat_capacity is None else heat_capacity)
+    values = _cloud_condensation_step_kernel(*leading_args, ncsave, *trailing_args, heat_capacity=capacity)
     prw_vcd, pnc_wcd, idx_d_values, idx_c_values, idx_n_values = values
     updated["prw_vcd"] = prw_vcd
     updated["pnc_wcd"] = pnc_wcd
@@ -6348,14 +6462,15 @@ def _cloud_condensation_step_kernel(
     cloud_number_bins: torch.Tensor,
     dt: float,
     odt: float,
+    *,
+    heat_capacity=None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     orho = 1.0 / rho
     active = torch.abs(ssatw) >= constants.EPS
-    clap = (qv - qvs) / (1.0 + lvt2 * qvs)
-    clap = _cloud_condensation_newton_update(clap, qv=qv, qvs=qvs, lvt2=lvt2)
-    clap = _cloud_condensation_newton_update(clap, qv=qv, qvs=qvs, lvt2=lvt2)
-    clap = _cloud_condensation_newton_update(clap, qv=qv, qvs=qvs, lvt2=lvt2)
-    xrc = rc + clap * rho
+    # Inactive cloud coefficients contain R1, not physical condensate.
+    physical_rc = torch.where(l_qc, rc, 0.0)
+    clap = _native_cloud_condensation_amount(rho, temp, qv, physical_rc / rho, qvs, lvt2, heat_capacity)
+    xrc = physical_rc + clap * rho
     has_cloud_mass = active & (xrc > constants.R1)
     lost_cloud_mass = active & ~has_cloud_mass
     prw_vcd = torch.where(has_cloud_mass, clap * odt, prw_vcd)
@@ -6385,8 +6500,8 @@ def _cloud_condensation_step_kernel(
     pnc_evap = torch.maximum(-nc * 0.99 * orho * odt, -tnc_wev * odt * orho)
     prw_vcd = torch.where(evaporating, prw_evap, prw_vcd)
     pnc_wcd = torch.where(evaporating, pnc_evap, pnc_wcd)
-    prw_vcd = torch.where(lost_cloud_mass, -rc * orho * odt, prw_vcd)
-    pnc_wcd = torch.where(lost_cloud_mass, -nc * orho * odt, pnc_wcd)
+    prw_vcd = torch.where(lost_cloud_mass, -physical_rc * orho * odt, prw_vcd)
+    pnc_wcd = torch.where(lost_cloud_mass, -torch.where(l_qc, nc, 0.0) * orho * odt, pnc_wcd)
     return (prw_vcd, pnc_wcd, idx_d_values, idx_c_values, idx_n_values)
 
 
@@ -6571,7 +6686,7 @@ def _rain_fallspeed_kernel(
     ncol, nz = rr.shape
     vt_tail = vt[:, nz]
     vtn_tail = vtn[:, nz]
-    active = rr > constants.R1
+    active = (rr > constants.R1) & (ilamr > 0.0)
     lamr = 1.0 / torch.where(ilamr > 0.0, ilamr, 1.0)
     vt_formula = rhof * constants.AV_R * _const_SCALAR_CRG_5 * constants.ORG3 * lamr ** _const_SCALAR_CRE_2 * (lamr + constants.FV_R) ** (-_const_SCALAR_CRE_5)
     vtn_formula = rhof * constants.AV_R * _const_SCALAR_CRG_6 / _const_SCALAR_CRG_11 * lamr ** _const_SCALAR_CRE_11 * (lamr + constants.FV_R) ** (-_const_SCALAR_CRE_6)
@@ -6605,7 +6720,7 @@ def _rain_fallspeed_zero_tail_kernel(
     _const_SCALAR_CRE_11=_SCALAR_CRE[11],
     _const_SCALAR_CRE_6=_SCALAR_CRE[6],
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    active = rr > constants.R1
+    active = (rr > constants.R1) & (ilamr > 0.0)
     lamr = 1.0 / torch.where(ilamr > 0.0, ilamr, 1.0)
     vt_formula = rhof * constants.AV_R * _const_SCALAR_CRG_5 * constants.ORG3 * lamr ** _const_SCALAR_CRE_2 * (lamr + constants.FV_R) ** (-_const_SCALAR_CRE_5)
     vtn_formula = rhof * constants.AV_R * _const_SCALAR_CRG_6 / _const_SCALAR_CRG_11 * lamr ** _const_SCALAR_CRE_11 * (lamr + constants.FV_R) ** (-_const_SCALAR_CRE_6)
@@ -6647,7 +6762,7 @@ def _graupel_fallspeed_finish(
     ncol, nz = rg.shape
     vt_tail = vt[:, nz]
     vtn_tail = vtn[:, nz]
-    active = rg > constants.R1
+    active = (rg > constants.R1) & (ilamg > 0.0)
     idx0 = torch.clamp(idx.to(torch.int64), 1, constants.NRHG) - 1
     ilamg_safe = torch.where(ilamg > 0.0, ilamg, 1.0)
     vt_formula = rhof * afall * cgg[5, idx0] * constants.OGG3 * ilamg_safe ** bfall
@@ -6681,7 +6796,7 @@ def _graupel_fallspeed_finish_zero_tail(
     dt: float,
     compute_substeps: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    active = rg > constants.R1
+    active = (rg > constants.R1) & (ilamg > 0.0)
     idx0 = torch.clamp(idx.to(torch.int64), 1, constants.NRHG) - 1
     ilamg_safe = torch.where(ilamg > 0.0, ilamg, 1.0)
     vt_formula = rhof * afall * cgg[5, idx0] * constants.OGG3 * ilamg_safe ** bfall
@@ -6769,10 +6884,28 @@ def _snow_fall_speed_values(rhof: torch.Tensor, smob: torch.Tensor, smoc: torch.
     # operands prevent overflowing powers from poisoning the masked VJP.
     smob_safe = torch.where(active, smob, 1.0)
     smoc_safe = torch.where(active, smoc, 1.0)
-    # Float32 runs evaluate the fall-speed moments in float64 and round vts once (float64 runs: unchanged). With
+    if smob.device.type == "mps":
+        # Both denominator terms contain mrat**(-BM_S-1). Cancel it before
+        # powers, leaving the inverse moment ratio to the small BV_S exponent.
+        inverse_moment = smoc_safe / smob_safe
+        shift = inverse_moment * constants.FV_S
+        t1 = constants.KAP0 * csg[3] * working_power(
+            1.0 / (constants.LAM0 + shift), cse[3])
+        t2 = constants.KAP1 * csg[9] * working_power(
+            1.0 / (constants.LAM1 + shift), cse[9])
+        t3 = constants.KAP0 * csg[0] * working_power(
+            smob.new_full((), 1.0 / constants.LAM0), cse[0])
+        t4 = constants.KAP1 * csg[6] * working_power(
+            smob.new_full((), 1.0 / constants.LAM1), cse[6])
+        av_s = smob.new_full((), constants.AV_S)
+        if av_s_scale is not None:
+            av_s = av_s * av_s_scale
+        return rhof * av_s * working_power(inverse_moment, constants.BV_S) * (t1 + t2) / (t3 + t4)
+    # Float32 runs evaluate the fall-speed moments in the wide dtype (float64; MPS takes the branch above) and round
+    # vts once (float64 runs: unchanged). With
     # little snow mrat is large: mrat ** MU_S is huge and ils ** cse tiny, and the float32 backward of their product
     # overflows (NaN in a 24 h float32 window adjoint). This changes float32 vts at round-off level.
-    work = torch.float64 if smob.dtype == torch.float32 else smob.dtype
+    work = wide_dtype(smob) if smob.dtype == torch.float32 else smob.dtype
     csg_w, cse_w = csg.to(work), cse.to(work)
     mrat = 1.0 / (smoc_safe.to(work) / smob_safe.to(work))
     ils1 = 1.0 / (mrat * constants.LAM0 + constants.FV_S)
@@ -6961,7 +7094,6 @@ def _sedimentation_species_tensor_active_step(
     precip: torch.Tensor | None,
     dt: float,
     precip_species_index: int,
-    low_limit_mass_for_precip: float = constants.LOW_LIMIT_MASS_FOR_PRECIP,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     species_count, ncol, nz = xr.shape
     inv_steps = 1.0 / steps_tensor.to(dtype=xr.dtype)
@@ -6981,7 +7113,8 @@ def _sedimentation_species_tensor_active_step(
     precip_updated = precip
     if precip is not None:
         precip_candidate = precip + sed_r[precip_species_index, :, 0] * dt * inv_steps
-        precip_active = active_step & (xr_updated[precip_species_index, :, 0] > low_limit_mass_for_precip)
+        # The same boundary flux leaves the column, even when the donor drains completely.
+        precip_active = active_step
         precip_updated = torch.where(precip_active, precip_candidate, precip)
     return xr_updated, xten_updated, precip_updated
 
@@ -7001,7 +7134,6 @@ def _sedimentation_pair_components_active_step(
     dt: float,
     limit0: float,
     limit1: float,
-    low_limit_mass_for_precip: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     ncol, nz = xr0.shape
     inv_steps = 1.0 / steps_tensor.to(dtype=xr0.dtype)
@@ -7028,71 +7160,61 @@ def _sedimentation_pair_components_active_step(
     xten0_updated = torch.where(level_active, xten0_candidate, xten0)
     xten1_updated = torch.where(level_active, xten1_candidate, xten1)
     precip_candidate = precip + sed0[:, 0] * dt * inv_steps
-    precip_active = active_step & (xr0_updated[:, 0] > low_limit_mass_for_precip)
+    precip_active = active_step
     precip_updated = torch.where(precip_active, precip_candidate, precip)
     return xr0_updated, xr1_updated, xten0_updated, xten1_updated, precip_updated
 
 
-def _p5_ice_cloud_sedimentation_kernel(
-    ri: torch.Tensor,
-    ni: torch.Tensor,
-    vtri: torch.Tensor,
-    vtni: torch.Tensor,
-    qiten: torch.Tensor,
-    niten: torch.Tensor,
-    ice_steps: torch.Tensor,
-    ice_ktop: torch.Tensor,
-    ice_precip: torch.Tensor,
+def _cloud_sedimentation_steps(
+    vt: torch.Tensor, vtn: torch.Tensor, dz: torch.Tensor, dt: float,
+) -> torch.Tensor:
+    """CFL < 1 for both cloud moments, without a host read."""
+    courant = dt * torch.maximum(vt[:, :dz.shape[1]], vtn[:, :dz.shape[1]]) / dz
+    return torch.trunc(courant.amax(dim=1)).to(torch.int64) + 1
+
+
+def _cloud_sedimentation_recurrence(
     rc: torch.Tensor,
     nc: torch.Tensor,
     vtrc: torch.Tensor,
     vtnc: torch.Tensor,
-    qcten: torch.Tensor,
-    ncten: torch.Tensor,
-    cloud_ktop: torch.Tensor,
-    cloud_precip: torch.Tensor,
     dz1d: torch.Tensor,
     rho: torch.Tensor,
+    qcten: torch.Tensor,
+    ncten: torch.Tensor,
+    cloud_steps: torch.Tensor,
+    cloud_ktop: torch.Tensor,
+    cloud_precip: torch.Tensor,
+    loop_count: int,
     dt: float,
-    _mass_limit: float = float(constants.R1),
-    _number_limit: float = float(constants.R2),
-    _precip_limit: float = float(constants.LOW_LIMIT_MASS_FOR_PRECIP),
 ) -> tuple[torch.Tensor, ...]:
-    ice = _sedimentation_pair_components_active_step(
-        ri,
-        ni,
-        vtri,
-        vtni,
-        dz1d,
-        rho,
-        qiten,
-        niten,
-        ice_steps,
-        ice_ktop,
-        ice_precip,
-        dt,
-        float(_mass_limit),
-        float(_number_limit),
-        float(_precip_limit),
-    )
-    cloud = _sedimentation_pair_components_active_step(
-        rc,
-        nc,
-        vtrc,
-        vtnc,
-        dz1d,
-        rho,
-        qcten,
-        ncten,
-        torch.ones_like(ice_steps),
-        cloud_ktop,
-        cloud_precip,
-        dt,
-        float(_mass_limit),
-        float(_number_limit),
-        float(_precip_limit),
-    )
-    return (*ice, *cloud)
+    """Use the existing flux-form Eulerian recurrence for both cloud moments."""
+    xr = _species_tensor(rc, nc)
+    out, tendency, ground = _eulerian_sedimentation_species_recurrence(
+        xr, _species_tensor(vtrc, vtnc), dz1d, rho,
+        _species_tensor(qcten, ncten), _species_limit_tensor((0.0, constants.R2), reference=xr),
+        cloud_steps, cloud_ktop, cloud_precip, loop_count, dt, 0)
+    return out[0], out[1], tendency[0], tendency[1], ground
+
+
+def sedimentation_gravity_heating(
+    tendency: torch.Tensor,
+    rho: torch.Tensor,
+    dz: torch.Tensor,
+    inverse_heat_capacity: torch.Tensor,
+) -> torch.Tensor:
+    """Return terminal-fall dissipation on the native cell-centre gravity stencil.
+
+    The conservative sedimentation increment determines each downward face flux
+    uniquely, with zero inflow at the lid. Averaging adjacent face fluxes gives
+    local gravitational work, g*F. This is a flux reconstruction, not an energy
+    residual or temperature adjustment. Independent ground-flux checks remain
+    necessary: the reconstruction cannot establish water conservation.
+    """
+    change = tendency * rho * dz
+    lower = torch.flip(level_prefix(torch.flip(-change, dims=(1,)), 1), dims=(1,))
+    upper = torch.nn.functional.pad(lower[:, 1:], (0, 1))
+    return (9.80665 * 0.5) * (upper + lower) * inverse_heat_capacity / rho
 
 
 def _sedimentation_tensor_active_step(
@@ -7108,7 +7230,6 @@ def _sedimentation_tensor_active_step(
     precip: torch.Tensor | None,
     dt: float,
     precip_count: int | None,
-    low_limit_mass_for_precip: float = constants.LOW_LIMIT_MASS_FOR_PRECIP,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     ncol, nz = xr.shape
     inv_steps = 1.0 / steps_tensor.to(dtype=xr.dtype)
@@ -7128,7 +7249,7 @@ def _sedimentation_tensor_active_step(
     if precip is not None:
         precip_rows = ncol if precip_count is None else int(precip_count)
         precip_candidate = precip + sed_r[:precip_rows, 0] * dt * inv_steps[:precip_rows]
-        precip_active = active_step[:precip_rows] & (xr_updated[:precip_rows, 0] > low_limit_mass_for_precip)
+        precip_active = active_step[:precip_rows]
         precip_updated = torch.where(precip_active, precip_candidate, precip)
     return xr_updated, xten_updated, precip_updated
 
@@ -7380,6 +7501,7 @@ def freeze_cloud_melt_ice_tensor(
     dt: float,
     odt: float,
     ncsave: torch.Tensor,
+    phase_temperature: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor]:
     qiten_work = qiten
     niten_work = niten
@@ -7398,12 +7520,12 @@ def freeze_cloud_melt_ice_tensor(
     ncten_work = torch.where(melt, ncten_work + ni1d * odt_value, ncten_work)
     qiten_work = torch.where(melt, qiten_work - xri * odt_value, qiten_work)
     niten_work = torch.where(melt, -ni1d * odt_value, niten_work)
-    tten_work = torch.where(melt, tten_work - _scalar(constants.LFUS, temp) * ocp * xri * odt_value, tten_work)
+    lfus2 = FUSION_HEAT  # constant-kappa: liquid and ice heat capacities are zero
+    tten_work = torch.where(melt, tten_work - lfus2 * ocp * xri * odt_value, tten_work)
 
     xrc = torch.clamp_min(qc1d + qcten_work * dt_value, _scalar(0.0, temp))
     freeze = (temp < _scalar(_HOMOGENEOUS_FREEZING_TEMPERATURE, temp)) & (xrc > _scalar(constants.R1, temp))
     xnc = ncsave / rho + ncten_work * dt_value
-    lfus2 = _scalar(constants.LFUS, temp)
     qiten_work = torch.where(freeze, qiten_work + xrc * odt_value, qiten_work)
     niten_work = torch.where(freeze, niten_work + xnc * odt_value, niten_work)
     qcten_work = torch.where(freeze, qcten_work - xrc * odt_value, qcten_work)
@@ -7569,6 +7691,16 @@ def _effective_radius_kernel(
     )
 
 
+def _dry_air_density(input_state):
+    """Dry air stays in the host's fixed mass/volume during this physics call."""
+    if "dry_density" in input_state:
+        return input_state["dry_density"]
+    temp, pres = input_state["t"], input_state["p"]
+    qv = torch.clamp_min(input_state["qv"], _scalar(constants.MIN_QV, temp))
+    return _scalar(constants.ROVERRV, temp) * pres / (
+        _scalar(constants.RDRY, temp) * temp * (qv + _scalar(constants.ROVERRV, temp)))
+
+
 def _refresh_thermo_tensor(
     *,
     input_state: Mapping[str, torch.Tensor],
@@ -7577,10 +7709,37 @@ def _refresh_thermo_tensor(
     dt: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Mapping[str, torch.Tensor]]:
     qv = torch.clamp_min(input_state["qv"] + tendencies["qvten"] * _scalar(dt, pres), _scalar(constants.MIN_QV, pres))
-    temp = input_state["t"] + tendencies["tten"] * _scalar(dt, pres)
-    rho = _scalar(constants.ROVERRV, temp) * pres / (_scalar(constants.RDRY, temp) * temp * (qv + _scalar(constants.ROVERRV, temp)))
+    heat_temperature = input_state["t"] + tendencies["tten"] * _scalar(dt, pres)
+    rho = _dry_air_density(input_state)
+    liquid, ice = _current_condensate(input_state, tendencies, dt)
+    temp, pres = _native_temperature_pressure(input_state, heat_temperature, qv, rho, liquid, ice)
     thermo, _ = thermo_vars(qv=qv, temp=temp, pres=pres, rho=rho)
     return qv, temp, rho, thermo
+
+
+def _current_condensate(state, tendencies, dt):
+    liquid = state["qc"] + state["qr"] + dt * (tendencies["qcten"] + tendencies["qrten"])
+    ice = state["qi"] + state["qs"] + state["qg"] + dt * (
+        tendencies["qiten"] + tendencies["qsten"] + tendencies["qgten"])
+    return liquid, ice
+
+
+def _native_temperature_pressure(
+    state: Mapping[str, torch.Tensor], heat_temperature: torch.Tensor,
+    vapor: torch.Tensor, rho: torch.Tensor, liquid=None, ice=None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    anchor = state["phase_heat_reference_temperature"]
+    mass = state["terminal_heat_mass_scale"]
+    cp = float(constants.CP)
+    rd = float(constants.RDRY)
+    rv = float(constants.RV)
+    liquid = state["qc"] + state["qr"] if liquid is None else liquid
+    ice = state["qi"] + state["qs"] + state["qg"] if ice is None else ice
+    capacity = moist_heat_capacity(vapor, liquid, ice, cp=cp, rd=rd, rv=rv)
+    temperature = anchor + cp * mass / capacity * (heat_temperature - anchor)
+    a = rv / rd
+    pressure = rho * rd * temperature * (1. + a * vapor)
+    return temperature, pressure
 
 
 def thermo_vars(
@@ -7648,25 +7807,23 @@ def _thermo_vars_eager(
     )
 
 
+def _liquid_saturation_pressure(t: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    # Exact decimal shift of the source polynomial to -80 C. Its original
+    # 611-Pa terms cancel to 0.12 Pa there and lose FP32 phase equilibrium.
+    x = torch.clamp_min((t - 273.16) + 80., 0.)
+    esl = .11910192902912 + x * (.018457596018688 + x * (.0013621353146624
+        + x * (.00006166969110144 + x * (9.7357100704e-7 + x * (9.10976194496e-8
+        + x * (-8.6194163856e-10 + x * (2.4376616252e-11 + x * -3.21582393e-14)))))))
+    derivative = (.018457596018688 + x * (2. * .0013621353146624
+        + x * (3. * .00006166969110144 + x * (4. * 9.7357100704e-7
+        + x * (5. * 9.10976194496e-8 + x * (6. * -8.6194163856e-10
+        + x * (7. * 2.4376616252e-11 + x * (8. * -3.21582393e-14))))))))
+    derivative = torch.where((t - 273.16) > -80., derivative, 0.)
+    return esl, derivative
+
+
 def calc_rslf(p: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
-    x = _max_first(_scalar(-80.0, t), t - _scalar(273.16, t))
-    esl = _scalar(0.611583699e03, t) + x * (
-        _scalar(0.444606896e02, t)
-        + x
-        * (
-            _scalar(0.143177157e01, t)
-            + x
-            * (
-                _scalar(0.264224321e-1, t)
-                + x
-                * (
-                    _scalar(0.299291081e-3, t)
-                    + x
-                    * (_scalar(0.203154182e-5, t) + x * (_scalar(0.702620698e-8, t) + x * (_scalar(0.379534310e-11, t) + x * _scalar(-0.321582393e-13, t))))
-                )
-            )
-        )
-    )
+    esl, _ = _liquid_saturation_pressure(t)
     esl = torch.minimum(esl, p * _scalar(0.15, t))
     return _scalar(0.622, t) * esl / (p - esl)
 
@@ -7789,7 +7946,8 @@ def _table_tensor(array: Any, reference: torch.Tensor) -> torch.Tensor:
     if torch.compiler.is_compiling():
         # Traced as a graph constant. Dynamo cannot read dtype.byteorder; a
         # non-native table fails loudly in from_numpy instead of converting.
-        return torch.as_tensor(array, dtype=reference.dtype, device=reference.device)
+        # Cast before transfer: MPS cannot hold even a temporary FP64 table.
+        return torch.as_tensor(array, dtype=reference.dtype).to(device=reference.device)
     if _is_fake_or_meta_tensor(reference):
         native_array = array
         dtype = getattr(array, "dtype", None)
@@ -7869,10 +8027,12 @@ def _libm_square(values: torch.Tensor) -> torch.Tensor:
     """The correctly rounded FP32 square, the bits of ``_libm_power(values, 2.0)``, with one FP64 multiply in
     place of an FP64 pow. A 24-bit significand squared has at most 48 bits, so the FP64 product is exact and its one
     rounding to FP32 is the correctly rounded square; a correctly rounded FP64 pow returns the same exact value.
-    The equality with the pow form is shown on CPU, eager and compiled (``checks/test_precision.py``). FP64 keeps
+    The equality with the pow form holds on CPU, eager and compiled. FP64 keeps
     the libm power: there the product itself is rounded."""
+    if values.device.type == "mps":
+        return _libm_power(values, 2.0)
     if values.dtype == torch.float32:
-        wide = values.to(torch.float64)
+        wide = values.to(wide_dtype(values))
         return (wide * wide).to(torch.float32)
     return _libm_power(values, 2.0)
 
@@ -7951,7 +8111,7 @@ def _tiny_value(reference: torch.Tensor) -> float:
     """The divide/log guard: 1e-300 in float64 (unchanged), the smallest normal number otherwise.
 
     1e-300 rounds to 0 in float32, so the guard vanished and masked lanes computed 0/0, whose backward
-    turned every parameter gradient into NaN (modelTuning reverse checks, 2026-10-28).
+    turned every parameter gradient into NaN.
     """
     return 1.0e-300 if reference.dtype == torch.float64 else float(torch.finfo(reference.dtype).tiny)
 
@@ -7964,7 +8124,7 @@ def _sign_one(values: torch.Tensor) -> torch.Tensor:
 
 
 def _safe_denominator_no_cache(values: torch.Tensor) -> torch.Tensor:
-    tiny = _tiny_value(values)
+    tiny = values.new_full((), _tiny_value(values))
     tiny_with_sign = torch.where(values < 0.0, -tiny, tiny)
     return torch.where(torch.abs(values) > tiny, values, tiny_with_sign)
 

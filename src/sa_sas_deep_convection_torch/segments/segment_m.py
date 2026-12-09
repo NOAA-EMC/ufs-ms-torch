@@ -8,6 +8,7 @@ from __future__ import annotations
 import torch
 
 from sa_sas_deep_convection_torch.compile import run_compile_island
+from sa_sas_deep_convection_torch.samf_interstitials import plume_vapor_heat
 from sa_sas_deep_convection_torch.state import runtime_dimensions, SaSasDeepConvectionState, require_real
 
 
@@ -132,9 +133,15 @@ def run(state: SaSasDeepConvectionState) -> SaSasDeepConvectionState:
         grav,
         hwrf_samfdeep,
     )
+    native_plume_heat = run_compile_island("m_feedback", "plume_vapor_heat", plume_vapor_heat,
+        cnvflg, kb, jmin, ktcon, eta, etad, edto, state.require("updraft_vapor"), qrcdo,
+        hcko, hcdo, zi, state.require("qo"), dellaq, state.require("phase_entry_temperature"),
+        1000.*del_/grav, state.require("cp"), state.require("rd"), state.require("rv"),
+        state.require("hvap"), grav, state.require("phil"), qcko, qlko_ktcon, qcdo)
     return state.with_updates(
         {
             "dellah": dellah,
+            "native_plume_heat": native_plume_heat,
             "dellaq": dellaq,
             "dellau": dellau,
             "dellav": dellav,

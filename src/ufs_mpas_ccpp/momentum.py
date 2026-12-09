@@ -1,7 +1,7 @@
 # Copyright (c) 2026 IC Weather LLC. Licensed under LICENSE and PERMISSIONS.md.
 # Portions are modified from the sources listed in NOTICE, under their terms.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Reverse momentum and surface-pressure updates in source arithmetic order."""
+"""Native-mass adjoint physics forcing and surface-pressure updates."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from .projection import _working_on_device
 
 @dataclass(frozen=True)
 class MomentumMesh:
-    """Native one-based donors; mesh extents exclude extra allocated padding."""
+    """Native one-based closed/interior stencils, excluding allocated padding."""
 
     n_cells: int
     n_edges_solve: int
@@ -26,6 +26,16 @@ class MomentumMesh:
     east: torch.Tensor
     north: torch.Tensor
     edge_normal_vectors: torch.Tensor
+    edges_on_cell: torch.Tensor
+    n_edges_on_cell: torch.Tensor
+    coeffs_reconstruct: torch.Tensor
+    area_cell: torch.Tensor
+    dc_edge: torch.Tensor
+    dv_edge: torch.Tensor
+    vertices_on_edge: torch.Tensor
+    cells_on_vertex: torch.Tensor
+    kite_areas_on_vertex: torch.Tensor
+    area_triangle: torch.Tensor
 
 
 @dataclass(frozen=True)
@@ -109,12 +119,15 @@ def commit_momentum(
     u: torch.Tensor,
     ru: torch.Tensor,
     exchanged_increment: CellWindIncrement,
+    entry_moist_density: torch.Tensor,
 ) -> MomentumCommit:
-    """Apply the exact two-donor loop after the host's increment halo exchange.
+    """Apply M_edge**-1 R**T M_cell after increment halo exchange.
 
-    Donor validity uses nCells, not nCellsSolve or allocated buffer length.
-    One valid donor is legal. No valid donor is fatal, as in the original source.
-    The returned cell winds precede the host's subsequent vector reconstruction.
+    R is the actual native vector reconstruction. M_edge is the gradient of
+    Hollingsworth KE on physics-entry moist mass, not donor-mean dry density.
+    This preserves instantaneous virtual work, not finite-step kinetic energy.
+    Open edges have no closed native KE measure and require a boundary budget.
+    The returned cell winds precede the host's subsequent reconstruction.
     """
     n, levels = _wind_extents(native, stateout)
     nc, ne = mesh.n_cells, mesh.n_edges_solve
@@ -134,6 +147,7 @@ def commit_momentum(
         ("edge_normal_vectors", mesh.edge_normal_vectors),
         ("zonal_increment", exchanged_increment.zonal),
         ("meridional_increment", exchanged_increment.meridional),
+        ("entry_moist_density", entry_moist_density),
     ):
         _working_on_device(name, value, device, native.rho_zz.dtype)
     if u.ndim != 2 or u.shape[0] < ne or u.shape[1] != levels or ru.shape != u.shape:
@@ -183,45 +197,17 @@ def commit_momentum(
     )
     # Safe gather indices do not turn an invalid donor into a physical donor.
     indices = (pairs - 1).clamp(0, nc - 1)
-    normal = normals[:ne]
-    increment = torch.zeros_like(u[:ne])
+    increment = adjoint_wind_increment(exchanged_increment, mesh, entry_moist_density)
     density_sum = torch.zeros_like(increment)
     donor_count = torch.zeros_like(increment)
     for donor in range(2):
         mask = valid[:, donor, None]
         selected = indices[:, donor]
-        east = torch.where(mask, mesh.east[selected], torch.zeros_like(normal))
-        north = torch.where(mask, mesh.north[selected], torch.zeros_like(normal))
-        zonal = torch.where(
-            mask, exchanged_increment.zonal[selected], torch.zeros_like(increment)
-        )
-        meridional = torch.where(
-            mask, exchanged_increment.meridional[selected], torch.zeros_like(increment)
-        )
         density = torch.where(
             mask, native.rho_zz[selected], torch.zeros_like(increment)
         )
-        normal_zonal = (
-            normal[:, 0] * east[:, 0]
-            + normal[:, 1] * east[:, 1]
-            + normal[:, 2] * east[:, 2]
-        )
-        normal_meridional = (
-            normal[:, 0] * north[:, 0]
-            + normal[:, 1] * north[:, 1]
-            + normal[:, 2] * north[:, 2]
-        )
-        # Preserve the source's running +u then +v association, including donor 2.
-        increment = torch.where(
-            mask,
-            increment
-            + zonal * normal_zonal[:, None]
-            + meridional * normal_meridional[:, None],
-            increment,
-        )
         density_sum = torch.where(mask, density_sum + density, density_sum)
         donor_count = donor_count + mask.to(dtype=u.dtype)
-    increment = increment / torch.clamp_min(donor_count, 1.0)
     updated_u = u[:ne] + increment
     updated_ru = updated_u * density_sum / torch.clamp_min(donor_count, 1.0)
     for value in (increment, updated_u, updated_ru):
@@ -248,6 +234,92 @@ def commit_momentum(
             dim=0,
         ),
     )
+
+
+def momentum_entry_density(native: NativeAtmosphere, water_species: tuple[bool, ...]) -> torch.Tensor:
+    """Physics-entry moist metric density, including unmodified halo cells."""
+    if len(water_species) != native.scalars.shape[2] or not any(water_species):
+        raise ValueError("momentum mass requires the native water-species contract")
+    water = torch.zeros_like(native.rho_zz)
+    for index, enabled in enumerate(water_species):
+        if enabled:
+            water = water + native.scalars[:, :, index]
+    return native.rho_zz * (1.0 + water)
+
+
+def adjoint_wind_increment(
+    increment: CellWindIncrement, mesh: MomentumMesh, density: torch.Tensor,
+) -> torch.Tensor:
+    """Sparse transpose of reconstruction in the actual native KE mass norm.
+
+    The common per-level rdzw cancels between cell and edge masses. The .625
+    cell/.375 vertex KE blend gives .3125/.1875 density coefficients here.
+    Closed global meshes and owned interior MPI edges use this same stencil.
+    """
+    nc, ne = mesh.n_cells, mesh.n_edges_solve
+    if density.ndim != 2 or density.shape[0] < nc:
+        raise ValueError("invalid physics-entry momentum mass extent")
+    device, dtype = density.device, density.dtype
+    for name, value in (("zonal", increment.zonal), ("meridional", increment.meridional),
+                        ("east", mesh.east), ("north", mesh.north),
+                        ("coeffs_reconstruct", mesh.coeffs_reconstruct), ("area_cell", mesh.area_cell),
+                        ("dc_edge", mesh.dc_edge), ("dv_edge", mesh.dv_edge),
+                        ("kite_areas_on_vertex", mesh.kite_areas_on_vertex), ("area_triangle", mesh.area_triangle)):
+        _working_on_device(name, value, device, dtype)
+    for value in (mesh.cells_on_edge, mesh.edges_on_cell, mesh.n_edges_on_cell,
+                  mesh.vertices_on_edge, mesh.cells_on_vertex):
+        if value.dtype != torch.int64 or value.device != device:
+            raise ValueError("adjoint momentum requires device int64 native connectivity")
+    if (increment.zonal.shape != density.shape or increment.meridional.shape != density.shape
+            or mesh.edges_on_cell.ndim != 2 or mesh.edges_on_cell.shape[0] < nc
+            or mesh.n_edges_on_cell.shape[0] < nc
+            or mesh.coeffs_reconstruct.shape != (*mesh.edges_on_cell.shape, 3)
+            or mesh.cells_on_edge.shape[0] < ne or mesh.cells_on_edge.shape[1:] != (2,)
+            or mesh.vertices_on_edge.shape[0] < ne or mesh.vertices_on_edge.shape[1:] != (2,)
+            or mesh.cells_on_vertex.ndim != 2 or mesh.cells_on_vertex.shape[1] != 3
+            or mesh.kite_areas_on_vertex.shape != mesh.cells_on_vertex.shape
+            or mesh.area_cell.shape[0] < nc or min(mesh.dc_edge.shape[0], mesh.dv_edge.shape[0]) < ne
+            or mesh.area_triangle.shape[0] < mesh.cells_on_vertex.shape[0]):
+        raise ValueError("invalid adjoint momentum geometry extent")
+    pairs = mesh.cells_on_edge[:ne]-1
+    vertices = mesh.vertices_on_edge[:ne]-1
+    torch_compat.assert_async(((pairs >= 0) & (pairs < nc)).all(),
+                              "open momentum edge requires an explicit boundary energy budget")
+    torch_compat.assert_async(((vertices >= 0) & (vertices < mesh.cells_on_vertex.shape[0])).all(),
+                              "invalid momentum edge vertices")
+    pairs = pairs.clamp(0, nc-1)
+    vertices = vertices.clamp(0, mesh.cells_on_vertex.shape[0]-1)
+    vertex_cells = mesh.cells_on_vertex[vertices]-1
+    torch_compat.assert_async(((vertex_cells >= 0) & (vertex_cells < nc)).all(),
+                              "momentum vertex mass requires all adjacent halo cells")
+    vertex_cells = vertex_cells.clamp(0, nc-1)
+    edges = mesh.edges_on_cell[pairs]
+    slots = torch.arange(edges.shape[2], device=device)[None, None, :]
+    match = ((edges == torch.arange(1, ne+1, device=device)[:, None, None])
+             & (slots < mesh.n_edges_on_cell[pairs, None]))
+    torch_compat.assert_async((match.sum(2) == 1).all(), "momentum donor lacks unique reconstruction edge")
+    slot = match.to(torch.int64).argmax(2)
+    coeff = mesh.coeffs_reconstruct[pairs, slot]
+    torch_compat.assert_async(torch.isfinite(coeff).all() & (coeff.abs().sum(2) > 0.).all(),
+                              "invalid or uninitialized active momentum reconstruction coefficient")
+    east, north = mesh.east[pairs], mesh.north[pairs]
+    rz = (coeff[:, :, 0]*east[:, :, 0]+coeff[:, :, 1]*east[:, :, 1])+coeff[:, :, 2]*east[:, :, 2]
+    rm = (coeff[:, :, 0]*north[:, :, 0]+coeff[:, :, 1]*north[:, :, 1])+coeff[:, :, 2]*north[:, :, 2]
+    cell_density = density[pairs]
+    vertex_density = density[vertex_cells[:, :, 0]]*mesh.kite_areas_on_vertex[vertices, 0, None]
+    for k in (1, 2):
+        vertex_density = vertex_density + density[vertex_cells[:, :, k]]*mesh.kite_areas_on_vertex[vertices, k, None]
+    vertex_density = vertex_density/mesh.area_triangle[vertices, None]
+    edge_density = .3125*(cell_density[:, 0]+cell_density[:, 1])+.1875*(vertex_density[:, 0]+vertex_density[:, 1])
+    edge_mass = (mesh.dc_edge[:ne]*mesh.dv_edge[:ne])[:, None]*edge_density
+    torch_compat.assert_async((torch.isfinite(edge_mass) & (edge_mass > 0.)).all()
+                              & (torch.isfinite(cell_density) & (cell_density > 0.)).all(), "invalid native momentum mass")
+    force = torch.zeros_like(edge_mass)
+    for donor in range(2):
+        cell = pairs[:, donor]
+        work = rz[:, donor, None]*increment.zonal[cell]+rm[:, donor, None]*increment.meridional[cell]
+        force = force + (mesh.area_cell[cell, None]*cell_density[:, donor])*work
+    return force/edge_mass
 
 
 def commit_surface_pressure(

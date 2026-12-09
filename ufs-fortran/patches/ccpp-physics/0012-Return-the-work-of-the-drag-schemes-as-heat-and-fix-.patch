@@ -1,0 +1,215 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Xiaoxu Tian <ianicweather@gmail.com>
+Date: Wed, 9 Dec 2026 10:11:28 -0500
+Subject: [PATCH] Return the work of the drag schemes as heat and fix UGWP v1
+ units
+
+- drag_suite (the stationary orographic drag of ugwpv1_gsldrag): return the
+  finite work of all stationary forces as heat,
+    dtdt = -((u1 + 0.5*dt*dudt)*dudt + (v1 + 0.5*dt*dvdt)*dvdt)/cp,
+  in place of the clipped kinetic-energy difference of the dissipation
+  option, so that the column keeps its total energy including the cross
+  terms of the forces.
+- cires_ugwpv1_solv2 (non-stationary waves): convert the launch spectral
+  dissipation to temperature units and the launch diffusivity from W/kg to
+  m2/s before mixing; close the heat and momentum diffusion fluxes at
+  unmatched boundaries; use layer-centre spacing for the stability and shear
+  gradients; conserve the finite-step viscous energy with the local stencil
+  variance; leave reflected flux out of the mean-flow momentum deposition;
+  remove the lower bound on the number of levels at setup.
+---
+ physics/GWD/cires_ugwpv1_solv2.F90 | 56 +++++++++++++++++++++++-------
+ physics/GWD/drag_suite.F90         | 25 +++++++------
+ 2 files changed, 56 insertions(+), 25 deletions(-)
+
+diff --git a/physics/GWD/cires_ugwpv1_solv2.F90 b/physics/GWD/cires_ugwpv1_solv2.F90
+index 983dfeb..2a1e475 100644
+--- a/physics/GWD/cires_ugwpv1_solv2.F90
++++ b/physics/GWD/cires_ugwpv1_solv2.F90
+@@ -104,6 +104,8 @@ contains
+       real(kind=kind_phys)              :: taux(levs+1)         ! EW component of vertical momentum flux (pa)
+       real(kind=kind_phys)              :: tauy(levs+1)         ! NS component of vertical momentum flux (pa)
+       real(kind=kind_phys)              :: fpu(nazd, levs+1)    ! az-momentum flux
++      real(kind=kind_phys)              :: reflected(nazd,levs), reflect_x, reflect_y
++! Turning waves leave the upward-only column without mean-flow drag.
+       real(kind=kind_phys)              :: ui(nazd, levs+1)     ! azimuthal wind
+ 
+       real(kind=kind_phys)              :: fden_bn(levs+1)         ! density/brent
+@@ -128,6 +130,8 @@ contains
+ 
+        real(kind=kind_phys), dimension(levs)   :: wrk3
+        real(kind=kind_phys), dimension(levs)   :: uold, vold, told, unew, vnew, tnew
++       real(kind=kind_phys), dimension(levs)   :: viscous_energy
++       real(kind=kind_phys) :: dum, dup, dvm, dvp, du_mix, dv_mix
+        real(kind=kind_phys), dimension(levs)   :: rho, rhomid, adif, cdif, acdif
+        real(kind=kind_phys), dimension(levs)   :: Qmid, AKT
+        real(kind=kind_phys), dimension(levs+1) :: dktur, Ktint, Kvint
+@@ -288,9 +292,10 @@ contains
+ !
+ ! compute diffusion-based arrays km2:levs
+ !
+-       do jk = km2, levs
++! dz_met(1) reads azmeti(0); only levels km1 >= 2 are consumed.
++       do jk = max(km2, 2), levs
+           dz_meti(jk) = azmeti(jk+1)-azmeti(jk)
+-          dz_met(jk)  =  azmet(jk)-azmeti(jk-1)
++          dz_met(jk)  =  azmet(jk)-azmet(jk-1)
+        enddo
+ !       ---------------------------------------------
+ !   interface mean flow parameters launch -> levs+1
+@@ -518,6 +523,7 @@ contains
+              dfdz_v(iaz, jk)  = 0.0
+              dfdz_heat(iaz, jk)  = 0.0
+              fpu(iaz, jkp)    = 0.0
++             reflected(iaz,jk) = 0.0
+          sig_u2az(iaz) =0.0
+ !
+ !             wave_dis(iaz, :) = vueff(jk)
+@@ -593,6 +599,7 @@ contains
+                 expdis = 1.0
+                 v_kzw  = mkzmin
+ 
++                reflected(iaz,jk) = reflected(iaz,jk) + flux_m(inc,iaz)*zdci(inc)
+                 v_cdp  = 0.                          ! no effects of reflected waves
+                 wave_act(inc,iaz) = 0.0
+                 akzw(inc, iaz, jkp) = v_kzw
+@@ -794,8 +801,14 @@ contains
+        do jk=ksrc+1,levs
+           jkp = jk + 1
+            zdelp = wrk3(jk)*gw_eff
+-       ze1   = (taux(jkp)-taux(jk))* zdelp
+-           ze2   = (tauy(jkp)-tauy(jk))* zdelp
++           reflect_x = 0.
++           reflect_y = 0.
++           do iaz=1,nazd
++             reflect_x = reflect_x + reflected(iaz,jk)*zcosang(iaz)
++             reflect_y = reflect_y + reflected(iaz,jk)*zsinang(iaz)
++           enddo
++       ze1   = (taux(jkp)-taux(jk)+reflect_x)* zdelp
++           ze2   = (tauy(jkp)-tauy(jk)+reflect_y)* zdelp
+ 
+            if (abs(ze1) >= maxdudt ) then
+              ze1 = sign(maxdudt, ze1)
+@@ -824,6 +837,9 @@ contains
+        qmid(jk) = pdtdt(j,jk)
+         endif
+        enddo
++! The launch layer also enters diffusion; convert W/kg to m2/s before smoothing.
++       dked(jl,ksrc) = min(dked_max, max(dked_min, dked(jl,ksrc)/bn2(ksrc)))
++!
+ !----------------------------------------------------------------------------------
+ ! Update heat = ek_diss/cp and aply 1-2-1 smoother for "dked" => dktur
+ !               here with "u_new = u +dtp*dudt ; vnew = v + v +dtp*dvdt
+@@ -864,6 +880,9 @@ contains
+ !
+ !
+ ! update by source function X(t+dt) = X(t) + dtp * dXdt
++!
++! The launch layer skips the above-launch thermal budget; convert W/kg to K/s.
++      pdtdt(jl,ksrc) = pdtdt(jl,ksrc)*rcpd
+ !
+       uold(km2:levs) = aum(km2:levs)+pdudt(jl,km2:levs)*dtp
+       vold(km2:levs) = avm(km2:levs)+pdvdt(jl,km2:levs)*dtp
+@@ -933,6 +952,10 @@ contains
+                 
+         Adif(jk) = ktur  * dzmetm
+         Cdif(jk) = kturp * dzmetp
++! Only ksrc:levs-1 receive increments; close fluxes to untouched neighbors.
++        if (jk <= ksrc) Adif(jk) = 0.
++        if (jk >= levs-1) Cdif(jk) = 0.
++!
+         ApC = adif(jk)+cdif(jk)
+         ACdif(jk) = ApC
+ 
+@@ -951,6 +974,7 @@ contains
+ !
+ ! k instead Jk
+ !
++        viscous_energy = 0.
+         dtdif = dtp/real(nstab)
+           ze1 = 1./dtdif
+ 
+@@ -958,13 +982,24 @@ contains
+               do k=ksrc,levs-1  
+             Bdif   = ze1 - ACdif(k)
+         Bt_dif = ze1 - ACdif(k)* iPr_ktgw                                  ! ipr_Ktgw = 1./Pr <1
+-            unew(k) = uold(k)*Bdif  + uold(k-1)*Adif(k) + uold(k+1)*Cdif(k)
+-            vnew(k) = vold(k)*Bdif  + vold(k-1)*Adif(k) + vold(k+1)*Cdif(k)
++! Convex-stencil variance: finite-step viscous production in J/kg.
++            dum = uold(k-1)-uold(k)
++            dup = uold(k+1)-uold(k)
++            dvm = vold(k-1)-vold(k)
++            dvp = vold(k+1)-vold(k)
++            du_mix = dtdif*(Adif(k)*dum+Cdif(k)*dup)
++            dv_mix = dtdif*(Adif(k)*dvm+Cdif(k)*dvp)
++            viscous_energy(k) = viscous_energy(k) + .5*dtdif*( &
++                Bdif*(du_mix*du_mix+dv_mix*dv_mix) &
++                +Adif(k)*((dum-du_mix)*(dum-du_mix)+(dvm-dv_mix)*(dvm-dv_mix)) &
++                +Cdif(k)*((dup-du_mix)*(dup-du_mix)+(dvp-dv_mix)*(dvp-dv_mix)))
++            unew(k) = uold(k)+du_mix
++            vnew(k) = vold(k)+dv_mix
+             tnew(k) = told(k)*Bt_dif+(told(k-1)*Adif(k) + told(k+1)*Cdif(k))*iPr_ktgw
+          enddo
+ 
+-           uold(ksrc:levs-1) = unew(ksrc:levs-1)*dtdif    ! value du/dtp *dtp = du
+-           vold(ksrc:levs-1) = vnew(ksrc:levs-1)*dtdif
++           uold(ksrc:levs-1) = unew(ksrc:levs-1)
++           vold(ksrc:levs-1) = vnew(ksrc:levs-1)
+            told(ksrc:levs-1) = tnew(ksrc:levs-1)*dtdif
+ !
+ ! smoothing the boundary points: "k-1" = ksrc-1 and  "k+1" = levs
+@@ -994,10 +1029,7 @@ contains
+ 
+            pdudt(jl, k) = ze2
+            pdvdt(jl, k) = ze1
+-           uz = uold(k+1) - uold(k-1)
+-               vz = vold(k+1) - vold(k-1)
+-           ze2 = 1./(dz_met(k+1)+dz_met(k) )
+-           mf_diss_heat = rcpd*kvint(k)*(uz*uz +vz*vz)*ze2*ze2  ! vert grad heat
++           mf_diss_heat = rcpd*rdtp*viscous_energy(k)
+            pdtdt(jl,k)= pdtdt(jl,k) + mf_diss_heat              ! extra heat due to eddy viscosity
+ 
+          enddo
+diff --git a/physics/GWD/drag_suite.F90 b/physics/GWD/drag_suite.F90
+index d158afc..50246f9 100644
+--- a/physics/GWD/drag_suite.F90
++++ b/physics/GWD/drag_suite.F90
+@@ -2584,19 +2584,6 @@ IF ( (do_gsl_drag_ls_bl) .and.                                       &
+             dudt(i,k)  = dtaux + dtauxb + dudt(i,k)
+             dvdt(i,k)  = dtauy + dtauyb + dvdt(i,k)
+ 
+-            if ( gsd_diss_ht_opt .EQ. 1 ) then
+-               ! Calculate dissipation heating
+-               ! Initial kinetic energy (at t0-dt)
+-               eng0 = 0.5*( (rcs*u1(i,k))**2. + (rcs*v1(i,k))**2. )
+-               ! Kinetic energy after wave-breaking/flow-blocking
+-               eng1 = 0.5*( (rcs*(u1(i,k)+(dtaux+dtauxb)*deltim))**2 +  &
+-                            (rcs*(v1(i,k)+(dtauy+dtauyb)*deltim))**2 )
+-               ! Modify theta tendency
+-               dtdt(i,k) = dtdt(i,k) + max((eng0-eng1),0.0)/cp/deltim
+-               if ( Tdtend>0 ) then
+-                  dtend(i,k,Tdtend) = dtend(i,k,Tdtend) + max((eng0-eng1),0.0)/cp
+-               endif
+-            endif
+ 
+             dusfc(i)   = dusfc(i) + taud_ls(i,k)*xn(i)*del(i,k) +       &
+                                     taud_bl(i,k)*xn(i)*del(i,k)
+@@ -2651,6 +2638,18 @@ if ( ldiag_ugwp ) then
+     dvsfc_fd(i) = -(invgrcs) * dvsfc_fd(i)
+   enddo
+ endif
++
++! Return the finite work of all stationary forces, including their cross-work.
++! No nonstationary-wave or PBL work enters this conversion.
++do i = its,im
++  do k = kts,km
++    dtdt(i,k) = -((u1(i,k)+0.5_kind_phys*deltim*dudt(i,k))*dudt(i,k) &
++                +(v1(i,k)+0.5_kind_phys*deltim*dvdt(i,k))*dvdt(i,k))/cp
++    if (Tdtend>0) then
++      dtend(i,k,Tdtend) = dtend(i,k,Tdtend) + dtdt(i,k)*deltim
++    endif
++  enddo
++enddo
+ !
+    return
+    end subroutine drag_suite_psl

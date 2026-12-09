@@ -49,8 +49,10 @@ def compute_heating_rate(
         )
     if up.ndim != 2 or up.shape[0] < 2:
         raise ValueError(f"interface fields must have shape [nlev, ncol], got {up.shape}")
+    # Adjacent layers share one rounded net flux at their common interface.
+    net = up - down
     return (
-        (up[1:, :] - up[:-1, :] - down[1:, :] + down[:-1, :])
+        (net[1:, :] - net[:-1, :])
         * grav
         / (cp_dry * (pressure[1:, :] - pressure[:-1, :]))
     )

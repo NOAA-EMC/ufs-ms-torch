@@ -1,4 +1,4 @@
-"""The SAMF water reconciliation bound: rounding of the column water in float32, a 1 kg floor in float64."""
+"""The SAMF water reconciliation bound: rounding of the stored column water in float32, a 1 kg floor in float64."""
 import pytest
 import torch
 
@@ -83,14 +83,14 @@ def bias_applied_change(monkeypatch, f, kilograms):
     monkeypatch.setattr(samf_interstitials, "_native_water_change_levels", biased)
 
 
-@pytest.mark.parametrize("steps", [None, 7., 8.5, 9.])
-def test_fp32_column_residual_bound_is_the_rounding_of_its_vapour(monkeypatch, steps):
-    """A closed float32 column passes; a residual added to the applied water change fails above eight float32 steps
-    of the column vapour and passes below."""
+@pytest.mark.parametrize("steps", [None, .25, 2., 7., 8.5, 9.])
+def test_fp32_column_residual_bound_is_the_rounding_of_its_storage(monkeypatch, steps):
+    """A closed float32 column and a sub-epsilon residual pass. A residual added to the applied water change fails
+    above the rounding of the column's stored water, including two and seven float32 steps of the column vapour."""
     f = fp32_columns()
     if steps is not None:
         bias_applied_change(monkeypatch, f, steps * torch.finfo(torch.float32).eps * column_vapour(f))
-    assert float(samf_water_reconciliation(**f)[2]) == (0. if steps in (None, 7.) else 1.)
+    assert float(samf_water_reconciliation(**f)[2]) == (0. if steps in (None, .25) else 1.)
 
 
 def test_fp32_column_residual_bound_scales_with_the_requested_water(monkeypatch):
@@ -127,7 +127,7 @@ def bias_applied_total(monkeypatch, kilograms):
     """Add ``kilograms`` to column 0's applied water (the first of the per-level sums that build the totals), so the
     total check alone sees the difference: the state and the per-column residual are unchanged."""
     def biased(sums, terms):
-        if len(terms) == 4:  # (applied, floor water, thermal, latent)
+        if len(terms) == 5:  # (applied, floor water, thermal, latent, storage rounding)
             applied = terms[0].clone()
             applied[0, 0] += kilograms
             terms = (applied, *terms[1:])

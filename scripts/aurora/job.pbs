@@ -1,0 +1,44 @@
+#!/bin/bash -l
+#PBS -A YOUR_PROJECT
+#PBS -l filesystems=home:flare
+#PBS -j oe
+# A forecast on ALCF Aurora: one rank per Intel GPU tile (FLAT mode, 12 per node) under mpiexec (Cray PALS);
+# ufs_mpas_ccpp.distributed.launch_world adopts the PALS ranks and the ranks communicate with XCCL.
+# Set the project in the -A line above, then submit with the queue, nodes and walltime of the run and the python
+# arguments in ARGS, for example:
+#   qsub -q debug -l select=1 -l walltime=00:30:00 -N forecast \
+#     -v VENV=/path/to/venv,ARGS="-m ufs_mpas_ccpp.forecast RUN_DIR OUT_DIR --hours 6 --device xpu" \
+#     scripts/aurora/job.pbs
+# VENV is an environment with PyTorch 2.15.0 for XPU and this package installed. Optional: RANKS_PER_NODE (default
+# 12), NRANKS (default nodes x 12), MASTER_PORT (default 29500), CCL_OP_SYNC (1 on multi-node jobs unless given),
+# EXTRA_ENV (more VAR=value words for every rank). The command runs in the submission folder. Temporary files and
+# compiler caches go to node-local /tmp, which PBS clears.
+set -u
+: "${VENV:?set VENV to the environment with torch 2.15 for XPU and ufs-ms-torch}" "${ARGS:?set ARGS to the python arguments}"
+RPN=${RANKS_PER_NODE:-12}
+NODES=$(sort -u "$PBS_NODEFILE" | wc -l)
+NRANKS=${NRANKS:-$((NODES * RPN))}
+export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
+# The login environment's oneAPI libraries shadow the torch wheel's SYCL runtime, so the venv's lib comes first. The
+# wheel's libfabric has no cxi provider (multi-node XCCL then fails in fi_getinfo), so the system libfabric comes
+# before it. oneCCL uses libfabric directly and the PMIx launcher, as ALCF documents for oneCCL outside the
+# frameworks module.
+LF=$(ls -d /opt/cray/libfabric/*/lib64 | sort -V | tail -1)
+export LD_LIBRARY_PATH=$LF:$VENV/lib:${LD_LIBRARY_PATH:-}
+export FI_PROVIDER=cxi FI_MR_CACHE_MONITOR=userfaultfd CCL_ATL_TRANSPORT=ofi CCL_PROCESS_LAUNCHER=pmix
+export ZE_FLAT_DEVICE_HIERARCHY=FLAT OMP_NUM_THREADS=8 TORCHINDUCTOR_COMPILE_THREADS=8
+export OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1
+export TMPDIR=/tmp TORCHINDUCTOR_CACHE_DIR=/tmp/inductor-cache TRITON_CACHE_DIR=/tmp/triton-cache
+export MASTER_ADDR=$(head -1 "$PBS_NODEFILE") MASTER_PORT=${MASTER_PORT:-29500}
+export WORLD_SIZE=$NRANKS  # PALS with PMIx gives each rank PALS_RANKID but no world size (launch_world)
+[ "$NODES" -gt 1 ] && export CCL_OP_SYNC=${CCL_OP_SYNC:-1}
+# Eight cores per rank, skipping the cores the system reserves on each socket.
+BIND=list:1-8:9-16:17-24:25-32:33-40:41-48:53-60:61-68:69-76:77-84:85-92:93-100
+cd "${PBS_O_WORKDIR:-.}" || exit 64
+echo "job $PBS_JOBID nodes $NODES ranks $NRANKS start $(date -u +%FT%TZ)"
+echo "args: $ARGS"
+# shellcheck disable=SC2086 # ARGS and EXTRA_ENV are word lists
+mpiexec -n "$NRANKS" -ppn "$RPN" --cpu-bind "$BIND" env ${EXTRA_ENV:-} "$VENV/bin/python" $ARGS
+status=$?
+echo "end $(date -u +%FT%TZ) status $status"
+exit $status

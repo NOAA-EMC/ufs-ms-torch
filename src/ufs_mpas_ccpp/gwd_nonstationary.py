@@ -6,6 +6,7 @@
 import math
 
 import torch
+from ufs_physics_common.compile_policy import stored
 
 
 def latitude_wave_stress(latitude, amplitude=0.03):
@@ -39,8 +40,9 @@ def wave_spectrum(like, *, nwav=25, nazd=4):
     x2 = xmin - x1
     tx = torch.arange(nwav, device=like.device, dtype=like.dtype) * dx + xmin
     exponential = torch.exp((tx - xmin) / 0.25)
-    ci = scalar(1.0) / (x1 * exponential + x2)
-    dci = ci.square() * (x1 / 0.25) * exponential * dx
+    # Reused scalar wave reads must retain the source's FP32 array rounding.
+    ci = stored(scalar(1.0) / (x1 * exponential + x2))
+    dci = stored(ci.square() * (x1 / 0.25) * exponential * dx)
     mci = (pi2 / 2000.0) * ci
     ci4 = mci.square().square()
     return dict(zci=ci, zdci=dci, zci4=ci4, zcosang=cosine, zsinang=sine, zaz_fct=zaz_fct)

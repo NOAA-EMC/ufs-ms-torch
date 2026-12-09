@@ -39,7 +39,7 @@ from mpas_pytorch.autodiff.soft_limiter import (
     fct_sign_pm,
     fct_sqrt_pos,
 )
-from mpas_pytorch.constants import DTYPE, GRAVITY, OMEGA, PRANDTL
+from mpas_pytorch.constants import CP, DTYPE, GRAVITY, OMEGA, PRANDTL
 from mpas_pytorch.dynamics.static_payloads import (
     StaticPairRelation,
     StaticSlotRelation,
@@ -175,6 +175,7 @@ _DYNAMICS_TENDENCY_DYNAMIC_ARGUMENT_NAMES = (
     "ur_cell",
     "vr_cell",
     "qtot",
+    "exner",
     "kdiff_in",
     "tend_u_euler_in",
     "tend_w_euler_in",
@@ -199,7 +200,6 @@ _DYNAMICS_TENDENCY_OPTIONAL_DYNAMIC_ARGUMENT_NAMES = frozenset(
 # silently consume the plan-owned ``None`` placeholders.
 _DYNAMICS_TENDENCY_UNUSED_SOURCE_ARGUMENT_NAMES = (
     "qv_init",
-    "exner",
     "rr",
     "pressure_b",
     "scalars",
@@ -947,6 +947,8 @@ def _recomputed_in_backward(function: Callable[..., torch.Tensor], *args: Any) -
     Autograd saves every per-slot gather and product of a stencil; these stencils' saved bytes are larger than
     their recompute is slow. Non-reentrant ``torch.utils.checkpoint`` keeps only the inputs and reruns the same
     operations (same values, same gradient bits). Compiled regions and forward mode run ``function`` directly.
+    The stencils draw no random numbers, so the checkpoint saves no RNG state: saving it reads the generator
+    state at every call, which a CUDA graph capture refuses.
     """
     if (
         torch.is_grad_enabled()
@@ -955,7 +957,9 @@ def _recomputed_in_backward(function: Callable[..., torch.Tensor], *args: Any) -
     ):
         return cast(
             torch.Tensor,
-            torch.utils.checkpoint.checkpoint(function, *args, use_reentrant=False),
+            torch.utils.checkpoint.checkpoint(
+                function, *args, use_reentrant=False, preserve_rng_state=False
+            ),
         )
     return function(*args)
 
@@ -4569,6 +4573,8 @@ _DYNAMICS_TENDENCY_CONNECTIVITY_PAYLOAD_NAMES = (
     "vertex_edges",
     "vertex_edge_relation",
     "vertex_del2_edge_sign",
+    "solve_cell_first_edge",
+    "solve_edge_dc_dv",
     "cell_slot_count",
     "flux_divisor",
 )
@@ -5480,6 +5486,15 @@ def _build_dynamics_tendency_connectivity_payload(
         "vertex_edges": vertex_edges,
         "vertex_edge_relation": vertex_edge_relation,
         "vertex_del2_edge_sign": vertex_del2_edge_sign,
+        # Momentum-mixing heat (_momentum_mixing_heat): the slots of each solve cell whose edge has it as
+        # cellsOnEdge(1), and dc*dv of the solve edges.
+        "solve_cell_first_edge": solve_edge_valid
+        & (solve_cell1_1based == (solve_cells + 1)[:, None]),
+        "solve_edge_dc_dv": (
+            dcEdge[solve_edge_idx] * dvEdge[solve_edge_idx]
+            if dcEdge is not None and dvEdge is not None
+            else None
+        ),
         "cell_slot_count": common_cell_slot_count,
         # Lift the exact divisor as a run-owned input. Inductor otherwise
         # changes scalar division to rounded reciprocal multiplication.
@@ -6244,6 +6259,63 @@ def _normalize_dynamics_tendency_numeric_connectivity_payload(
     return _dynamics_tendency_numeric_connectivity_values(payload)
 
 
+def _momentum_mixing_heat(
+    *,
+    u: torch.Tensor,
+    tend_u_pgf_solve: torch.Tensor,
+    tend_u_euler_solve: torch.Tensor,
+    rho_edge: torch.Tensor,
+    rho_zz: torch.Tensor,
+    qtot: torch.Tensor,
+    exner: torch.Tensor,
+    inv_area_cell_solve: torch.Tensor,
+    solve_safe_edges: torch.Tensor,
+    solve_cell_first_edge: torch.Tensor,
+    solve_edge_dc_dv: torch.Tensor,
+    edge_solve_start: int,
+    edge_solve_end: int,
+    cell_solve_start: int,
+    cell_solve_end: int,
+    cp: float,
+) -> torch.Tensor:
+    """rtheta tendency of the solve cells that returns, as local heat, the resolved kinetic energy that the RK1
+    momentum mixing (del2, del4 and vertical: the mixing part of tend_u_euler) removes.
+
+    The work of each solve edge, dc*dv*u*du_mix (per unit mass, area-integrated over the edge's two half kites),
+    goes to cellsOnEdge(1): the rank that owns that cell owns the edge, so the heat needs no halo exchange and a
+    partitioned run equals the single-rank one. Its global integral is that of the native .625/.375 kinetic
+    energy. Heat Q per unit moist mass at constant density raises dry_mass*cv*(1+rv/rd*qv)*T by moist_mass*Q
+    when rtheta rises by rho_zz*(1+qtot)*Q/(cp*exner). Upstream MPAS returns no heat for this loss; the matching
+    Fortran patch of ``ufs-fortran/`` adds the same terms in the same order."""
+    solve_edges = slice(edge_solve_start, edge_solve_end)
+    work_solve = (
+        (solve_edge_dc_dv[:, None] * u[solve_edges])
+        * (tend_u_euler_solve - tend_u_pgf_solve)
+        / rho_edge[solve_edges]
+    )
+    zero_rows = torch.zeros(
+        (1, u.shape[1]), dtype=work_solve.dtype, device=work_solve.device
+    )
+    work_edge = torch.cat(
+        (
+            zero_rows.expand(edge_solve_start, -1),
+            work_solve,
+            zero_rows.expand(u.shape[0] - edge_solve_end, -1),
+        )
+    )
+    cells = slice(cell_solve_start, cell_solve_end)
+    work = torch.zeros_like(rho_zz[cells])
+    for slot in range(solve_safe_edges.shape[1]):
+        work = work + torch.where(
+            solve_cell_first_edge[:, slot, None],
+            work_edge[solve_safe_edges[:, slot]],
+            torch.zeros_like(work),
+        )
+    return -(
+        ((work * inv_area_cell_solve[:, None]) * rho_zz[cells]) * (1.0 + qtot[cells])
+    ) / (cp * exner[cells])
+
+
 def _dynamics_tendency_canonical_composition(
     # Dimensions (scalars)
     nCells: int,
@@ -6394,9 +6466,13 @@ def _dynamics_tendency_canonical_composition(
     coef_3rd_scale: torch.Tensor | None = None,
     _connectivity_payload: tuple[Any, ...] | None = None,
     _section_ops: DynamicsTendencySectionOps | None = None,
+    # Coupled model (the coupler sets _physics_calorics): RK1 returns the momentum mixing's kinetic-energy
+    # loss as heat (_momentum_mixing_heat). The standalone NCAR dycore keeps canonical MPAS.
+    momentum_mixing_heat: bool = False,
     gravity: float = GRAVITY,
     omega: float = OMEGA,
     prandtl: float = PRANDTL,
+    cp: float = CP,
 ) -> tuple[torch.Tensor | None, ...]:
     """
     Compute dynamical tendencies for RK integration.
@@ -6585,6 +6661,8 @@ def _dynamics_tendency_canonical_composition(
         vertex_edges_payload,
         vertex_edge_relation,
         vertex_del2_edge_sign,
+        solve_cell_first_edge,
+        solve_edge_dc_dv,
         cell_slot_count,
         flux_divisor,
     ) = _dynamics_tendency_numeric_connectivity_values(conn)
@@ -7014,9 +7092,17 @@ def _dynamics_tendency_canonical_composition(
 
     # =========================================================================
 
+    tend_u_pgf_solve = None
     if rk_step == 1:
         # Compute del2(u) and add 2nd-order diffusion to tend_u_euler
 
+        tend_u_pgf_solve = (
+            tend_u_euler_edge_patch[
+                edge_solve_start - edge_start : edge_solve_end - edge_start, :
+            ]
+            if tend_u_euler_edge_patch is not None
+            else tend_u_euler[edge_solve_start:edge_solve_end, :]
+        )
         diff_edges = edge_idx_all
         # The edges edge_idx_all lists (arange(edge_start, edge_end)) as a row slice: a view, not a
         # gathered copy of the edge field.
@@ -7922,14 +8008,66 @@ def _dynamics_tendency_canonical_composition(
             return public_outputs[name]
         return None if patch is None else _dynamics_tendency_pad_rows(patch, *pad)
 
+    tend_theta_out = _public_output(
+        "tend_theta", tend_theta_solve_patch, cell_solve_start, nCells + 1
+    )
+    tend_u_euler_out = _public_output(
+        "tend_u_euler",
+        tend_u_euler_edge_patch,
+        edge_start,
+        nEdges + 1,
+        tend_u_euler_in,
+    )
+    tend_theta_euler_out = _public_output(
+        "tend_theta_euler",
+        tend_theta_euler_cell_patch,
+        cell_start,
+        nCells + 1,
+        tend_theta_euler_in,
+    )
+    if momentum_mixing_heat and tend_u_pgf_solve is not None:
+        # RK1: the kinetic energy that the momentum mixing removes returns as heat, in the Euler tendency that
+        # stages 2 and 3 reuse and in this stage's tendency (after the Fortran final theta loop).
+        if solve_safe_edges is None or solve_edge_dc_dv is None:
+            raise RuntimeError(
+                "dynamics-tendency momentum-mixing heat requires the solve-cell edge slots and dc*dv"
+            )
+        mixing_heat = _momentum_mixing_heat(
+            u=u,
+            tend_u_pgf_solve=tend_u_pgf_solve,
+            tend_u_euler_solve=tend_u_euler_out[edge_solve_start:edge_solve_end, :],
+            rho_edge=rho_edge,
+            rho_zz=rho_zz,
+            qtot=qtot,
+            exner=exner,
+            inv_area_cell_solve=invAreaCell[cell_solve_start:cell_solve_end],
+            solve_safe_edges=solve_safe_edges,
+            solve_cell_first_edge=solve_cell_first_edge,
+            solve_edge_dc_dv=solve_edge_dc_dv,
+            edge_solve_start=edge_solve_start,
+            edge_solve_end=edge_solve_end,
+            cell_solve_start=cell_solve_start,
+            cell_solve_end=cell_solve_end,
+            cp=cp,
+        )
+
+        def heated(tendency):
+            return torch.cat(
+                (
+                    tendency[:cell_solve_start],
+                    tendency[cell_solve_start:cell_solve_end] + mixing_heat,
+                    tendency[cell_solve_end:],
+                )
+            )
+
+        tend_theta_out = heated(tend_theta_out)
+        tend_theta_euler_out = heated(tend_theta_euler_out)
     return (
         _public_output("tend_u", tend_u_solve_patch, edge_solve_start, nEdges + 1),
         _public_output(
             "tend_rho", tend_rho_cell_patch, cell_start, nCells + 1, tend_rho_in
         ),
-        _public_output(
-            "tend_theta", tend_theta_solve_patch, cell_solve_start, nCells + 1
-        ),
+        tend_theta_out,
         _public_output(
             "tend_w",
             tend_w_solve_inner_patch,
@@ -7939,13 +8077,7 @@ def _dynamics_tendency_canonical_composition(
             1,
             1,
         ),
-        _public_output(
-            "tend_u_euler",
-            tend_u_euler_edge_patch,
-            edge_start,
-            nEdges + 1,
-            tend_u_euler_in,
-        ),
+        tend_u_euler_out,
         _public_output(
             "tend_w_euler",
             tend_w_euler_cell_patch,
@@ -7953,13 +8085,7 @@ def _dynamics_tendency_canonical_composition(
             nCells + 1,
             tend_w_euler_in,
         ),
-        _public_output(
-            "tend_theta_euler",
-            tend_theta_euler_cell_patch,
-            cell_start,
-            nCells + 1,
-            tend_theta_euler_in,
-        ),
+        tend_theta_euler_out,
         _public_output(
             "h_divergence", h_divergence_cell_patch, cell_start, nCells + 1
         ),

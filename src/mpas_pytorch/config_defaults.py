@@ -843,6 +843,7 @@ def validate_config(user_config: Mapping[str, Any] | None = None) -> dict[str, A
                 "_step_local_fields",
                 "_native_boundary_output",
                 "_zero_negative_scalars",
+                "_physics_calorics",
                 "_halo_exchanger",
                 "parameter_scales",
             }

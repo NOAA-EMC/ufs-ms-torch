@@ -19,9 +19,10 @@ from typing import Any, cast
 
 import torch
 from mpas_pytorch import _torch_compat as torch_compat
+from mpas_pytorch import devices
 import torch.distributed as dist
 
-from .partition import MeshPartition
+from .partition import CLONE_LAYER, MeshPartition
 
 
 @dataclass(frozen=True)
@@ -42,6 +43,8 @@ class HaloPlan:
     send: dict[int, torch.Tensor]
     recv: dict[int, torch.Tensor]
     index_device: torch.device | None = None
+    # The process group of a bound plan's transport (None: the default group).
+    group: Any = dataclass_field(default=None, repr=False, compare=False)
     returned_rows: torch.Tensor = dataclass_field(init=False, repr=False, compare=False)
     buffers: dict[object, tuple[dict[int, torch.Tensor], dict[int, torch.Tensor]]] = (
         dataclass_field(default_factory=dict, init=False, repr=False, compare=False)
@@ -171,25 +174,97 @@ def build_halo_plan(
     return HaloPlan(rank, world_size, here.local_count, send, recv)
 
 
+_ENTITIES = ("cell", "edge", "vertex")
+
+
+def build_local_halo_plans(
+    partition: MeshPartition,
+    keys: Sequence[tuple[str, tuple[int, ...]]],
+    *,
+    group=None,
+) -> dict[tuple[str, tuple[int, ...]], HaloPlan]:
+    """``build_halo_plan`` for each (entity, layers) key from this rank's partition alone.
+
+    Each rank sends every owner the global IDs and layers of the halo rows it holds from that
+    owner, in local row order: one exchange over ``group`` (Gloo). The owner maps them to its
+    owned rows. The plans equal ``build_halo_plan`` over all partitions.
+    """
+    rank, world = partition.rank, partition.world_size
+    if dist.get_rank(group) != rank or dist.get_world_size(group) != world:
+        raise ValueError("halo requests need the partition's full process group in rank order")
+    for kind in _ENTITIES:
+        e = partition.entity(kind)
+        owned = torch.tensor([e.owned_count])
+        dist.all_reduce(owned, group=group)
+        if int(owned) != e.global_count:
+            raise ValueError(f"{kind} ownership is incomplete or duplicated")
+    # Requests to each owner: rows of (entity, global ID, layer), entities in _ENTITIES order.
+    outgoing = []
+    for peer in range(world):
+        rows = []
+        for code, kind in enumerate(_ENTITIES):
+            e = partition.entity(kind)
+            held = torch.nonzero((e.owners == peer) & (e.layers != CLONE_LAYER)).flatten()
+            if peer == rank:
+                held = held[:0]
+            rows.append(torch.stack((torch.full_like(held, code), e.global_ids[held], e.layers[held]), dim=1))
+        outgoing.append(torch.cat(rows))
+    sizes = [3 * len(rows) for rows in outgoing]
+    counts = torch.empty(world, dtype=torch.int64)
+    dist.all_to_all_single(counts, torch.tensor(sizes, dtype=torch.int64), group=group)
+    incoming = [int(n) for n in counts]  # setup message sizes (host integers, as Gloo takes them)
+    received = torch.empty(sum(incoming), dtype=torch.int64)
+    dist.all_to_all_single(received, torch.cat(outgoing).flatten(), incoming, sizes, group=group)
+    requests = dict(zip(range(world), received.view(-1, 3).split([n // 3 for n in incoming]), strict=True))
+    plans = {}
+    for kind, layers in keys:
+        here = partition.entity(kind)
+        wanted = torch.tensor(layers)
+        if not layers or len(set(layers)) != len(layers) or min(layers) < 1:
+            raise ValueError("halo layers must be distinct positive integers")
+        send, recv = {}, {}
+        for peer in range(world):
+            if peer == rank:
+                continue
+            incoming = torch.nonzero((here.owners == peer) & torch.isin(here.layers, wanted)).flatten()
+            asked = requests[peer]
+            asked = asked[(asked[:, 0] == _ENTITIES.index(kind)) & torch.isin(asked[:, 2], wanted)]
+            outgoing_rows = here.global_to_local[asked[:, 1] + 1] - 1
+            if bool(((outgoing_rows < 0) | (outgoing_rows >= here.owned_count)).any()):
+                raise ValueError("halo request does not address an owned source")
+            if incoming.numel():
+                recv[peer] = incoming
+            if outgoing_rows.numel():
+                send[peer] = outgoing_rows
+        plans[kind, tuple(layers)] = HaloPlan(rank, world, here.local_count, send, recv)
+    return plans
+
+
 class HaloTransport:
     """One collectively initialized transport, reused by all numerical phases."""
 
-    def __init__(self, device: torch.device | str = "cpu") -> None:
+    def __init__(self, device: torch.device | str = "cpu", *, group=None) -> None:
+        """``group``: the full world in rank order that carries the transfers (default: the default group), e.g.
+        the Gloo setup group for a CPU transport of setup beside an NCCL or XCCL run."""
         if not dist.is_initialized():
             raise RuntimeError("initialize the process group before halo transport")
         self.device = torch.device(device)
-        self.rank = dist.get_rank()
-        self.world_size = dist.get_world_size()
+        self.group = group
+        self.rank = dist.get_rank(group)
+        self.world_size = dist.get_world_size(group)
+        if group is not None and (self.rank != dist.get_rank() or self.world_size != dist.get_world_size()):
+            raise ValueError("a halo transport group must be the full world in rank order")
         # Keep both objects: identity-key reuse must never alias an unrelated plan.
         self._bound_plans: dict[int, tuple[HaloPlan, HaloPlan]] = {}
         self._bound_groups: dict[int, tuple[HaloGroupPlan, HaloGroupPlan]] = {}
-        if dist.get_backend() == "nccl":
-            if self.device.type != "cuda":
-                raise ValueError("NCCL halo transport requires a CUDA device")
-            torch.cuda.set_device(self.device)
-            self.device = torch.device("cuda", torch.cuda.current_device())
+        backend = dist.get_backend(group)
+        if backend in ("nccl", "xccl"):
+            if devices.distributed_backend(self.device) != backend:
+                raise ValueError(f"{backend.upper()} halo transport requires a "
+                                 f"{'CUDA' if backend == 'nccl' else 'XPU'} device")
+            self.device = devices.set_device(self.device)
         ready = torch.ones(1, device=self.device, dtype=torch.int64)
-        dist.all_reduce(ready)
+        dist.all_reduce(ready, group=group)
         if int(ready) != self.world_size:
             raise RuntimeError("halo transport collective initialization failed")
 
@@ -212,6 +287,7 @@ class HaloTransport:
                 for peer, ids in plan.recv.items()
             },
             index_device=self.device,
+            group=self.group,
         )
         self._bound_plans[id(plan)] = (plan, bound)
         self._bound_plans[id(bound)] = (bound, bound)
@@ -294,8 +370,8 @@ def _transfer(
         schedule = _build_schedule(plans, tails, transpose=transpose)
         plan.schedules[transpose, tails] = schedule
     stream = (
-        torch.cuda.current_stream(fields[0].device).cuda_stream
-        if fields[0].device.type == "cuda"
+        devices.current_stream(fields[0].device).stream_id
+        if devices.is_accelerator(fields[0].device)
         else None
     )
     key = (
@@ -322,9 +398,7 @@ def _transfer(
         # invocation. They use fresh packing storage, with identical wire values.
         # Buffers allocated while a CUDA graph records belong to that graph's
         # pool; caching them would keep the pool alive after its release.
-        recording = (
-            fields[0].device.type == "cuda" and torch.cuda.is_current_stream_capturing()
-        )
+        recording = devices.capturing(fields[0].device)
         if not transformed and not recording:
             plan.buffers[key] = buffers
     sends, receives = buffers
@@ -345,9 +419,9 @@ def _transfer(
                     )
                 else:
                     destination.copy_(field.index_select(0, ids).reshape(-1))
-            operations.append(dist.P2POp(dist.isend, sends[peer], peer))
+            operations.append(dist.P2POp(dist.isend, sends[peer], peer, plans[0].group))
         if peer in receives:
-            operations.append(dist.P2POp(dist.irecv, receives[peer], peer))
+            operations.append(dist.P2POp(dist.irecv, receives[peer], peer, plans[0].group))
     if operations:
         requests = dist.batch_isend_irecv(operations)
         for request in requests:

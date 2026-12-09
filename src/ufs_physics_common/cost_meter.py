@@ -19,7 +19,7 @@ Hooks (each existing single entry point, nothing wrapped call site by call site)
   replay the regions are not timed (a CUDA capture must not record timing events; the CPU emulator follows the
   same rule): the replay is timed as a whole.
 
-Execution clocks: ``time.perf_counter`` at region boundaries (host), and on CUDA also a pair of timing events per
+Execution clocks: ``time.perf_counter`` at region boundaries (host), and on CUDA and XPU also a pair of timing events per
 region recorded on the current stream (device). Events are read once in ``report()`` (one synchronize at the end
 of the run), so the meter adds no host synchronization inside a step. A region's self time is its time minus its
 timed children; shares are self time over the step time.
@@ -69,6 +69,7 @@ from pathlib import Path
 from typing import Any
 
 import torch
+from mpas_pytorch import devices
 
 METER: "Meter | None" = None
 _NULL = contextlib.nullcontext()
@@ -130,7 +131,7 @@ class Meter:
 
     def __init__(self, device=None, *, dycore_regions: bool = True):
         self.device = torch.device(device) if device is not None else torch.device("cpu")
-        self.cuda = self.device.type == "cuda"
+        self.cuda = devices.is_accelerator(self.device)  # device timing events (CUDA, XPU)
         self.regions: list[list] = []  # [name, parent, step ordinal, host start, host end, event start, event end]
         self.stack: list[int] = []
         self.steps: list[dict] = []
@@ -155,11 +156,7 @@ class Meter:
 
     # ------------------------------------------------------------------ execution regions
     def _clock(self):
-        if self.cuda:
-            event = torch.cuda.Event(enable_timing=True)
-            event.record()
-            return event
-        return None
+        return devices.timing_event(self.device) if self.cuda else None
 
     def enter(self, name: str) -> bool:
         """Open a region; False (nothing opened) inside a replay. Pair a True with ``exit()``."""
@@ -402,11 +399,11 @@ class Meter:
         return start.elapsed_time(end) / 1e3 if self.cuda and start is not None and end is not None else host
 
     def report(self) -> dict[str, Any]:
-        """The measurements so far (one device synchronize on CUDA, here, after the run)."""
+        """The measurements so far (one device synchronize on CUDA and XPU, here, after the run)."""
         if self._dirty:
             self._sweep(None)
         if self.cuda:
-            torch.cuda.synchronize(self.device)
+            devices.synchronize(self.device)
         n = len(self.regions)
         host = [r[4] - r[3] for r in self.regions]
         total = [self._seconds(r[5], r[6], host[i]) for i, r in enumerate(self.regions)]
@@ -516,7 +513,7 @@ class Meter:
         # Torch's process timers omit coordinate descent; this meter times it during its own lifetime.
         process_split["phases"]["coordinate_descent"] = sum(r["coordinate_descent_s"] for r in runtime)
         return {"device": str(self.device), "torch": torch.__version__,
-                "clock": ("CUDA events (device) and perf_counter (host)" if self.cuda else
+                "clock": (f"{self.device.type.upper()} events (device) and perf_counter (host)" if self.cuda else
                           "perf_counter (host dispatch only; not GPU execution)" if self.device.type == "mps" else
                           "perf_counter (host)"),
                 "dycore_regions": bool(getattr(self, "dycore_sink", False)),

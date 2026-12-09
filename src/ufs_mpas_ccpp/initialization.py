@@ -13,6 +13,12 @@ import torch
 from mpas_pytorch import _torch_compat as torch_compat
 from gfs_surface_layer_torch.cases import SurfaceCaseConfig
 from mpas_pytorch.constants import UFS_CONSTANTS
+from mpas_pytorch.state import (
+    _require_tensor_predicate,
+    mark_complete_step_boundary,
+    require_boundary_continuation_identity,
+    timestep_boundary_predicate,
+)
 from rrtmgp_radiation_torch.radiation_group import RadiationConfig
 from rrtmgp_radiation_torch.setup import _solar_state
 from sa_sas_deep_convection_torch import constants as convection_constants
@@ -123,6 +129,9 @@ def prepare_surface_controls(
     }.items()}
     noah_options.update(idveg=value("iopt_dveg", 4), delt=timestep,
         cpllnd=common["cpllnd"], cpllnd2atm=common["cpllnd2atm"], thsfc_loc=surface_layer.thsfc_loc)
+    from noahmp_land_surface_torch.land_body import check_noahmp_options
+
+    check_noahmp_options(noah_options)
     return SurfaceSchemeControls(composites, surface_layer, nsst, post, noah_options)
 
 
@@ -264,7 +273,8 @@ def prepare_physics_controls(physics_namelist: Mapping[str, Any], *,
         "do_canopy": False, "cplaqm": False, "sfc_rlm": 0, "tc_pbl": 0, "use_lpt": 0,
         "ldiag3d": False, "tend_opt_pbl": 2, "cplflx": False, "cplcat": False, "lsidea": False,
     }.items()}
-    pbl.update(cplchm=surface.post.cplchm, lssav=True, gen_tend=False, source_default_real_bytes=8,
+    pbl.update(cplchm=surface.post.cplchm, frac_grid=surface.composites.frac_grid,
+        lssav=True, gen_tend=False, source_default_real_bytes=8,
         index_of_temperature=10, index_of_x_wind=11, index_of_y_wind=12, index_of_process_pbl=1)
     return PhysicsSchemeControls(surface, prefix, pbl,
         radius.new_tensor(dt_physics), radius.new_tensor(dt_dycore), 1)
@@ -287,7 +297,7 @@ class ConvectionSchemeControls:
 
 
 def prepare_convection_controls(physics_namelist: Mapping[str, Any], *,
-    dt_physics: float, dt_dycore: float, ncol: int, device: torch.device | str,
+    dt_physics: float, dt_dycore: float, ncol: int, nlev: int, device: torch.device | str,
     frozen_unassigned_indices: Mapping[str, int], step_index: int = 1) -> ConvectionSchemeControls:
     """Selected nonrestart SAMF core/post setup without captured containers.
 
@@ -301,8 +311,8 @@ def prepare_convection_controls(physics_namelist: Mapping[str, Any], *,
     for timestep in (dt_physics,dt_dycore):
         if type(timestep) not in (int,float) or not math.isfinite(timestep) or timestep <= 0:
             raise ValueError("convection setup requires positive static timesteps")
-    if type(ncol) is not int or ncol < 1 or type(step_index) is not int or step_index < 1:
-        raise ValueError("convection setup requires positive static ncol/step_index")
+    if any(type(v) is not int or v < 1 for v in (ncol, nlev, step_index)):
+        raise ValueError("convection setup requires positive static ncol/nlev/step_index")
     def value(name,default):
         return _static_namelist_value(physics_namelist,name,default)
     flags = {n:value(n,False) for n in (
@@ -351,7 +361,7 @@ def prepare_convection_controls(physics_namelist: Mapping[str, Any], *,
         **{n:layout.index(n) for n in INDEX_NAMES if n not in ("ntccn","ntccna")},
         **frozen_unassigned_indices,
         **{"imp_physics_"+n:code for n,code in IMP_PHYSICS_CODES.items()}},
-        im=ncol,km=55,levs=55,kdt=step_index,first_time_step=(step_index==1),restart=False,
+        im=ncol,km=nlev,levs=nlev,kdt=step_index,first_time_step=(step_index==1),restart=False,
         imp_physics=88,mp_phys=88,mp_phys_mg=IMP_PHYSICS_CODES["mg"],
         ntrac=layout.ntrac,nn=layout.nn,ntr=layout.ntr,ntk=layout.ntk,itc=layout.itc,
         ntc=0,ntchm=0,nsamftrac=layout.ntr,tracers_total=layout.tracers_total,
@@ -384,7 +394,7 @@ class MicrophysicsSchemeControls:
 
 
 def prepare_microphysics_controls(physics_namelist: Mapping[str, Any], *,
-    dt_physics: float, dt_dycore: float, ncol: int, device: torch.device | str,
+    dt_physics: float, dt_dycore: float, ncol: int, nlev: int, device: torch.device | str,
     frozen_unassigned_indices: Mapping[str, int], tempo_initialized: bool,
     step_index: int = 1) -> MicrophysicsSchemeControls:
     """Selected ozone/SAMF/cloud/TEMPO/post controls (tables and state are initialized elsewhere).
@@ -405,7 +415,7 @@ def prepare_microphysics_controls(physics_namelist: Mapping[str, Any], *,
     if not tempo_initialized:
         raise ValueError("complete TEMPO preparation before microphysics setup")
     convection = prepare_convection_controls(physics_namelist,
-        dt_physics=dt_physics,dt_dycore=dt_dycore,ncol=ncol,device=device,step_index=step_index,
+        dt_physics=dt_physics,dt_dycore=dt_dycore,ncol=ncol,nlev=nlev,device=device,step_index=step_index,
         frozen_unassigned_indices={n:frozen_unassigned_indices[n] for n in unset[:-1]})
     c = convection.control
     def value(name,default):
@@ -444,7 +454,7 @@ def prepare_microphysics_controls(physics_namelist: Mapping[str, Any], *,
     imp = {"imp_physics_"+n:code for n,code in IMP_PHYSICS_CODES.items()}
     indices = {n:c[n] for n in ("ntcw","ntiw","ntrw","ntsw","ntgl","ntrnc",
         "ntsnc","ntgnc","ntlnc","ntinc","ntoz","ntke","ntqv")}
-    common = dict(im=ncol,levs=55,imp_physics=88,ntrac=10,**imp,**indices,
+    common = dict(im=ncol,levs=nlev,imp_physics=88,ntrac=10,**imp,**indices,
         ldiag3d=c["ldiag3d"],qdiag3d=c["qdiag3d"])
     mode = value("tend_opt_photochem",1)
     if mode not in (1,2,3,4):
@@ -476,7 +486,7 @@ def prepare_microphysics_controls(physics_namelist: Mapping[str, Any], *,
     if post["tend_opt_mp"] not in (1,2,3,4):
         raise ValueError("invalid microphysics tendency mode")
     rows = (10,11,12)+tuple(range(101,111)) if c["qdiag3d"] else (10,11,12)
-    tail = {**common,**flags,"km":55,"ncol":ncol,"nlev":55,"kdt":step_index,
+    tail = {**common,**flags,"km":nlev,"ncol":ncol,"nlev":nlev,"kdt":step_index,
         "reset":(step_index-1)%hourly_steps==0,"num_diag_buckets":1,
         "delt":dt_physics,"dtp":dt_physics,"con_g":convection_constants.GRAV,"con_rd":convection_constants.RD,
         "do_ca":False,"ntracp100":110,"nprocess":18,"nprocess_summed":15,
@@ -641,6 +651,14 @@ class GWDSchemeControls:
     alpha_fd: torch.Tensor
 
 
+def validate_gwd_suite(suite: str, physics_namelist: Mapping[str, Any]) -> None:
+    """Reject known suite/selector pairs that call different gravity-wave solvers."""
+    v1_suites = {"MPAS_GFS_v17_target": True, "MPAS_GFS_v17_tempo_rrtmgp": False}
+    selected = _static_namelist_value(physics_namelist, "do_ugwp_v1", False)
+    if suite in v1_suites and selected != v1_suites[suite]:
+        raise ValueError(f"{suite} GWD scheme differs from do_ugwp_v1; select a matching suite and physics profile")
+
+
 def prepare_gwd_controls(physics_namelist: Mapping[str, Any],
     ugwp_namelist: Mapping[str, Any], *, geometry: ReferenceGeometry,
     input_dir=None) -> GWDSchemeControls:
@@ -673,7 +691,7 @@ def prepare_gwd_controls(physics_namelist: Mapping[str, Any],
     for name, default, selected in (
         ("knob_ugwp_solver",1,2), ("knob_ugwp_doaxyz",1,1), ("knob_ugwp_doheat",1,1),
         ("knob_ugwp_dokdis",0,1), ("knob_ugwp_ndx4lh",2,1),
-        ("knob_ugwp_version",0,0), ("launch_level",55,54),
+        ("knob_ugwp_version",0,0),
     ):
         if _static_namelist_value(ugwp_namelist,name,default) != selected:
             raise NotImplementedError(f"UGWP initialization requires selected {name}={selected}")
@@ -692,15 +710,20 @@ def prepare_gwd_controls(physics_namelist: Mapping[str, Any],
             raise NotImplementedError(f"UGWP initialization requires selected {name}")
     resolution = geometry.lonr
     if (not isinstance(resolution,torch.Tensor) or resolution.shape != () or resolution.dtype not in (torch.int32,torch.int64)
-        or geometry.ak.shape != (56,) or geometry.ak.dtype != torch.float64
+        or geometry.ak.ndim != 1 or geometry.ak.dtype != torch.float64
         or resolution.device != geometry.ak.device):
-        raise ValueError("GWD setup requires device-local 55-level reference geometry")
+        raise ValueError("GWD setup requires device-local reference geometry")
+    # UGWP v0 launches at this level index (cires_ugwp_module: ilaunch = launch_level; source default 55).
+    # The run folder sets it for the grid's heights, as for the Fortran model.
+    launch_level = _static_namelist_value(ugwp_namelist, "launch_level", 55)
+    if not 2 <= launch_level < geometry.ak.numel() - 1:
+        raise ValueError("UGWP launch_level must be a level index in 2..levs-1")
     torch_compat.assert_async(resolution > 0, "nonpositive GWD reference resolution")
     coefficients = physics_namelist.get("cdmbgwd",(2.,.25,1.,1.))
     if type(coefficients) not in (list,tuple) or len(coefficients) != 4:
         raise TypeError("physics namelist cdmbgwd requires four static values")
     coefficients = tuple(_static_namelist_value({"cdmbgwd":v},"cdmbgwd",1.) for v in coefficients)
-    control = {**flags, "lonr":resolution, "ntrac":10, "ntke":9,
+    control = {**flags, "lonr":resolution, "ntrac":10, "ntke":9, "launch_level":launch_level,
         "spp_gwd":0, "tend_opt_gwd":value("tend_opt_gwd",3), "lssav":True,
         "flag_for_gwd_generic_tend":True, "index_of_temperature":10,
         "index_of_x_wind":11, "index_of_y_wind":12,
@@ -738,9 +761,10 @@ def _prepare_ugwpv1_gwd_controls(physics_namelist, ugwp_namelist, *, geometry, i
     resolution = geometry.lonr
     if (not isinstance(resolution, torch.Tensor) or resolution.shape != ()
             or resolution.dtype not in (torch.int32, torch.int64)
-            or geometry.ak.shape != (56,) or geometry.ak.dtype != torch.float64
-            or resolution.device != geometry.ak.device):
-        raise ValueError("UGWP v1 setup requires device-local 55-level reference geometry")
+            or geometry.ak.ndim != 1 or geometry.ak.numel() < 6 or geometry.ak.dtype != torch.float64
+            or geometry.bk.shape != geometry.ak.shape or geometry.bk.dtype != geometry.ak.dtype
+            or resolution.device != geometry.ak.device or geometry.bk.device != geometry.ak.device):
+        raise ValueError("UGWP v1 setup requires device-local reference geometry with at least five levels")
     if input_dir is None:
         raise ValueError("UGWP v1 setup requires the run folder holding ugwp_limb_tau.nc")
     coefficients = physics_namelist.get("cdmbgwd", (2., .25, 1., 1.))
@@ -749,7 +773,7 @@ def _prepare_ugwpv1_gwd_controls(physics_namelist, ugwp_namelist, *, geometry, i
     coefficients = tuple(_static_namelist_value({"cdmbgwd": v}, "cdmbgwd", 1.) for v in coefficients)
     # One host read of the reference pressures: the source initializes from host scalars.
     ugwpv1 = prepare_ugwpv1(ugwp_namelist, ak=tuple(geometry.ak.tolist()), bk=tuple(geometry.bk.tolist()),
-                            levs=55, tau_file=Path(input_dir) / "ugwp_limb_tau.nc")
+                            levs=geometry.ak.numel()-1, tau_file=Path(input_dir) / "ugwp_limb_tau.nc")
     control = {**flags, "lonr": resolution, "ntrac": 10, "ntke": 9, "spp_gwd": 0,
         "tend_opt_gwd": value("tend_opt_gwd", 3), "lssav": True, "flag_for_gwd_generic_tend": True,
         "index_of_temperature": 10, "index_of_x_wind": 11, "index_of_y_wind": 12,
@@ -855,6 +879,10 @@ def initialize_bridge(
         raise ValueError("cold UFS bridge requires UFS physical constants")
     if surface_control.initialize_noahmp_liquid:
         raise ValueError("first cold bridge precedes Noah-MP soil table initialization")
+    boundary = timestep_boundary_predicate(state)
+    if boundary is not None:
+        require_boundary_continuation_identity(state, mesh=mesh, config=config, dt=config["config_dt"])
+        _require_tensor_predicate(boundary, "cold bridge requires an unedited initialized boundary")
     values = {**mesh, **state}
     nc, nz = surface_control.n_cells_solve, values["rho_zz"].shape[1]
     halo = config.get("_halo_exchanger")
@@ -939,6 +967,9 @@ def initialize_bridge(
         mpi_size=mpi_size,
         halo=halo,
     )
+    if boundary is not None:
+        # Cold projection recomputes diagnostics in the working precision, after input authentication.
+        mark_complete_step_boundary(values, mesh=mesh, config=config, dt=config["config_dt"])
     return BridgeInitialization(
         values,
         atmosphere,

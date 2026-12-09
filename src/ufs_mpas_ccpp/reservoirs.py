@@ -7,6 +7,7 @@ from typing import Mapping
 
 import torch
 from mpas_pytorch import _torch_compat as torch_compat
+from mpas_pytorch import devices
 from ufs_physics_common.ordered_sum import level_sum
 
 from .containers import NativeAtmosphere, static_tensor
@@ -16,7 +17,7 @@ from .precision import working_like
 
 SURFACE_INPUTS = (
     "slmsk", "smc", "weasd", "canopy", "canicexy", "canliqxy", "waxy",
-    "snicexy", "snliqxy", "wtxy", "raincprv", "rainncprv", "tprcp",
+    "snicexy", "snliqxy", "wtxy", "raincprv", "rainncprv", "tprcp", "precipheatprv",
 )
 DIAGNOSTIC_INPUTS = (
     "totprcp", "runoff", "dqsfc", "tecan", "tetran", "tedir", "sbsnoa", "dqsfci",
@@ -110,7 +111,7 @@ def physical_reservoirs(
         land_staged_previous_step_precipitation_kg=total(land * staged),
         current_step_convective_precipitation_kg=total(area * 1000. * surface.raincprv),
         current_step_diagnostic_precipitation_kg=total(area * 1000. * surface.tprcp))
-    if not rho.is_cuda:  # On CUDA the observer totals are off (NaN by design).
+    if not devices.is_accelerator(rho.device):  # On CUDA and XPU the observer totals are off (NaN by design).
         for name, value in out.items():
             torch_compat.assert_async(torch.isfinite(value).all(), f"nonfinite reservoir total {name}")
     return out

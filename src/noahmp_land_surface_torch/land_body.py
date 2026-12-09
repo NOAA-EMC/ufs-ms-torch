@@ -14,8 +14,9 @@ from typing import Any, Mapping
 
 import torch
 from mpas_pytorch import _torch_compat as torch_compat
+from mpas_pytorch import devices
 from ufs_physics_common.ordered_sum import level_prefix
-from ufs_physics_common.precision import working_power
+from ufs_physics_common.precision import wide_dtype, working_power
 from .thermo import static_tensor
 
 from .land_energy import (
@@ -36,7 +37,8 @@ from .land_energy import (
     _positive_soil_ice,
 )
 from .tables import NoahMpTableBundle
-from .snow_layers import combine_snow_layers
+from .snow_layers import combine_snow_layers, combo_temperature
+from ufs_physics_common.thermo import CP_ICE, CP_LIQUID, FUSION_HEAT, VAPORIZATION_HEAT, precipitation_temperature
 
 
 SMOOTH_TENSOR_OVERRIDE_KEY = "_smooth_tensor_overrides"
@@ -49,11 +51,13 @@ CON_EPSM1 = CON_EPS - 1.0
 CON_HFUS = 3.3358e5
 NOAHMP_CPAIR = 1004.64
 NOAHMP_TFRZ = 273.16
-NOAHMP_HVAP = 2.5104e06
-NOAHMP_HSUB = 2.8440e06
-NOAHMP_HFUS = 0.3336e06
-NOAHMP_CWAT = 4.188e06
-NOAHMP_CICE = 2.094e06
+NOAHMP_HVAP = VAPORIZATION_HEAT
+NOAHMP_HSUB = VAPORIZATION_HEAT + FUSION_HEAT
+NOAHMP_HFUS = FUSION_HEAT
+NOAHMP_CWAT = CP_LIQUID * 1000.
+NOAHMP_CICE = CP_ICE * 917.
+NOAHMP_SOIL_CICE = CP_ICE * 1000.
+NOAHMP_CBIOM = 4188000.
 NOAHMP_DENH2O = 1000.0
 NOAHMP_DENICE = 917.0
 NOAHMP_GRAV = 9.80616
@@ -162,6 +166,12 @@ class LandBodyState:
     snow_age: torch.Tensor | None = None
     snow_water_equiv_old: torch.Tensor | None = None
     aquifer_water: torch.Tensor | None = None
+    aquifer_temperature_offset: torch.Tensor | None = None
+    soil_liquid_roundoff: torch.Tensor | None = None
+    buried_biomass_capacity: torch.Tensor | None = None
+    buried_biomass_temperature: torch.Tensor | None = None
+    buried_biomass_layer: torch.Tensor | None = None
+    prescribed_biomass_heat: torch.Tensor | None = None
     depth_water_table: torch.Tensor | None = None
     saturated_water: torch.Tensor | None = None
     friction_velocity: torch.Tensor | None = None
@@ -222,8 +232,8 @@ class LandBodyHIJ:
     tail: Mapping[str, torch.Tensor]
 
 
-def _tensor(values: Any, *, device: torch.device, dtype: torch.dtype = torch.float64) -> torch.Tensor:
-    return torch.as_tensor(values, device=device, dtype=dtype)
+def _tensor(values: Any, *, device: torch.device, dtype: torch.dtype | None = None) -> torch.Tensor:
+    return torch.as_tensor(values, device=device, dtype=wide_dtype(device) if dtype is None else dtype)
 
 
 def _int_tensor(values: Any, *, device: torch.device) -> torch.Tensor:
@@ -237,8 +247,8 @@ def _column(case_data: Mapping[str, Any], name: str) -> list[Any]:
 def _device_matches(actual: torch.device, requested: torch.device) -> bool:
     if actual.type != requested.type:
         return False
-    if requested.type == "cuda" and requested.index is None:
-        return torch.cuda.is_available() and actual.index == torch.cuda.current_device()
+    if devices.is_accelerator(requested) and requested.index is None:
+        return devices.available(requested) and actual.index == devices.indexed(requested).index
     return actual.index == requested.index
 
 
@@ -248,14 +258,15 @@ def _to_device_dtype(value: torch.Tensor, *, device: torch.device, dtype: torch.
     return value.to(device=device, dtype=dtype)
 
 
-def _case_real(case_data: Mapping[str, Any]) -> torch.dtype:
-    """The working dtype of a case: its live temperature column's (the coupled state), else float64."""
+def _case_real(case_data: Mapping[str, Any], device: str | torch.device | None = None) -> torch.dtype:
+    """The working dtype of a case: its live temperature column's (the coupled state), else float64 (float32 on
+    MPS, which has no float64: ``ufs_physics_common.precision.wide_dtype`` of ``device``)."""
     for key in (SMOOTH_TENSOR_OVERRIDE_KEY, PREPARED_TENSOR_COLUMNS_KEY):
         group = case_data.get(key)
         value = group.get("t1") if isinstance(group, Mapping) else None
         if isinstance(value, torch.Tensor) and value.is_floating_point():
             return value.dtype
-    return torch.float64
+    return torch.float64 if device is None else wide_dtype(device)
 
 
 def _smooth_override_tensor(
@@ -291,7 +302,7 @@ def _prepared_column_tensor(
 
 
 def _column_tensor(case_data: Mapping[str, Any], name: str, *, device: torch.device) -> torch.Tensor:
-    real = _case_real(case_data)
+    real = _case_real(case_data, device)
     override = _smooth_override_tensor(case_data, name, device=device, dtype=real)
     if override is not None:
         return override
@@ -327,7 +338,7 @@ def _optional_column(case_data: Mapping[str, Any], name: str, default: torch.Ten
 
 
 def _matrix_tensor(case_data: Mapping[str, Any], name: str, *, device: torch.device) -> torch.Tensor:
-    real = _case_real(case_data)
+    real = _case_real(case_data, device)
     override = _smooth_override_tensor(case_data, name, device=device, dtype=real)
     if override is not None:
         return override
@@ -503,9 +514,9 @@ def _ground_precip_after_interception(
             ),
         )
     elif opt_snf == 2:
-        fpice = torch.where(t1_all >= NOAHMP_TFRZ + 2.2, 0.0, 1.0)
+        fpice = torch.where(t1_all >= NOAHMP_TFRZ + 2.2, 0.0, torch.ones_like(t1_all))
     elif opt_snf == 3:
-        fpice = torch.where(t1_all >= NOAHMP_TFRZ, 0.0, 1.0)
+        fpice = torch.where(t1_all >= NOAHMP_TFRZ, 0.0, torch.ones_like(t1_all))
     else:
         fpice = 0.0
 
@@ -514,8 +525,9 @@ def _ground_precip_after_interception(
     if opt_snf in {4, 5}:
         prcp_frozen = prcpsnow + prcpgrpl + prcphail
         frozen_input = (prcpnonc > 0.0) & (prcp_frozen > 0.0)
-        safe_nonc = torch.where(frozen_input, prcpnonc, 1.0)
-        fpice = torch.where(frozen_input, torch.clamp(prcp_frozen / safe_nonc, min=0.0, max=1.0), 0.0)
+        # The supplied solid mass excludes convective liquid, but fpice multiplies total precipitation.
+        safe_total = torch.where(frozen_input, prcp, 1.0)
+        fpice = torch.where(frozen_input, torch.clamp(prcp_frozen / safe_total, min=0.0, max=1.0), 0.0)
 
     rain = prcp * (1.0 - fpice)
     snow = prcp * fpice
@@ -526,7 +538,17 @@ def _ground_precip_after_interception(
     bdfall = select(bdfall)
     canopy_liquid = select(canopy_liquid_initial)
     canopy_ice = select(canopy_ice_initial)
-    temperature_forcing = select(t1_all)
+    if _has_column(case_data, "precipitation_heat_flux"):
+        if opt_snf not in {4, 5}:
+            raise ValueError("explicit precipitation enthalpy requires supplied liquid/ice phases")
+        heat_flux = _column_tensor(case_data, "precipitation_heat_flux", device=device)
+        precipitation_t = precipitation_temperature(heat_flux, prcp*(1.-fpice), prcp*fpice)
+        torch_compat.assert_async((torch.isfinite(heat_flux) & torch.isfinite(precipitation_t)
+            & (precipitation_t > 0.) & ((prcp > 0.) | (heat_flux == 0.))).all(),
+            "invalid paired precipitation mass/enthalpy")
+        temperature_forcing = select(precipitation_t)
+    else:
+        temperature_forcing = select(t1_all)
     temperature_leaf = select(_optional_column(
         case_data, "tvxy", _column_tensor(case_data, "tskin", device=device), device=device
     ))
@@ -568,7 +590,7 @@ def _ground_precip_after_interception(
     fwet_limited = torch.clamp(fwet, min=0.0, max=1.0)
     fwet = torch.where(
         fwet_limited > 0.0,
-        working_power(torch.clamp(fwet_limited, min=1.0e-30), 0.667),
+        working_power(torch.where(fwet_limited > 0.0, fwet_limited, 1.0), 0.667),
         0.0,
     )
     qsnow_ground = qdrips + qthros
@@ -584,19 +606,18 @@ def _ground_precip_after_interception(
     pah_ac = fveg * rain * (NOAHMP_CWAT / 1000.0) * (temperature_forcing - temperature_leaf)
     pah_cg = qdripr * (NOAHMP_CWAT / 1000.0) * (temperature_leaf - temperature_ground)
     pah_ag = qthror * (NOAHMP_CWAT / 1000.0) * (temperature_forcing - temperature_ground)
-    pah_ac = pah_ac + fveg * snow * (NOAHMP_CICE / 1000.0) * (temperature_forcing - temperature_leaf)
-    pah_cg = pah_cg + qdrips * (NOAHMP_CICE / 1000.0) * (temperature_leaf - temperature_ground)
-    pah_ag = pah_ag + qthros * (NOAHMP_CICE / 1000.0) * (temperature_forcing - temperature_ground)
+    pah_ac = pah_ac + fveg * snow * (NOAHMP_CICE / NOAHMP_DENICE) * (temperature_forcing - temperature_leaf)
+    pah_cg = pah_cg + qdrips * (NOAHMP_CICE / NOAHMP_DENICE) * (temperature_leaf - temperature_ground)
+    pah_ag = pah_ag + qthros * (NOAHMP_CICE / NOAHMP_DENICE) * (temperature_forcing - temperature_ground)
     fractional = (fveg > 0.0) & (fveg < 1.0)
     canopy_denominator = torch.where(fractional, fveg, 1.0)
     bare_denominator = torch.where(fractional, 1.0 - fveg, 1.0)
-    pahv = torch.where(fveg <= 0.0, 0.0, pah_ac - pah_cg)
+    # Drip cools from leaf to ground only in the receiving ground flux.
+    pahv = torch.where(fveg <= 0.0, 0.0, pah_ac)
     pahg = torch.where(fveg <= 0.0, 0.0, pah_cg / canopy_denominator)
     pahb = torch.where(fveg <= 0.0, pah_cg + pah_ag,
                        torch.where(fveg >= 1.0, 0.0, pah_ag / bare_denominator))
-    return (*water, torch.clamp(pahv, min=-20.0, max=20.0),
-            torch.clamp(pahg, min=-20.0, max=20.0),
-            torch.clamp(pahb, min=-20.0, max=20.0))
+    return (*water, pahv, pahg, pahb)
 
 
 def _require_real(name: str, value: torch.Tensor) -> None:
@@ -604,18 +625,26 @@ def _require_real(name: str, value: torch.Tensor) -> None:
         raise ValueError(f"{name} must be torch.float64 or torch.float32; got {value.dtype}")
 
 
-def _validate_state(opts: Mapping[str, Any], tables: NoahMpTableBundle, state: LandBodyState) -> None:
+def check_noahmp_options(opts: Mapping[str, Any]) -> None:
+    """Refuse a Noah-MP option set outside ``LAND_BODY_SUPPORTED_OPTIONS``: each option must be given (a missing one
+    is refused, never replaced by the supported value) and equal its entry; ``iopt_sfc`` is 3 or 4. Setup
+    (``ufs_mpas_ccpp.initialization.prepare_surface_controls``) calls it, so an unsupported option stops before the
+    first step."""
+    missing = sorted(name for name in LAND_BODY_SUPPORTED_OPTIONS if name not in opts)
+    if missing:
+        raise KeyError(f"Noah-MP options {missing} are not given; the port supports only {LAND_BODY_SUPPORTED_OPTIONS}")
     bad = {
-        name: opts.get(name)
+        name: opts[name]
         for name, expected in LAND_BODY_SUPPORTED_OPTIONS.items()
-        if int(opts.get(name, expected)) != expected
-        and not (
-            name == "iopt_sfc"
-            and int(opts.get(name, expected)) == 4
-        )
+        if int(opts[name]) not in ((3, 4) if name == "iopt_sfc" else (expected,))
     }
     if bad:
-        raise NotImplementedError(f"Noah-MP land physics supports only the options {LAND_BODY_SUPPORTED_OPTIONS} (iopt_sfc also 4); got {bad}")
+        raise NotImplementedError(f"Noah-MP land physics supports only the options {LAND_BODY_SUPPORTED_OPTIONS} "
+                                  f"(iopt_sfc 3 or 4); got {bad}")
+
+
+def _validate_state(opts: Mapping[str, Any], tables: NoahMpTableBundle, state: LandBodyState) -> None:
+    check_noahmp_options(opts)
     if int(opts.get("opt_crop", 0)) != 0:
         raise NotImplementedError("Noah-MP crop carbon branches (opt_crop != 0) are not supported.")
     if bool(opts.get("cpllnd", False)) or bool(opts.get("cpllnd2atm", False)):
@@ -691,7 +720,7 @@ def state_from_case_after_g(
     ``dtype`` defaults to the case's working dtype (``_case_real``): float64, or float32 when the
     coupled state is float32.
     """
-    dtype = _case_real(case_data) if dtype is None else dtype
+    dtype = _case_real(case_data, device) if dtype is None else dtype
     if dtype not in (torch.float32, torch.float64):
         raise ValueError("Noah-MP runs in float64 or float32.")
     dev = torch.device("cpu") if device is None else torch.device(device)
@@ -847,12 +876,25 @@ def state_from_case_after_g(
                      for name in ("czil", "rsurf") if name in scales}
     return LandBodyState(
         **vector_scales,
+        **({
+            "buried_biomass_capacity": _select_active_columns(
+                _matrix_tensor(case_data, "canopy_heat_capacityxy", device=dev)[:, 1], indices,
+                indices_cover_all=active_land_indices_cover_all),
+            "buried_biomass_temperature": _select_active_columns(
+                _column_tensor(case_data, "tburxy", device=dev), indices,
+                indices_cover_all=active_land_indices_cover_all),
+            "buried_biomass_layer": _select_active_columns(case_data["_canopy_buried_layer"], indices,
+                indices_cover_all=active_land_indices_cover_all),
+            "prescribed_biomass_heat": _select_active_columns(case_data["_canopy_calendar_heat"], indices,
+                indices_cover_all=active_land_indices_cover_all),
+        } if "_canopy_buried_layer" in case_data else {}),
         **{field: _select_active_columns(_column_tensor(case_data, arg, device=dev), indices, indices_cover_all=active_land_indices_cover_all)
            for field, arg in {"prslki": "prslki", "prslk1": "prslk1", "prsik1": "prsik1",
                               "temperature_leaf": "tvxy", "temperature_ground": "tgxy",
                               "temperature_canopy_air": "tahxy", "vapor_pres_canopy_air": "eahxy",
                               "snow_age": "taussxy", "snow_water_equiv_old": "sneqvoxy",
-                              "aquifer_water": "waxy", "depth_water_table": "zwtxy", "saturated_water": "wtxy",
+                              "aquifer_water": "waxy", "aquifer_temperature_offset": "taqxy",
+                              "depth_water_table": "zwtxy", "saturated_water": "wtxy",
                               "friction_velocity": "ustar1"}.items()
            if _has_column(case_data, arg)},
         column_indices=indices,
@@ -889,6 +931,8 @@ def state_from_case_after_g(
         snow_ice_frac_old=snow_ice_frac_old,
         soil_moisture_vol=_select_active_columns(_matrix_tensor(case_data, "smc", device=dev), indices, indices_cover_all=active_land_indices_cover_all),
         soil_liquid_vol=_select_active_columns(_matrix_tensor(case_data, "slc", device=dev), indices, indices_cover_all=active_land_indices_cover_all),
+        soil_liquid_roundoff=(_select_active_columns(_matrix_tensor(case_data, "slc_roundoffxy", device=dev),
+            indices, indices_cover_all=active_land_indices_cover_all) if _has_column(case_data, "slc_roundoffxy") else None),
         tair=_g_boundary_active(g_outputs, "thair", indices, indices_cover_all=active_land_indices_cover_all),
         qair=_g_boundary_active(g_outputs, "qair", indices, indices_cover_all=active_land_indices_cover_all),
         eair=_g_boundary_active(g_outputs, "eair", indices, indices_cover_all=active_land_indices_cover_all),
@@ -1156,11 +1200,32 @@ def _canwater(
     frozen_canopy: torch.Tensor,
     dt: torch.Tensor,
     temperature_leaf: torch.Tensor,
+    root_sensible_heat: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     veg_idx = (state.vegtype if state.vegtype.dtype == torch.int64 else state.vegtype.to(torch.int64)) - 1
     ch2op = state.ch2op_by_column if state.ch2op_by_column is not None else energy_tables.ch2op[veg_idx]
+    cbiom = state.cbiom_by_column if state.cbiom_by_column is not None else energy_tables.cbiom[veg_idx]
     maxliq = ch2op * (state.elai + state.esai)
-    return _canwater_flat_impl(canopy_liquid_initial=state.canopy_liquid_initial, canopy_ice_initial=state.canopy_ice_initial, bdfall=state.bdfall, tskin=temperature_leaf, elai=state.elai, esai=state.esai, maxliq=maxliq, fcev=fcev, fctr=fctr, frozen_canopy=frozen_canopy, dt=dt)
+    return _canwater_flat_impl(canopy_liquid_initial=state.canopy_liquid_initial, canopy_ice_initial=state.canopy_ice_initial, bdfall=state.bdfall, tskin=temperature_leaf, elai=state.elai, esai=state.esai, maxliq=maxliq, fcev=fcev, fctr=fctr, frozen_canopy=frozen_canopy, dt=dt, fveg=state.fveg, cbiom=cbiom, root_sensible_heat=root_sensible_heat)
+
+
+def _canopy_transpiration(fctr: torch.Tensor, frozen_canopy: torch.Tensor) -> torch.Tensor:
+    return torch.where(frozen_canopy, torch.clamp(fctr / NOAHMP_HSUB, min=0.),
+        torch.clamp(fctr / NOAHMP_HVAP, min=0.))
+
+
+def _canopy_vapor_heat_flux(fcev, fctr, ecan, etran, frozen_canopy, temperature_leaf):
+    """Heat exported with canopy vapour, including its condensed donor energy.
+
+    Root-to-leaf sensible transport is already paid by the finite canopy store.
+    Transpiration therefore exports liquid at the pre-water leaf temperature.
+    Intercepted water uses the phase frozen at energy entry, including signed dew.
+    """
+    offset = temperature_leaf - NOAHMP_TFRZ
+    liquid = (NOAHMP_CWAT / NOAHMP_DENH2O) * offset
+    intercepted = torch.where(frozen_canopy,
+        (NOAHMP_CICE / NOAHMP_DENICE) * offset - NOAHMP_HFUS, liquid)
+    return ((fcev + fctr) + intercepted * ecan) + liquid * etran
 
 
 def _canwater_flat_impl(
@@ -1176,26 +1241,25 @@ def _canwater_flat_impl(
     fctr: torch.Tensor,
     frozen_canopy: torch.Tensor,
     dt: torch.Tensor,
+    fveg: torch.Tensor,
+    cbiom: torch.Tensor,
+    root_sensible_heat: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     canliq = torch.clamp(canopy_liquid_initial, min=0.0)
     canice = torch.clamp(canopy_ice_initial, min=0.0)
-    etran_unfrozen = torch.clamp(fctr / NOAHMP_HVAP, min=0.0)
     qevac_unfrozen = torch.clamp(fcev / NOAHMP_HVAP, min=0.0)
     qdewc_unfrozen = torch.abs(torch.clamp(fcev / NOAHMP_HVAP, max=0.0))
-    etran_frozen = torch.clamp(fctr / NOAHMP_HSUB, min=0.0)
     qsubc_frozen = torch.clamp(fcev / NOAHMP_HSUB, min=0.0)
     qfroc_frozen = torch.abs(torch.clamp(fcev / NOAHMP_HSUB, max=0.0))
-    etran = torch.where(frozen_canopy, etran_frozen, etran_unfrozen)
+    etran = _canopy_transpiration(fctr, frozen_canopy)
     qevac = torch.where(frozen_canopy, 0.0, qevac_unfrozen)
     qdewc = torch.where(frozen_canopy, 0.0, qdewc_unfrozen)
     qsubc = torch.where(frozen_canopy, qsubc_frozen, 0.0)
     qfroc = torch.where(frozen_canopy, qfroc_frozen, 0.0)
     qevac = torch.minimum(canliq / dt, qevac)
     canliq = torch.clamp(canliq + (qdewc - qevac) * dt, min=0.0)
-    canliq = torch.where(canliq <= 1.0e-6, 0.0, canliq)
     qsubc = torch.minimum(canice / dt, qsubc)
     canice = torch.clamp(canice + (qfroc - qsubc) * dt, min=0.0)
-    canice = torch.where(canice <= 1.0e-6, 0.0, canice)
     maxsno = 6.6 * (0.27 + torch.div(46.0, bdfall)) * (elai + esai)
     fwet = torch.where(
         canice > 0.0,
@@ -1205,26 +1269,53 @@ def _canwater_flat_impl(
     fwet_limited = torch.clamp(fwet, min=0.0, max=1.0)
     fwet = torch.where(
         fwet_limited > 0.0,
-        working_power(torch.clamp(fwet_limited, min=1.0e-30), 0.667),
+        working_power(torch.where(fwet_limited > 0.0, fwet_limited, 1.0), 0.667),
         0.0,
     )
 
-    melts = (canice > 1.0e-6) & (tskin > NOAHMP_TFRZ)
-    qmeltc = torch.minimum(canice / dt, (tskin - NOAHMP_TFRZ) * NOAHMP_CICE * canice / NOAHMP_DENICE / (dt * NOAHMP_HFUS))
-    canice_melt = torch.clamp(canice - qmeltc * dt, min=0.0)
-    canliq_melt = torch.clamp(canliq + qmeltc * dt, min=0.0)
-    canice = torch.where(melts, canice_melt, canice)
-    canliq = torch.where(melts, canliq_melt, canliq)
+    # Intercepted water is grid-mean mass; biomass alone needs vegetation-area weighting.
+    biomass_capacity = fveg * cbiom * torch.clamp(elai + esai, max=6.0) * NOAHMP_CBIOM
+    capacity = biomass_capacity + canliq * NOAHMP_CWAT / NOAHMP_DENH2O + canice * NOAHMP_CICE / NOAHMP_DENICE
+    sensible_heat = capacity * (tskin - NOAHMP_TFRZ)
+    melts = (canice > 1.0e-6) & (sensible_heat >= 0.)
     freezes = (canliq > 1.0e-6) & (tskin < NOAHMP_TFRZ)
-    qfrzc = torch.minimum(canliq / dt, (NOAHMP_TFRZ - tskin) * NOAHMP_CWAT * canliq / NOAHMP_DENH2O / (dt * NOAHMP_HFUS))
-    canliq_freeze = torch.clamp(canliq - qfrzc * dt, min=0.0)
-    canice_freeze = torch.clamp(canice + qfrzc * dt, min=0.0)
-    canliq = torch.where(freezes, canliq_freeze, canliq)
-    canice = torch.where(freezes, canice_freeze, canice)
+    receives_root_heat = torch.zeros_like(melts)
+    if root_sensible_heat is not None:
+        torch._assert_async(torch.all((capacity > 0.) | (root_sensible_heat == 0.)),
+            "root heat requires finite canopy storage")
+        sensible_heat = sensible_heat + root_sensible_heat
+        # Mixed ice/liquid has a finite phase response on both sides of zero heat.
+        melts = (canice > 1.0e-6) & (sensible_heat >= 0.)
+        freezes = (canliq > 1.0e-6) & (sensible_heat < 0.)
+        receives_root_heat = root_sensible_heat != 0.
+    melt_mass = torch.where(melts, torch.minimum(canice, sensible_heat / NOAHMP_HFUS), 0.0)
+    freeze_mass = torch.where(freezes, torch.minimum(canliq, -sensible_heat / NOAHMP_HFUS), 0.0)
+    phase_mass = melt_mass - freeze_mass
+    canice = torch.clamp(canice - phase_mass, min=0.0)
+    canliq = torch.clamp(canliq + phase_mass, min=0.0)
+    remaining_heat = sensible_heat - NOAHMP_HFUS * phase_mass
+    final_capacity = biomass_capacity + canliq * NOAHMP_CWAT / NOAHMP_DENH2O + canice * NOAHMP_CICE / NOAHMP_DENICE
+    safe_capacity = torch.where(final_capacity > 0.0, final_capacity, 1.0)
     cmc = canliq + canice
     ecan = qevac + qsubc - qdewc - qfroc
-    tskin = torch.where(melts | freezes, fwet * NOAHMP_TFRZ + (1.0 - fwet) * tskin, tskin)
+    sensible_temperature = tskin
+    if root_sensible_heat is not None:
+        sensible_temperature = tskin + root_sensible_heat / safe_capacity
+    tskin = torch.where(melts | freezes | receives_root_heat,
+        NOAHMP_TFRZ + remaining_heat / safe_capacity, sensible_temperature)
     return canliq, canice, cmc, ecan, etran, fwet, tskin
+
+
+def _active_snow_quotient(numerator: torch.Tensor | float, denominator: torch.Tensor,
+                          active: torch.Tensor) -> torch.Tensor:
+    """Preserve widened CPU/CUDA quotients; mask unused MPS operands before division."""
+    if denominator.device.type == "mps":
+        if not isinstance(numerator, torch.Tensor):
+            numerator = torch.full_like(denominator, numerator)
+        return torch.where(active, numerator, torch.zeros_like(numerator)) / torch.where(
+            active, denominator, torch.ones_like(denominator))
+    value = numerator.double() if isinstance(numerator, torch.Tensor) else numerator
+    return torch.div(value, denominator.double()).to(denominator.dtype)
 
 
 def _combo_snow_nodes(
@@ -1239,25 +1330,8 @@ def _combo_snow_nodes(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Vectorized Noah-MP ``combo`` enthalpy merge for two snow nodes."""
 
-    dzc = dz + dz2
-    wicec = wice + wice2
-    wliqc = wliq + wliq2
-    enthalpy1 = (NOAHMP_CICE * wice + NOAHMP_CWAT * wliq) * (temp - NOAHMP_TFRZ) + NOAHMP_HFUS * wliq
-    enthalpy2 = (NOAHMP_CICE * wice2 + NOAHMP_CWAT * wliq2) * (temp2 - NOAHMP_TFRZ) + NOAHMP_HFUS * wliq2
-    enthalpy = enthalpy1 + enthalpy2
-    heat_capacity = torch.maximum(
-        NOAHMP_CICE * wicec + NOAHMP_CWAT * wliqc,
-        enthalpy * 0.0 + 1.0e-30,
-    )
-    # Float64 quotients rounded once (no-op in float64): float32 (a/b)/b overflows at the 1e-30 floor.
-    temp_cold = NOAHMP_TFRZ + (enthalpy.double() / heat_capacity.double()).to(enthalpy.dtype)
-    temp_warm = NOAHMP_TFRZ + ((enthalpy - NOAHMP_HFUS * wliqc).double() / heat_capacity.double()).to(enthalpy.dtype)
-    tempc = torch.where(
-        enthalpy < 0.0,
-        temp_cold,
-        torch.where(enthalpy <= NOAHMP_HFUS * wliqc, NOAHMP_TFRZ, temp_warm),
-    )
-    return dzc, wliqc, wicec, tempc
+    return combo_temperature(dz=dz, wliq=wliq, wice=wice, temp=temp,
+        dz2=dz2, wliq2=wliq2, wice2=wice2, temp2=temp2)
 
 
 def _snow_slots_from_fortran_order(
@@ -1361,10 +1435,10 @@ def _divide_snow(
     trim_top = (msno > 1) & (dz0 > 0.05)
     drr = dz0 - 0.05
     # Float64 quotient rounded once (no-op in float64): float32 (a/b)/b overflows at the 1e-30 floor.
-    propor_rem = (drr.double() / torch.clamp(dz0, min=1.0e-30).double()).to(drr.dtype)
+    propor_rem = _active_snow_quotient(drr, torch.clamp(dz0, min=1.0e-30), trim_top)
     rem_ice = propor_rem * ice0
     rem_liq = propor_rem * liq0
-    propor_top = torch.div(0.05, torch.clamp(dz0, min=1.0e-30).double()).to(dz0.dtype)
+    propor_top = _active_snow_quotient(0.05, torch.clamp(dz0, min=1.0e-30), trim_top)
     top_ice = propor_top * ice0
     top_liq = propor_top * liq0
     merged_dz, merged_liq, merged_ice, merged_temp = _combo_snow_nodes(
@@ -1387,7 +1461,7 @@ def _divide_snow(
 
     split_second = (msno <= 2) & (msno > 1) & (dz1 > 0.20)
     # Float64 quotient rounded once (no-op in float64): float32 a/b**2 underflows at the 1e-30 floor in backward.
-    dtdz = ((temp0 - temp1).double() / torch.clamp((dz0 + dz1) * 0.5, min=1.0e-30).double()).to(temp0.dtype)
+    dtdz = _active_snow_quotient(temp0 - temp1, torch.clamp((dz0 + dz1) * 0.5, min=1.0e-30), split_second)
     dz2_half = dz1 * 0.5
     ice2_half = ice1 * 0.5
     liq2_half = liq1 * 0.5
@@ -1406,10 +1480,10 @@ def _divide_snow(
 
     trim_second = (msno > 2) & (dz1 > 0.20)
     drr2 = dz1 - 0.20
-    prop_rem2 = (drr2.double() / torch.clamp(dz1, min=1.0e-30).double()).to(drr2.dtype)
+    prop_rem2 = _active_snow_quotient(drr2, torch.clamp(dz1, min=1.0e-30), trim_second)
     rem_ice2 = prop_rem2 * ice1
     rem_liq2 = prop_rem2 * liq1
-    prop_keep2 = torch.div(0.20, torch.clamp(dz1, min=1.0e-30).double()).to(dz1.dtype)
+    prop_keep2 = _active_snow_quotient(0.20, torch.clamp(dz1, min=1.0e-30), trim_second)
     keep_ice2 = prop_keep2 * ice1
     keep_liq2 = prop_keep2 * liq1
     merged_dz3, merged_liq3, merged_ice3, merged_temp3 = _combo_snow_nodes(
@@ -1439,6 +1513,65 @@ def _divide_snow(
     return (isnow_out,) + _write_snow_slots_to_fortran_order(isnow_out, dz, ice, liq, temp, dzsnso, snice, snliq, stc)
 
 
+def _snow_node_phase_heat(
+    ice: torch.Tensor,
+    liquid: torch.Tensor,
+    temperature: torch.Tensor,
+    supplied_heat: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Resolve finite snow-node sensible heat and fusion after a mass transfer."""
+    capacity = ice * (NOAHMP_CICE / NOAHMP_DENICE) + liquid * (NOAHMP_CWAT / NOAHMP_DENH2O)
+    sensible = capacity * (temperature - NOAHMP_TFRZ) + supplied_heat
+    phase_mass = torch.minimum(torch.maximum(sensible / NOAHMP_HFUS, -liquid), ice)
+    ice = ice - phase_mass
+    liquid = liquid + phase_mass
+    remaining_heat = sensible - NOAHMP_HFUS * phase_mass
+    capacity = ice * (NOAHMP_CICE / NOAHMP_DENICE) + liquid * (NOAHMP_CWAT / NOAHMP_DENH2O)
+    temperature = NOAHMP_TFRZ + remaining_heat / torch.where(capacity > 0., capacity, 1.)
+    return ice, liquid, temperature
+
+
+def _thin_snow_phase_heat(
+    soil_capacity: torch.Tensor,
+    ice: torch.Tensor,
+    temperature: torch.Tensor,
+    supplied_heat: torch.Tensor,
+    liquid: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Thin snow shares the top-soil node; remaining liquid leaves at that temperature."""
+    ci = NOAHMP_CICE / NOAHMP_DENICE
+    cw = NOAHMP_CWAT / NOAHMP_DENH2O
+    liquid = torch.zeros_like(ice) if liquid is None else liquid
+    sensible = (soil_capacity + ci * ice + cw * liquid) * (temperature - NOAHMP_TFRZ) + supplied_heat
+    phase_mass = torch.minimum(torch.maximum(sensible / NOAHMP_HFUS, -liquid), ice)
+    remaining_ice = ice - phase_mass
+    liquid = liquid + phase_mass
+    capacity = soil_capacity + ci * remaining_ice + cw * liquid
+    final = NOAHMP_TFRZ + (sensible - NOAHMP_HFUS * phase_mass) / capacity
+    return remaining_ice, liquid, final
+
+
+def _combine_land_snow_heat(*, soil_heat_capacity: torch.Tensor, **kwargs):
+    """Transfer collapsed snow's known heat to the shared soil node and exported water."""
+    original_levels = kwargs["snow_levels"]
+    active = torch.arange(3, device=original_levels.device)[None, :] >= (original_levels + 3)[:, None]
+    sensible = ((NOAHMP_CICE / NOAHMP_DENICE) * kwargs["snice"]
+        + (NOAHMP_CWAT / NOAHMP_DENH2O) * kwargs["snliq"]) * (kwargs["stc"][:, :3] - NOAHMP_TFRZ)
+    snow_heat = torch.zeros_like(soil_heat_capacity)
+    for layer in range(3):
+        snow_heat = snow_heat + torch.where(active[:, layer], sensible[:, layer], 0.)
+    values = list(combine_snow_layers(**kwargs))
+    collapsed = (original_levels < 0) & (values[4] == 0)
+    ponded = values[9] + values[10]
+    capacity = (soil_heat_capacity + (NOAHMP_CICE / NOAHMP_DENICE) * values[6]
+        + (NOAHMP_CWAT / NOAHMP_DENH2O) * ponded)
+    temperature = NOAHMP_TFRZ + (soil_heat_capacity * (kwargs["stc"][:, 3] - NOAHMP_TFRZ)
+        + snow_heat) / capacity
+    values[0] = _replace_matrix_column(values[0], 3, torch.where(collapsed, temperature, values[0][:, 3]))
+    ponding_heat = torch.where(collapsed, ponded * (temperature - NOAHMP_TFRZ), 0.)
+    return (*values, ponding_heat)
+
+
 def _snowwater_flat_impl(
     *,
     snow_levels: torch.Tensor,
@@ -1446,6 +1579,9 @@ def _snowwater_flat_impl(
     interface_depth: torch.Tensor,
     snow_depth_rate_ground: torch.Tensor,
     temperature_forcing: torch.Tensor,
+    rain_temperature: torch.Tensor,
+    frost_temperature: torch.Tensor,
+    soil_heat_capacity: torch.Tensor,
     snow_ice_frac_old: torch.Tensor,
     ssi: torch.Tensor,
     snow_ret_fac: torch.Tensor,
@@ -1479,14 +1615,25 @@ def _snowwater_flat_impl(
     ponding2 = zero
     snoflow = zero
     qsnbot = zero
+    source_top = (snow_levels + 3).clamp(0, 3).to(torch.int64)
+    sublimation_temperature = stc.gather(1, source_top[:, None])[:, 0]
 
     shallow_snowfall = (isnow == 0) & (qsnow > 0.0)
+    shallow_mass = sneqv + qsnow * dt
+    shallow_heat = (NOAHMP_CICE / NOAHMP_DENICE) * qsnow * dt * (rain_temperature - stc_work[:, 3])
+    thin_ice, thin_liquid, thin_temperature = _thin_snow_phase_heat(
+        soil_heat_capacity, shallow_mass, stc_work[:, 3], shallow_heat)
+    thin_drain = torch.where(shallow_snowfall, thin_liquid / dt, 0.)
+    thin_drain_heat = thin_drain * (thin_temperature - NOAHMP_TFRZ)
+    stc_work = _replace_matrix_column(stc_work, 3, torch.where(shallow_snowfall, thin_temperature, stc_work[:, 3]))
     snowh = torch.where(shallow_snowfall, snowh + snow_depth_rate_ground * dt, snowh)
-    sneqv = torch.where(shallow_snowfall, sneqv + qsnow * dt, sneqv)
+    retained_fraction = thin_ice / torch.where(shallow_mass > 0., shallow_mass, 1.)
+    snowh = torch.where(shallow_snowfall, snowh * retained_fraction, snowh)
+    sneqv = torch.where(shallow_snowfall, thin_ice, sneqv)
     newnode = shallow_snowfall & (snowh >= 0.025)
     isnow = torch.where(newnode, -1, isnow)
     dz_work = _replace_matrix_column(dz_work, 2, torch.where(newnode, snowh, dz_work[:, 2]))
-    stc_work = _replace_matrix_column(stc_work, 2, torch.where(newnode, torch.clamp(temperature_forcing, max=NOAHMP_TFRZ), stc_work[:, 2]))
+    stc_work = _replace_matrix_column(stc_work, 2, torch.where(newnode, stc_work[:, 3], stc_work[:, 2]))
     snice_work = _replace_matrix_column(snice_work, 2, torch.where(newnode, sneqv, snice_work[:, 2]))
     snliq_work = _replace_matrix_column(snliq_work, 2, torch.where(newnode, 0.0, snliq_work[:, 2]))
     snowh = torch.where(newnode, 0.0, snowh)
@@ -1495,6 +1642,11 @@ def _snowwater_flat_impl(
     snowfall_slot = (isnow + 1)[:, None] == fidx3[None, :]
     add_to_layer = ((isnow < 0) & (~newnode) & (qsnow > 0.0))[:, None] & snowfall_slot
     snice_work = snice_work + (qsnow * dt)[:, None] * add_to_layer
+    snowfall_heat = (NOAHMP_CICE / NOAHMP_DENICE) * (qsnow * dt)[:, None] * (rain_temperature[:, None] - stc_work[:, :3])
+    ice, liquid, temperature = _snow_node_phase_heat(snice_work, snliq_work, stc_work[:, :3], snowfall_heat)
+    snice_work = torch.where(add_to_layer, ice, snice_work)
+    snliq_work = torch.where(add_to_layer, liquid, snliq_work)
+    stc_work = _replace_first_three_columns(stc_work, torch.where(add_to_layer, temperature, stc_work[:, :3]))
     dz_work = _replace_first_three_columns(
         dz_work,
         dz_work[:, :3] + (snow_depth_rate_ground * dt)[:, None] * add_to_layer,
@@ -1504,19 +1656,23 @@ def _snowwater_flat_impl(
     active3_predivide = active_snow[:, None] & (fidx3[None, :] >= (isnow + 1)[:, None])
     wx = snice_work + snliq_work
     wx_active = wx * active3_predivide
-    burden = level_prefix(wx_active, 1) - wx_active
+    # The source's overburden is the running sum of the layers above (burden = burden + wx after each layer): the
+    # inclusive sum up to the layer above. The inclusive sum minus the layer's own mass differs in the last bit.
+    above = level_prefix(wx_active, 1)
+    burden = torch.column_stack((torch.zeros_like(above[:, 0]), above[:, 0], above[:, 1]))
     dz_snow = dz_work[:, :3]
     stc_snow = stc_work[:, :3]
     # Float64 quotient rounded once (no-op in float64): float32 a/b**2 underflows at the 1e-30 floor in backward.
-    fice = (snice_work.double() / torch.clamp(wx, min=1.0e-30).double()).to(snice_work.dtype)
-    void = 1.0 - ((snice_work / NOAHMP_DENICE + snliq_work / NOAHMP_DENH2O).double()
-                  / torch.clamp(dz_snow, min=1.0e-30).double()).to(snice_work.dtype)
+    fice = _active_snow_quotient(snice_work, torch.clamp(wx, min=1.0e-30), active3_predivide & (wx > 0.))
+    live_depth = active3_predivide & (dz_snow > 0.)
+    void = 1.0 - _active_snow_quotient(snice_work / NOAHMP_DENICE + snliq_work / NOAHMP_DENH2O,
+        torch.clamp(dz_snow, min=1.0e-30), live_depth)
     compact = active3_predivide & (void > 0.001) & (snice_work > 0.1)
-    bi = (snice_work.double() / torch.clamp(dz_snow, min=1.0e-30).double()).to(snice_work.dtype)
+    bi = _active_snow_quotient(snice_work, torch.clamp(dz_snow, min=1.0e-30), live_depth)
     td = torch.clamp(NOAHMP_TFRZ - stc_snow, min=0.0)
     ddz1 = -2.5e-6 * torch.exp(-0.04 * td)
     ddz1 = torch.where(bi > 100.0, ddz1 * torch.exp(-46.0e-3 * (bi - 100.0)), ddz1)
-    ddz1 = ddz1 * (1.0 + (snliq_work > 0.01 * dz_snow))
+    ddz1 = ddz1 * (1.0 + (snliq_work > 0.01 * dz_snow).to(ddz1.dtype))
     ddz2 = -(burden + 0.5 * wx) * torch.exp(-0.08 * td - 21.0e-3 * bi) / 1.8e6
     ficeold = snow_ice_frac_old[:, :3]
     ddz3 = torch.clamp((ficeold - fice) / torch.clamp(ficeold, min=1.0e-6), min=0.0)
@@ -1527,7 +1683,8 @@ def _snowwater_flat_impl(
     dz_work = _replace_first_three_columns(dz_work, dz_snow + (dz_new - dz_snow) * compact)
 
     (stc_work, dz_work, snice_work, snliq_work, isnow, snowh, sneqv,
-     sh2o_work, sice_work, ponding1, ponding2) = combine_snow_layers(
+     sh2o_work, sice_work, ponding1, ponding2, ponding_heat) = _combine_land_snow_heat(
+        soil_heat_capacity=soil_heat_capacity,
         stc=stc_work, dzsnso=dz_work, snice=snice_work, snliq=snliq_work,
         snow_levels=isnow, snowh=snowh, sneqv=sneqv,
         sh2o=sh2o_work, sice=sice_work, ponding1=ponding1, ponding2=ponding2,
@@ -1552,7 +1709,7 @@ def _snowwater_flat_impl(
     shallow_no_layer = (isnow == 0) & (sneqv > 0.0)
     temp_mass = torch.clamp(sneqv, min=1.0e-30)
     sneqv_no_layer = sneqv - qsnsub * dt + qsnfro * dt
-    propor = sneqv_no_layer / temp_mass
+    propor = _active_snow_quotient(sneqv_no_layer, temp_mass, shallow_no_layer)
     snowh_no_layer = torch.clamp(propor * snowh, min=0.0)
     snowh_no_layer = torch.minimum(torch.maximum(snowh_no_layer, sneqv_no_layer / 500.0), sneqv_no_layer / 50.0)
     snow_negative = sneqv_no_layer < 0.0
@@ -1560,13 +1717,24 @@ def _snowwater_flat_impl(
     sice_work = _replace_matrix_column(sice_work, 0, torch.where(shallow_no_layer & snow_negative, sice_no_layer, sice_work[:, 0]))
     sneqv_no_layer = torch.where(snow_negative, 0.0, sneqv_no_layer)
     snowh_no_layer = torch.where(snow_negative, 0.0, snowh_no_layer)
+    thin_frost = shallow_no_layer & (~snow_negative) & ((qsnfro > 0.) | (qsnsub > 0.))
+    frost_heat = (NOAHMP_CICE / NOAHMP_DENICE) * qsnfro * dt * (frost_temperature - stc_work[:, 3])
+    frost_heat = frost_heat + (NOAHMP_CICE / NOAHMP_DENICE) * qsnsub * dt * (stc_work[:, 3] - sublimation_temperature)
+    thin_ice, thin_liquid, thin_temperature = _thin_snow_phase_heat(
+        soil_heat_capacity, sneqv_no_layer, stc_work[:, 3], frost_heat)
+    fraction = thin_ice / torch.where(sneqv_no_layer > 0., sneqv_no_layer, 1.)
+    snowh_no_layer = torch.where(thin_frost, snowh_no_layer * fraction, snowh_no_layer)
+    sneqv_no_layer = torch.where(thin_frost, thin_ice, sneqv_no_layer)
+    thin_drain = thin_drain + torch.where(thin_frost, thin_liquid / dt, 0.)
+    thin_drain_heat = thin_drain_heat + torch.where(thin_frost, thin_liquid / dt * (thin_temperature - NOAHMP_TFRZ), 0.)
+    stc_work = _replace_matrix_column(stc_work, 3, torch.where(thin_frost, thin_temperature, stc_work[:, 3]))
     sneqv = torch.where(shallow_no_layer, sneqv_no_layer, sneqv)
     snowh = torch.where(shallow_no_layer, snowh_no_layer, snowh)
     sice_negative = sice_work[:, 0] < 0.0
     sh2o_work = _replace_matrix_column(sh2o_work, 0, torch.where(sice_negative, sh2o_work[:, 0] + sice_work[:, 0], sh2o_work[:, 0]))
     sice_work = _replace_matrix_column(sice_work, 0, torch.where(sice_negative, 0.0, sice_work[:, 0]))
 
-    no_snowpack = (snowh <= 1.0e-6) | (sneqv <= 1.0e-3)
+    no_snowpack = sneqv <= 0.0
     snowh = torch.where(no_snowpack, 0.0, snowh)
     sneqv = torch.where(no_snowpack, 0.0, sneqv)
 
@@ -1575,10 +1743,18 @@ def _snowwater_flat_impl(
     top3 = deep_snow[:, None] & ((isnow + 1)[:, None] == fidx3[None, :])
     wgdif3 = snice_work - (qsnsub * dt)[:, None] + (qsnfro * dt)[:, None]
     snice_work = snice_work + (wgdif3 - snice_work) * top3
+    frost_heat = (NOAHMP_CICE / NOAHMP_DENICE) * (qsnfro * dt)[:, None] * (frost_temperature[:, None] - stc_work[:, :3])
+    frost_heat = frost_heat + (NOAHMP_CICE / NOAHMP_DENICE) * (qsnsub * dt)[:, None] * (stc_work[:, :3] - sublimation_temperature[:, None])
+    ice, liquid, temperature = _snow_node_phase_heat(snice_work, snliq_work, stc_work[:, :3], frost_heat)
+    receives_frost = top3 & ((qsnfro > 0.) | (qsnsub > 0.))[:, None]
+    snice_work = torch.where(receives_frost, ice, snice_work)
+    snliq_work = torch.where(receives_frost, liquid, snliq_work)
+    stc_work = _replace_first_three_columns(stc_work, torch.where(receives_frost, temperature, stc_work[:, :3]))
     # Sublimation can remove the top layer; rain uses the surviving top slot.
-    combine_after_sublimation = (top3 & (wgdif3 < 1.0e-6)).any(dim=1)
+    combine_after_sublimation = (top3 & (snice_work < 1.0e-6)).any(dim=1)
     (stc_work, dzsnso, snice_work, snliq_work, isnow, snowh, sneqv,
-     sh2o_work, sice_work, ponding1, ponding2) = combine_snow_layers(
+     sh2o_work, sice_work, ponding1, ponding2, ponding_heat_after) = _combine_land_snow_heat(
+        soil_heat_capacity=soil_heat_capacity,
         stc=stc_work, dzsnso=dzsnso, snice=snice_work, snliq=snliq_work,
         snow_levels=isnow, snowh=snowh, sneqv=sneqv,
         sh2o=sh2o_work, sice=sice_work, ponding1=ponding1, ponding2=ponding2,
@@ -1587,17 +1763,24 @@ def _snowwater_flat_impl(
     deep_snow = isnow < 0
     active3 = deep_snow[:, None] & (fidx3[None, :] >= (isnow + 1)[:, None])
     top3 = deep_snow[:, None] & ((isnow + 1)[:, None] == fidx3[None, :])
+    qrain_soil = torch.where(deep_snow, 0., qrain)
     snliq_candidate = torch.clamp(snliq_work + (qrain * dt)[:, None], min=0.0)
     snliq_work = snliq_work + (snliq_candidate - snliq_work) * top3
+    rain_heat = (NOAHMP_CWAT / NOAHMP_DENH2O) * (qrain * dt)[:, None] * (rain_temperature[:, None] - stc_work[:, :3])
+    ice, liquid, temperature = _snow_node_phase_heat(snice_work, snliq_work, stc_work[:, :3], rain_heat)
+    receives_rain = top3 & (qrain > 0.)[:, None]
+    snice_work = torch.where(receives_rain, ice, snice_work)
+    snliq_work = torch.where(receives_rain, liquid, snliq_work)
+    stc_work = _replace_first_three_columns(stc_work, torch.where(receives_rain, temperature, stc_work[:, :3]))
 
     qin = zero
     qout = zero
     active = active3[:, 0]
     dz = torch.clamp(dzsnso[:, 0], min=1.0e-30)
-    vol_ice = torch.clamp(snice_work[:, 0] / (dz * NOAHMP_DENICE), max=1.0)
+    vol_ice = torch.clamp(_active_snow_quotient(snice_work[:, 0], dz * NOAHMP_DENICE, active), max=1.0)
     epore = 1.0 - vol_ice
     snliq_added = snliq_work[:, 0] + qin
-    vol_liq = snliq_added / (dz * NOAHMP_DENH2O)
+    vol_liq = _active_snow_quotient(snliq_added, dz * NOAHMP_DENH2O, active)
     qout_candidate = torch.clamp((vol_liq - ssi * epore) * dz, min=0.0) * NOAHMP_DENH2O
     snliq_after = snliq_added - qout_candidate
     max_fraction = 0.4 / (1.0 - 0.4) * snice_work[:, 0]
@@ -1608,12 +1791,19 @@ def _snowwater_flat_impl(
     qout = torch.where(active, qout_next, qout)
     qin = torch.where(active, qout_next, qin)
 
+    # Carry incoming liquid's donor heat through phase equilibration before drainage.
     active = active3[:, 1]
-    dz = torch.clamp(dzsnso[:, 1], min=1.0e-30)
-    vol_ice = torch.clamp(snice_work[:, 1] / (dz * NOAHMP_DENICE), max=1.0)
-    epore = 1.0 - vol_ice
     snliq_added = snliq_work[:, 1] + qin
-    vol_liq = snliq_added / (dz * NOAHMP_DENH2O)
+    transfer_heat = (NOAHMP_CWAT / NOAHMP_DENH2O) * qin * (stc_work[:, 0] - stc_work[:, 1])
+    ice, liquid, temperature = _snow_node_phase_heat(snice_work[:, 1], snliq_added, stc_work[:, 1], transfer_heat)
+    receives_liquid = active & (qin > 0.)
+    snice_work = _replace_matrix_column(snice_work, 1, torch.where(receives_liquid, ice, snice_work[:, 1]))
+    snliq_added = torch.where(receives_liquid, liquid, snliq_added)
+    stc_work = _replace_matrix_column(stc_work, 1, torch.where(receives_liquid, temperature, stc_work[:, 1]))
+    dz = torch.clamp(dzsnso[:, 1], min=1.0e-30)
+    vol_ice = torch.clamp(_active_snow_quotient(snice_work[:, 1], dz * NOAHMP_DENICE, active), max=1.0)
+    epore = 1.0 - vol_ice
+    vol_liq = _active_snow_quotient(snliq_added, dz * NOAHMP_DENH2O, active)
     qout_candidate = torch.clamp((vol_liq - ssi * epore) * dz, min=0.0) * NOAHMP_DENH2O
     snliq_after = snliq_added - qout_candidate
     max_fraction = 0.4 / (1.0 - 0.4) * snice_work[:, 1]
@@ -1625,11 +1815,17 @@ def _snowwater_flat_impl(
     qin = torch.where(active, qout_next, qin)
 
     active = active3[:, 2]
-    dz = torch.clamp(dzsnso[:, 2], min=1.0e-30)
-    vol_ice = torch.clamp(snice_work[:, 2] / (dz * NOAHMP_DENICE), max=1.0)
-    epore = 1.0 - vol_ice
     snliq_added = snliq_work[:, 2] + qin
-    vol_liq = snliq_added / (dz * NOAHMP_DENH2O)
+    transfer_heat = (NOAHMP_CWAT / NOAHMP_DENH2O) * qin * (stc_work[:, 1] - stc_work[:, 2])
+    ice, liquid, temperature = _snow_node_phase_heat(snice_work[:, 2], snliq_added, stc_work[:, 2], transfer_heat)
+    receives_liquid = active & (qin > 0.)
+    snice_work = _replace_matrix_column(snice_work, 2, torch.where(receives_liquid, ice, snice_work[:, 2]))
+    snliq_added = torch.where(receives_liquid, liquid, snliq_added)
+    stc_work = _replace_matrix_column(stc_work, 2, torch.where(receives_liquid, temperature, stc_work[:, 2]))
+    dz = torch.clamp(dzsnso[:, 2], min=1.0e-30)
+    vol_ice = torch.clamp(_active_snow_quotient(snice_work[:, 2], dz * NOAHMP_DENICE, active), max=1.0)
+    epore = 1.0 - vol_ice
+    vol_liq = _active_snow_quotient(snliq_added, dz * NOAHMP_DENH2O, active)
     qout_candidate = torch.maximum(
         (vol_liq - epore) * dz,
         snow_ret_fac * dt * torch.clamp((vol_liq - ssi * epore) * dz, min=0.0),
@@ -1650,6 +1846,19 @@ def _snowwater_flat_impl(
     dzsnso = _replace_first_three_columns(dzsnso, dzsnso[:, :3] + (dz_limited3 - dzsnso[:, :3]) * active3)
 
     qsnbot = torch.where(deep_snow, qout / dt, qsnbot)
+    qsnbot_heat = qsnbot * (stc_work[:, 2] - NOAHMP_TFRZ)
+    qsnbot = qsnbot + thin_drain
+    qsnbot_heat = qsnbot_heat + thin_drain_heat + (ponding_heat + ponding_heat_after) / dt
+
+    # Rain can melt and drain the entire top node; retain its exports before clearing it.
+    for _ in range(3):
+        top = (isnow + 3).clamp(0, 2)
+        top_mass = (snice_work + snliq_work).gather(1, top[:, None])[:, 0]
+        empty_top = (isnow < 0) & (top_mass == 0.)
+        isnow = torch.where(empty_top, isnow + 1, isnow)
+    drained_pack = deep_snow & (isnow == 0)
+    sneqv = torch.where(drained_pack, 0., sneqv)
+    snowh = torch.where(drained_pack, 0., snowh)
 
     empty3 = fidx3[None, :] <= isnow[:, None]
     active_not_empty3 = ~empty3
@@ -1661,11 +1870,11 @@ def _snowwater_flat_impl(
 
     too_much_snow = sneqv > 5000.0
     # Float64 quotient rounded once (no-op in float64): float32 (a/b)/b overflows at the 1e-30 floor.
-    bdsnow = (snice_work[:, 2].double() / torch.clamp(dzsnso[:, 2], min=1.0e-30).double()).to(snice_work.dtype)
+    bdsnow = _active_snow_quotient(snice_work[:, 2], torch.clamp(dzsnso[:, 2], min=1.0e-30), too_much_snow)
     snoflow_mass = sneqv - 5000.0
     snice_work = _replace_matrix_column(snice_work, 2, torch.where(too_much_snow, snice_work[:, 2] - snoflow_mass, snice_work[:, 2]))
     bdsnow_safe = torch.clamp(torch.abs(bdsnow), min=1.0e-30)
-    overflow_depth = (snoflow_mass.double() / bdsnow_safe.double()).to(snoflow_mass.dtype)
+    overflow_depth = _active_snow_quotient(snoflow_mass, bdsnow_safe, too_much_snow)
     dzsnso = _replace_matrix_column(dzsnso, 2, torch.where(too_much_snow, dzsnso[:, 2] - overflow_depth, dzsnso[:, 2]))
     snoflow = torch.where(too_much_snow, snoflow_mass / dt, snoflow)
 
@@ -1699,7 +1908,6 @@ def _snowwater_flat_impl(
     dzsnso_out = torch.where(active7, -dz_reset, dz_reset)
 
     smc_work = sh2o_work + sice_work
-    _ = snoflow
     return (
         isnow,
         snowh,
@@ -1715,6 +1923,9 @@ def _snowwater_flat_impl(
         qsnbot,
         ponding1,
         ponding2,
+        snoflow,
+        qrain_soil,
+        qsnbot_heat,
     )
 
 
@@ -1733,6 +1944,10 @@ _SNOWWATER_RESULT_FIELDS = (
     "qsnbot",
     "ponding1",
     "ponding2",
+    "snoflow",
+    "qrain_soil",
+    # Includes sensible heat carried by collapsed-layer ponding.
+    "qsnbot_heat",
 )
 
 
@@ -1753,9 +1968,16 @@ def _snowwater(
     qrain: torch.Tensor,
     qsnow: torch.Tensor,
     dt: torch.Tensor,
+    temperature_ground: torch.Tensor,
 ) -> dict[str, torch.Tensor]:
     snow_levels = state.snow_levels if state.snow_levels.dtype == torch.int64 else state.snow_levels.to(torch.int64)
-    snowwater = _snowwater_flat_impl(snow_levels=snow_levels, dzsnso=state.dzsnso, interface_depth=state.interface_depth, snow_depth_rate_ground=state.snow_depth_rate_ground, temperature_forcing=state.temperature_forcing, snow_ice_frac_old=state.snow_ice_frac_old, ssi=energy_tables.ssi, snow_ret_fac=energy_tables.snow_ret_fac, imelt=imelt, stc=stc, snice=snice, snliq=snliq, smc=smc, sh2o=sh2o, sneqv=sneqv, snowh=snowh, qsnfro=qsnfro, qsnsub=qsnsub, qrain=qrain, qsnow=qsnow, dt=dt)
+    rain_temperature = state.tskin if state.temperature_ground is None else state.temperature_ground
+    porosity = state.smcmax_by_column[:, 0]
+    csoil = soil_parameter_by_column(energy_tables, "csoil", None, state.vegtype)
+    soil_heat_capacity = ((1. - porosity) * csoil + sh2o[:, 0] * NOAHMP_CWAT
+        + (smc[:, 0] - sh2o[:, 0]) * NOAHMP_SOIL_CICE
+        + (porosity - smc[:, 0]) * NOAHMP_CPAIR) * state.dzsnso[:, 3]
+    snowwater = _snowwater_flat_impl(snow_levels=snow_levels, dzsnso=state.dzsnso, interface_depth=state.interface_depth, snow_depth_rate_ground=state.snow_depth_rate_ground, temperature_forcing=state.temperature_forcing, rain_temperature=rain_temperature, frost_temperature=temperature_ground, soil_heat_capacity=soil_heat_capacity, snow_ice_frac_old=state.snow_ice_frac_old, ssi=energy_tables.ssi, snow_ret_fac=energy_tables.snow_ret_fac, imelt=imelt, stc=stc, snice=snice, snliq=snliq, smc=smc, sh2o=sh2o, sneqv=sneqv, snowh=snowh, qsnfro=qsnfro, qsnsub=qsnsub, qrain=qrain, qsnow=qsnow, dt=dt)
     return dict(zip(_SNOWWATER_RESULT_FIELDS, snowwater, strict=True))
 
 
@@ -1783,6 +2005,7 @@ def _land_water(
     phase_ponding: torch.Tensor,
     soilwater_iteration_count: int,
     temperature_leaf: torch.Tensor,
+    temperature_ground: torch.Tensor,
 ) -> tuple[dict[str, torch.Tensor], torch.Tensor, torch.Tensor, torch.Tensor]:
     zsnso_no_snow = static_tensor((0.0, 0.0, 0.0, -0.1, -0.4, -1.0, -2.0), dtype=state.interface_depth.dtype, device=state.interface_depth.device).expand_as(state.interface_depth)
     dzsnso_no_snow = static_tensor((0.0, 0.0, 0.0, *DZSOIL_4L), dtype=state.dzsnso.dtype, device=state.dzsnso.device).expand_as(state.dzsnso)
@@ -1799,7 +2022,7 @@ def _land_water(
         zsnso,
         dzsnso,
     ) = _water_pre_snow_flat_impl(fgev=fgev, latheag=latheag, frozen_canopy=frozen_canopy, snow_water_equiv=phase_sneqv, snow_levels=state.snow_levels, dt=dt, interface_depth=state.interface_depth, dzsnso=state.dzsnso, zsnso_no_snow_template=zsnso_no_snow, dzsnso_no_snow_template=dzsnso_no_snow)
-    canliq, canice, cmc, ecan, etran, _fwet, temperature_leaf = _canwater(state, energy_tables, fcev, fctr, latheav, frozen_canopy, dt, temperature_leaf)
+    etran = _canopy_transpiration(fctr, frozen_canopy)
     no_snow = state.snow_levels == 0
     snow_active = ~no_snow
     snowwater = _snowwater(
@@ -1818,41 +2041,117 @@ def _land_water(
         qrain=state.qrain_ground,
         qsnow=state.qsnow_ground,
         dt=dt,
+        temperature_ground=temperature_ground,
     )
     snow_smc = snowwater["smc"]
     snow_sh2o = snowwater["sh2o"]
     snow_sice = snowwater["sice"]
     snow_zsnso = snowwater["zsnso"]
     snow_dzsnso = snowwater["dzsnso"]
-    smc, sh2o, sice, zsnso, dzsnso, qinsur, qseva_input = _water_snow_to_soil_flat_impl(phase_smc=phase_smc, phase_sh2o=phase_sh2o, zsnso=zsnso, dzsnso=dzsnso, snow_levels=state.snow_levels, latheag=latheag, qvap=qvap, qsdew=qsdew, qseva=qseva, phase_ponding=phase_ponding, qrain_ground=state.qrain_ground, snowwater_smc=snow_smc, snowwater_sh2o=snow_sh2o, snowwater_sice=snow_sice, snowwater_zsnso=snow_zsnso, snowwater_dzsnso=snow_dzsnso, snowwater_ponding1=snowwater["ponding1"], snowwater_ponding2=snowwater["ponding2"], snowwater_qsnbot=snowwater["qsnbot"], snowwater_snow_levels=snowwater["snow_levels"], dt=dt)
+    smc, sh2o, sice, zsnso, dzsnso, qinsur, qseva_input, frozen_soil_heat, liquid_latent_return = _water_snow_to_soil_flat_impl(phase_smc=phase_smc, phase_sh2o=phase_sh2o, zsnso=zsnso, dzsnso=dzsnso, snow_levels=state.snow_levels, latheag=latheag, qvap=qvap, qsdew=qsdew, qseva=qseva, phase_ponding=phase_ponding, qrain_ground=snowwater["qrain_soil"], snowwater_smc=snow_smc, snowwater_sh2o=snow_sh2o, snowwater_sice=snow_sice, snowwater_zsnso=snow_zsnso, snowwater_dzsnso=snow_dzsnso, snowwater_ponding1=snowwater["ponding1"], snowwater_ponding2=snowwater["ponding2"], snowwater_qsnbot=snowwater["qsnbot"], snowwater_snow_levels=snowwater["snow_levels"], soil_temperature=snowwater["stc"][:, 3], dt=dt)
+    rain_temperature = state.tskin if state.temperature_ground is None else state.temperature_ground
+    qinsur_heat = _soil_surface_water_heat(
+        snowwater["snow_levels"], latheag, qsdew, snowwater["qrain_soil"],
+        snowwater["qsnbot_heat"], rain_temperature, temperature_ground)
     etrani = etran[:, None] * btrani * 0.001
+    liquid_roundoff = _retained_liquid_roundoff(state, phase_smc, phase_sh2o, smc, sh2o)
     water = soilwater_opt_run1_inf1(
         state,
         energy_tables,
         qinsur=qinsur,
+        qinsur_heat=qinsur_heat,
         qseva=qseva_input * 0.001,
         etrani=etrani,
         dt=dt,
+        stc_initial=snowwater["stc"][:, 3:],
+        root_receiver_temperature=temperature_leaf,
+        thin_snow_water_equiv=torch.where(snowwater["snow_levels"] == 0, snowwater["sneqv"], 0.),
+        aquifer_temperature_offset=state.tg3 - NOAHMP_TFRZ if state.aquifer_temperature_offset is None else state.aquifer_temperature_offset,
         smc_initial=smc,
         sh2o_initial=sh2o,
         sice_initial=sice,
         dzsnso_soil_initial=dzsnso[:, 3:7],
         iteration_count=soilwater_iteration_count,
+        surface_phase_heat=liquid_latent_return,
+        liquid_roundoff_initial=liquid_roundoff,
         wa_initial=4900.0 if state.aquifer_water is None else state.aquifer_water,
         zwt_initial=2.0 if state.depth_water_table is None else state.depth_water_table,
         wt_initial=500.0 if state.saturated_water is None else state.saturated_water,
     )
+    canliq, canice, cmc, ecan, etran, _fwet, temperature_leaf = _canwater(
+        state, energy_tables, fcev, fctr, latheav, frozen_canopy, dt,
+        temperature_leaf, water.root_sensible_heat)
     active_source_water = bare_only | active_canopy_source
-    i_values = _water_final_merge_flat_impl(active_source_water=active_source_water, snow_active=snow_active, qvap=qvap, qdew=qdew, edir=edir, ecan=ecan, etran=etran, esnow=esnow, smc_before_soilwater=smc, sh2o_before_soilwater=sh2o, zsnso=zsnso, dzsnso=dzsnso, phase_stc=phase_stc, phase_snowh=phase_snowh, phase_sneqv=phase_sneqv, snow_levels=state.snow_levels, snowwater_qsnbot=snowwater["qsnbot"], snowwater_stc=snowwater["stc"], snowwater_snowh=snowwater["snowh"], snowwater_sneqv=snowwater["sneqv"], snowwater_snow_levels=snowwater["snow_levels"], soilwater_smc=water.smc, soilwater_sh2o=water.sh2o, soilwater_runsrf=water.runsrf, soilwater_runsub=water.runsub, soilwater_wa=water.wa, canliq=canliq, canice=canice, cmc=cmc)
+    i_values = _water_final_merge_flat_impl(
+        active_source_water=active_source_water,
+        snow_active=snow_active,
+        qvap=qvap,
+        qdew=qdew,
+        edir=edir,
+        ecan=ecan,
+        etran=etran,
+        esnow=esnow,
+        smc_before_soilwater=smc,
+        sh2o_before_soilwater=sh2o,
+        zsnso=zsnso,
+        dzsnso=dzsnso,
+        phase_stc=phase_stc,
+        phase_snowh=phase_snowh,
+        phase_sneqv=phase_sneqv,
+        snow_levels=state.snow_levels,
+        snowwater_qsnbot=snowwater["qsnbot"],
+        snowwater_stc=snowwater["stc"],
+        snowwater_snowh=snowwater["snowh"],
+        snowwater_sneqv=snowwater["sneqv"],
+        snowwater_snow_levels=snowwater["snow_levels"],
+        snowwater_snoflow=snowwater["snoflow"],
+        soilwater_smc=water.smc,
+        soilwater_sh2o=water.sh2o,
+        soilwater_stc=water.stc,
+        soilwater_runsrf=water.runsrf,
+        soilwater_runsub=water.runsub,
+        soilwater_wa=water.wa,
+        canliq=canliq,
+        canice=canice,
+        cmc=cmc,
+    )
     i = dict(zip(_I_RESULT_FIELDS, i_values, strict=True))
+    top = torch.clamp(state.snow_levels + 3, min=0, max=3)
+    snow_donor = torch.gather(phase_stc, 1, top[:, None]).squeeze(1)
+    snow_heat = qsnsub * (NOAHMP_CICE / NOAHMP_DENICE * (snow_donor - NOAHMP_TFRZ) - NOAHMP_HFUS)
+    snow_heat = snow_heat - qsnfro * (NOAHMP_CICE / NOAHMP_DENICE * (temperature_ground - NOAHMP_TFRZ) - NOAHMP_HFUS)
+    dew_heat = -torch.where(latheag == NOAHMP_HSUB, 0., qsdew) * (NOAHMP_CWAT / NOAHMP_DENH2O) * (temperature_ground - NOAHMP_TFRZ)
+    # The fusion heat drawn for top-layer ice that supplied thawed-ground soil evaporation: the energy solve used
+    # HVAP, so the ground latent and heat fluxes carry it, as the frozen-ground return with the opposite sign.
+    liquid_latent_return = liquid_latent_return - water.ice_fusion_heat / dt
+    ground_vapor_heat = ((fgev - liquid_latent_return + snow_heat) + frozen_soil_heat) + (water.soil_evaporation_heat / dt + dew_heat)
     i.update(snice=snowwater["snice"], snliq=snowwater["snliq"],
-             wt=water.wt, zwt=water.zwt, fwet=_fwet, tv=temperature_leaf)
+             wt=water.wt, zwt=water.zwt, fwet=_fwet, tv=temperature_leaf,
+             aquifer_temperature_offset=water.aquifer_temperature_offset,
+             soil_liquid_roundoff=torch.where(active_source_water[:, None],
+                 water.liquid_roundoff, liquid_roundoff),
+             ground_liquid_latent_return=liquid_latent_return,
+             ground_vapor_heat_flux=ground_vapor_heat)
     return (
         i,
         qvap,
         qdew,
         edir,
     )
+
+
+def _retained_liquid_roundoff(state: LandBodyState, phase_smc: torch.Tensor, phase_sh2o: torch.Tensor,
+                             smc: torch.Tensor, sh2o: torch.Tensor) -> torch.Tensor:
+    """Only an unchanged liquid representation can consume its previous addition error."""
+    carry = state.soil_liquid_roundoff
+    if carry is None:
+        return torch.zeros_like(sh2o)
+    torch_compat.assert_async((torch.isfinite(carry)
+        & (carry.abs() <= torch.finfo(sh2o.dtype).eps*state.soil_liquid_vol.abs())).all(),
+        "invalid soil liquid roundoff")
+    unchanged = ((phase_smc == state.soil_moisture_vol) & (phase_sh2o == state.soil_liquid_vol)
+        & (smc == phase_smc) & (sh2o == phase_sh2o))
+    return torch.where(unchanged, carry, 0.)
 
 
 def _phasechange_flat_impl(
@@ -1876,6 +2175,7 @@ def _phasechange_flat_impl(
     """Port Noah-MP ``phasechange`` for ``opt_frz=1``."""
 
     sneqv = snow_water_equiv
+    thin_ice_entry = torch.where(snow_levels == 0, sneqv, 0.)
     snowh = snow_depth
     dt_col = dt[:, None] if dt.ndim > 0 else dt
     zero7 = stc * 0.0
@@ -1944,7 +2244,11 @@ def _phasechange_flat_impl(
     fact = torch.where(torch.abs(fact_matrix) > 1.0e-30, fact_matrix, 1.0e-30)
     # Float64 quotient rounded once (no-op in float64): at the 1e-30 floor (no phase change) the float32 backward
     # (a/b)/b overflows and the mask multiplies it by 0 (NaN).
-    hm = ((stc - NOAHMP_TFRZ).double() / fact.double()).to(stc.dtype) * changing.to(stc.dtype)
+    if stc.device.type == "mps":
+        hm = torch.where(changing, stc - NOAHMP_TFRZ, torch.zeros_like(stc)) / torch.where(
+            changing, fact, torch.ones_like(fact))
+    else:
+        hm = ((stc - NOAHMP_TFRZ).double() / fact.double()).to(stc.dtype) * changing.to(stc.dtype)
     stc_work = torch.where(changing, zero7 + NOAHMP_TFRZ, stc)
     melt_wrong_sign = (imelt == 1.0) & (hm < 0.0)
     freeze_wrong_sign = (imelt == 2.0) & (hm > 0.0)
@@ -1959,7 +2263,11 @@ def _phasechange_flat_impl(
     temp1 = sneqv
     sneqv_thin = torch.clamp(temp1 - xm[:, 3], min=0.0)
     # Float64 quotient rounded once (no-op in float64): float32 a/b**2 underflows at the 1e-30 floor in backward.
-    propor = (sneqv_thin.double() / torch.clamp(temp1, min=1.0e-30).double()).to(sneqv_thin.dtype)
+    if stc.device.type == "mps":
+        propor = torch.where(thin_active, sneqv_thin, torch.zeros_like(sneqv_thin)) / torch.where(
+            thin_active, torch.clamp(temp1, min=1.0e-30), torch.ones_like(temp1))
+    else:
+        propor = (sneqv_thin.double() / torch.clamp(temp1, min=1.0e-30).double()).to(sneqv_thin.dtype)
     snowh_thin = torch.clamp(propor * snowh, min=0.0)
     snowh_thin = torch.minimum(torch.maximum(snowh_thin, sneqv_thin / 500.0), sneqv_thin / 50.0)
     heatr_thin = hm[:, 3] - NOAHMP_HFUS * (temp1 - sneqv_thin) / dt
@@ -1978,13 +2286,23 @@ def _phasechange_flat_impl(
     ice_layers = []
     liquid_layers = []
     temperature_layers = []
+    phase_layers = []
     transferred = torch.zeros_like(active[:, 0])
     residual_heat = zero7[:, 0]
     # A depleted snow node updates the next node's HM/XM before that node changes phase.
     for layer in range(7):
-        layer_hm = torch.where(transferred, hm[:, layer] + residual_heat, hm[:, layer])
+        receiving = transferred & (imelt[:, layer] == 0.0)
+        receiver_hm = torch.where(receiving, stc[:, layer] - NOAHMP_TFRZ, 0.0) / torch.where(
+            receiving, fact[:, layer], 1.0)
+        base_hm = torch.where(receiving, receiver_hm, hm[:, layer])
+        layer_hm = torch.where(transferred, base_hm + residual_heat, hm[:, layer])
         layer_xm = torch.where(transferred, layer_hm * dt / NOAHMP_HFUS, xm[:, layer])
-        changing = active[:, layer] & (imelt[:, layer] > 0.0) & (torch.abs(layer_hm) > 0.0)
+        layer_phase = torch.where(receiving & (layer_hm > 0.0) & (mice[:, layer] > 0.0),
+                                  1.0, imelt[:, layer])
+        layer_phase = torch.where(receiving & (layer_hm < 0.0) & (mliq[:, layer] > supercool[:, layer]),
+                                  2.0, layer_phase)
+        changing = active[:, layer] & ((layer_phase > 0.0) | transferred) & (torch.abs(layer_hm) > 0.0)
+        layer_temperature = torch.where(receiving, NOAHMP_TFRZ, stc_work[:, layer])
         ice_melt = torch.clamp(wice0[:, layer] - layer_xm, min=0.0)
         if layer < 3:
             ice_freeze = torch.minimum(wmass0[:, layer], wice0[:, layer] - layer_xm)
@@ -2007,7 +2325,22 @@ def _phasechange_flat_impl(
             changing, torch.clamp(wmass0[:, layer] - layer_ice, min=0.0), mliq[:, layer]
         )
         heating = changing & (torch.abs(heatr) > 0.0)
-        temperature_candidate = stc_work[:, layer] + fact[:, layer] * heatr
+        if layer < 3:
+            layer_dz = torch.where(active[:, layer], dzsnso[:, layer], 1.0)
+            ice_volume0 = torch.minimum(torch.ones_like(layer_ice), mice[:, layer] / (layer_dz * NOAHMP_DENICE))
+            liquid_volume0 = torch.minimum(1.0 - ice_volume0, mliq[:, layer] / (layer_dz * NOAHMP_DENH2O))
+            ice_volume1 = torch.minimum(torch.ones_like(layer_ice), layer_ice / (layer_dz * NOAHMP_DENICE))
+            liquid_volume1 = torch.minimum(1.0 - ice_volume1, layer_liquid / (layer_dz * NOAHMP_DENH2O))
+            capacity_delta = (NOAHMP_CICE * (ice_volume1 - ice_volume0)
+                + NOAHMP_CWAT * (liquid_volume1 - liquid_volume0)) * layer_dz
+        else:
+            capacity_delta = (layer_liquid - mliq[:, layer]) * (CP_LIQUID - CP_ICE)
+            if layer == 3:
+                thin_ice_final = torch.where(snow_levels == 0, sneqv, 0.)
+                capacity_delta = capacity_delta - (NOAHMP_CICE / NOAHMP_DENICE) * (thin_ice_entry - thin_ice_final)
+        # Residual sensible heat belongs to the final phase composition, not the entry capacity.
+        phase_fact = fact[:, layer] / (1.0 + fact[:, layer] * capacity_delta / dt)
+        temperature_candidate = layer_temperature + phase_fact * heatr
         if layer < 3:
             temperature_candidate = torch.where(
                 (layer_liquid * layer_ice > 0.0) | (layer_ice == 0.0),
@@ -2022,16 +2355,22 @@ def _phasechange_flat_impl(
             transferred = torch.zeros_like(transferred)
         ice_layers.append(layer_ice)
         liquid_layers.append(layer_liquid)
-        temperature_layers.append(torch.where(heating, temperature_candidate, stc_work[:, layer]))
+        temperature_layers.append(torch.where(heating, temperature_candidate, layer_temperature))
+        phase_layers.append(layer_phase)
     mice = torch.stack(ice_layers, dim=1)
     mliq = torch.stack(liquid_layers, dim=1)
     stc_work = torch.stack(temperature_layers, dim=1)
+    imelt = torch.stack(phase_layers, dim=1)
 
     active_snow = active[:, :3]
     snliq_out = torch.where(active_snow, mliq[:, :3], snliq)
     snice_out = torch.where(active_snow, mice[:, :3], snice)
-    sh2o_out = mliq[:, 3:7] / (1000.0 * soil_dz)
-    smc_out = (mliq[:, 3:7] + mice[:, 3:7]) / (1000.0 * soil_dz)
+    # Phase exchange cannot change total soil water. Preserve no-transfer columns exactly.
+    unchanged = (mliq[:, 3:7] == soil_mliq) & (mice[:, 3:7] == soil_mice)
+    liquid = torch.where(mice[:, 3:7] == 0., smc,
+        torch.where(mliq[:, 3:7] == 0., 0., mliq[:, 3:7] / (1000.0 * soil_dz)))
+    sh2o_out = torch.where(unchanged, sh2o, liquid)
+    smc_out = smc
 
     return (
         stc_work,
@@ -2056,8 +2395,15 @@ def tsnosoi(
     *,
     ssoil: torch.Tensor,
     dt: torch.Tensor | float,
+    buried_out: dict[str, torch.Tensor] | None = None,
 ) -> torch.Tensor:
-    return _tsnosoi_impl(state, tables, thermo, ssoil=ssoil, dt=dt)
+    extra = {} if state.buried_biomass_capacity is None else dict(
+        buried_capacity=state.buried_biomass_capacity,
+        buried_temperature=state.buried_biomass_temperature,
+        buried_layer=state.buried_biomass_layer,
+        buried_cbiom=state.cbiom_by_column if state.cbiom_by_column is not None else tables.cbiom[state.veg_idx],
+        buried_out=buried_out)
+    return _tsnosoi_impl(state, tables, thermo, ssoil=ssoil, dt=dt, **extra)
 
 
 def _phasechange(
@@ -2288,6 +2634,26 @@ def _water_pre_snow_flat_impl(
     return qvap, qdew, edir, latheav, qsnsub, qsnfro, qsdew, qseva, esnow, zsnso, dzsnso
 
 
+def _soil_surface_water_heat(
+    snow_levels: torch.Tensor,
+    latheag: torch.Tensor,
+    dew: torch.Tensor,
+    rain: torch.Tensor,
+    snow_drainage_heat: torch.Tensor,
+    rain_temperature: torch.Tensor,
+    ground_temperature: torch.Tensor,
+) -> torch.Tensor:
+    """Temperature-weighted input water (K m/s), relative to liquid at TFRZ.
+
+    Melt ponding enters at TFRZ. Rain uses the interception recipient temperature;
+    dew uses the current ground, and snow drainage uses the bottom snow donor.
+    This boundary mapping does not repair heat transport within snowwater.
+    """
+    rain_heat = torch.where(snow_levels == 0, rain * (rain_temperature - NOAHMP_TFRZ), 0.0)
+    dew_heat = torch.where(latheag == NOAHMP_HSUB, 0.0, dew * (ground_temperature - NOAHMP_TFRZ))
+    return (snow_drainage_heat + dew_heat + rain_heat) * 0.001
+
+
 def _water_snow_to_soil_flat_impl(
     *,
     phase_smc: torch.Tensor,
@@ -2310,10 +2676,21 @@ def _water_snow_to_soil_flat_impl(
     snowwater_ponding2: torch.Tensor,
     snowwater_qsnbot: torch.Tensor,
     snowwater_snow_levels: torch.Tensor,
+    soil_temperature: torch.Tensor,
     dt: torch.Tensor,
 ) -> tuple[torch.Tensor, ...]:
     frozen_ground = latheag == NOAHMP_HSUB
     top_soil_dz = torch.clamp(snowwater_dzsnso[:, 3], min=1.0e-30)
+    ice_evaporation = torch.minimum(qseva, snowwater_sice[:, 0] * top_soil_dz * 1000.0 / dt + qsdew)
+    liquid_evaporation = qseva - ice_evaporation
+    # The energy solve used HSUB. Liquid remaining after ice exhaustion needs HVAP.
+    # Return the unused fusion heat through the existing soil heat solve, not runoff.
+    liquid_latent_return = torch.where(frozen_ground, liquid_evaporation * NOAHMP_HFUS, 0.)
+    # Soil ice uses water-equivalent volume, unlike the snow's physical ice mass.
+    ice_heat = CP_ICE * (soil_temperature - NOAHMP_TFRZ) - NOAHMP_HFUS
+    liquid_heat = (NOAHMP_CWAT / NOAHMP_DENH2O) * (soil_temperature - NOAHMP_TFRZ)
+    frozen_soil_heat = torch.where(frozen_ground,
+        (ice_evaporation - qsdew) * ice_heat + liquid_evaporation * liquid_heat, 0.)
     sice_fg0 = snowwater_sice[:, 0] + (qsdew - qseva) * dt / (top_soil_dz * 1000.0)
     negative_sice = sice_fg0 < 0.0
     sh2o_fg0 = torch.where(negative_sice, snowwater_sh2o[:, 0] + sice_fg0, snowwater_sh2o[:, 0])
@@ -2336,7 +2713,7 @@ def _water_snow_to_soil_flat_impl(
     dzsnso = snowwater_dzsnso
     qinsur = qinsur_snow
     qseva_input = qseva_soil
-    return smc, sh2o, snow_sice, zsnso, dzsnso, qinsur, qseva_input
+    return smc, sh2o, snow_sice, zsnso, dzsnso, qinsur, qseva_input, frozen_soil_heat, liquid_latent_return
 
 
 def _water_final_merge_flat_impl(
@@ -2362,8 +2739,10 @@ def _water_final_merge_flat_impl(
     snowwater_snowh: torch.Tensor,
     snowwater_sneqv: torch.Tensor,
     snowwater_snow_levels: torch.Tensor,
+    snowwater_snoflow: torch.Tensor,
     soilwater_smc: torch.Tensor,
     soilwater_sh2o: torch.Tensor,
+    soilwater_stc: torch.Tensor,
     soilwater_runsrf: torch.Tensor,
     soilwater_runsub: torch.Tensor,
     soilwater_wa: torch.Tensor,
@@ -2374,8 +2753,11 @@ def _water_final_merge_flat_impl(
     zeros = qvap * 0.0
     smc = torch.where(active_source_water[:, None], soilwater_smc, smc_before_soilwater)
     sh2o = torch.where(active_source_water[:, None], soilwater_sh2o, sh2o_before_soilwater)
+    stc = torch.cat((snowwater_stc[:, :3], torch.where(active_source_water[:, None], soilwater_stc, snowwater_stc[:, 3:])), 1)
     runsrf = torch.where(active_source_water, soilwater_runsrf, zeros)
     runsub = torch.where(active_source_water, soilwater_runsub, zeros)
+    # The source exports capped snow after the soil-water branches (mm/s).
+    runsub = runsub + snowwater_snoflow
     wa = torch.where(active_source_water, soilwater_wa, 4900.0)
     return (
         qvap,
@@ -2389,7 +2771,7 @@ def _water_final_merge_flat_impl(
         esnow,
         smc,
         sh2o,
-        snowwater_stc,
+        stc,
         zsnso,
         dzsnso,
         wa,
@@ -2465,9 +2847,9 @@ def land_body_hij_before_canopy(state: LandBodyState, tables: NoahMpTableBundle,
     soilwater_iteration_count = int(opts.get("soilwater_iteration_count", opts.get("_soilwater_iteration_count", 6)))
     if soilwater_iteration_count != 6:
         raise ValueError("soilwater_iteration_count must be 6; source activity selects three or six iterations")
-    # Source energy clears tiny snow after the beginning-of-step water budget.
+    # Positive shallow snow remains a mass reservoir even without a thermal snow layer.
     initial_state = state
-    snow_exists = (state.snow_depth > 1.0e-6) & (state.snow_water_equiv > 1.0e-3)
+    snow_exists = state.snow_water_equiv > 0.0
     state = replace(
         state,
         snow_depth=torch.where(snow_exists, state.snow_depth, torch.zeros_like(state.snow_depth)),
@@ -2567,7 +2949,8 @@ def land_body_hij_after_canopy(
             z0h_total,
             exchange_heat_total,
         ) = _canopy_flux_merge_flat_impl(active_canopy_source=active_canopy_source, fveg=state.fveg, prsl1=state.prsl1, dlwflx=state.dlwflx, geometry_emg=geometry.emg, geometry_emv=geometry.emv, geometry_z0m=geometry.z0m, geometry_z0mg=geometry.z0mg, hvt_by_column=state.hvt_by_column if state.hvt_by_column is not None else energy_tables.hvt[veg_idx], laisun=_radiation.laisun, laisha=_radiation.laisha, bare_irb=bare.irb, bare_shb=bare.shb, bare_evb=bare.evb, bare_ghb=bare.ghb, bare_ch=bare.ch, bare_tgb=bare.tgb, bare_qsfc=bare.qsfc, veg_irg=veg_flux.irg, veg_irc=veg_flux.irc, veg_shg=veg_flux.shg, veg_shc=veg_flux.shc, veg_evg=veg_flux.evg, veg_evc=veg_flux.evc, veg_tr=veg_flux.tr, veg_gh=veg_flux.gh, veg_ch=veg_flux.ch, veg_tah=veg_flux.tah, veg_eah=veg_flux.eah, veg_psnsun=veg_flux.psnsun, veg_psnsha=veg_flux.psnsha, fira=fira, fsh=fsh, fgev=fgev, ssoil=ssoil, trad=trad, qsfc=qsfc, tv=tv, fcev=fcev, fctr=fctr, psn=psn, emissivity_total=emissivity_total, z0_total=z0_total, z0h_total=z0h_total, friction_velocity=state.friction_velocity, **({} if state.czil_scale is None else {"czil_scale": state.czil_scale}))
-    source_stc = tsnosoi(state, energy_tables, thermo, ssoil=ssoil, dt=dt)
+    buried_out = {}
+    source_stc = tsnosoi(state, energy_tables, thermo, ssoil=ssoil, dt=dt, buried_out=buried_out)
     (
         phase_stc,
         phase_snice,
@@ -2614,6 +2997,8 @@ def land_body_hij_after_canopy(
 
     initial_leaf = state.tskin if state.temperature_leaf is None else state.temperature_leaf
     energy_leaf = initial_leaf if veg_flux is None else torch.where(active_canopy, veg_flux.tv, initial_leaf)
+    energy_ground = bare.tgb if veg_flux is None else torch.where(active_canopy,
+        state.fveg * veg_flux.tgv + (1.0 - state.fveg) * bare.tgb, bare.tgb)
     frozen_canopy = initial_leaf <= NOAHMP_TFRZ
     i, _qvap, _qdew, _edir = _land_water(
         state,
@@ -2639,9 +3024,12 @@ def land_body_hij_after_canopy(
         phase_ponding,
         soilwater_iteration_count,
         energy_leaf,
+        energy_ground,
     )
 
     canliq = i.get("canliq", torch.clamp(state.cmc, min=0.0))
+    fgev = fgev - i["ground_liquid_latent_return"]
+    ssoil = ssoil + i["ground_liquid_latent_return"]
     canice = i.get("canice", canliq * 0.0)
     urban = (state.vegtype == tables.isurban) | (state.vegtype == 31) | (state.vegtype == 32) | (state.vegtype == 33)
     qfx = i["etran"] + i["ecan"] + i["edir"]
@@ -2652,8 +3040,8 @@ def land_body_hij_after_canopy(
     q2b = torch.where(urban, qsfc_j, bare.q2b)  # noahmp_sflx: urban q2b = qsfc after the energy call
     errwat = _water_balance_error(initial_state, i, canliq=canliq, canice=canice, dt=dt)
     if include_checkpoint_diagnostics:
-        snowh = torch.where((i["snowh"] <= 1.0e-6) | (i["sneqv"] <= 1.0e-3), 0.0, i["snowh"])
-        sneqv = torch.where((i["snowh"] <= 1.0e-6) | (i["sneqv"] <= 1.0e-3), 0.0, i["sneqv"])
+        snowh = torch.where(i["sneqv"] <= 0.0, 0.0, i["snowh"])
+        sneqv = torch.where(i["sneqv"] <= 0.0, 0.0, i["sneqv"])
         albedo = torch.where(state.swdown != 0.0, fsr / torch.where(state.swdown != 0.0, state.swdown, 1.0), -999.9)
         zero_j = fsa * 0.0
         j = {
@@ -2671,7 +3059,11 @@ def land_body_hij_after_canopy(
             "errflg": torch.zeros_like(state.vegtype, dtype=torch.int64),
         }
     tail = {
+        "buried_canopy_temperature": buried_out.get("temperature", energy_leaf),
+        "buried_canopy_heat_to_snow_soil": buried_out.get("heat_to_snow_soil", fsa*0.),
+        "prescribed_canopy_heat": fsa*0. if state.prescribed_biomass_heat is None else state.prescribed_biomass_heat/dt,
         "temperature_radiative": trad,
+        "net_longwave": fira,
         "surface_temperature": tv,
         "sensible_heat_total": fsh,
         "latent_heat_total": fcev + fgev + fctr,
@@ -2692,7 +3084,10 @@ def land_body_hij_after_canopy(
         "evaporation_soil": i["edir"],
         "snow_levels": i["snow_levels"],
     }
-    clear_snow = (i["snowh"] <= 1.0e-6) | (i["sneqv"] <= 1.0e-3)
+    tail.update(driver__land_vapor_heat_flux=_canopy_vapor_heat_flux(
+        fcev, fctr, i["ecan"], i["etran"], frozen_canopy, energy_leaf) + i["ground_vapor_heat_flux"],
+        driver__land_vapor_flux=(i["ecan"] + i["etran"]) + i["edir"])
+    clear_snow = i["sneqv"] <= 0.0
     tail.update(budget__raw_residual_mm=errwat,
         budget__numerical_loss_mm=_numerical_water_loss(errwat),
         budget__snow_cleanup_sink_mm=torch.where(clear_snow, i["sneqv"], 0.0))
@@ -2706,6 +3101,8 @@ def land_body_hij_after_canopy(
         "driver__slc": i["sh2o"], "driver__canopy": i["cmc"],
         "driver__canliqxy": canliq, "driver__canicexy": canice,
         "driver__waxy": i["wa"], "driver__wtxy": i["wt"], "driver__zwtxy": i["zwt"],
+        "driver__taqxy": i["aquifer_temperature_offset"],
+        "driver__slc_roundoffxy": i["soil_liquid_roundoff"],
         "driver__ecan": i["ecan"], "driver__etran": i["etran"], "driver__edir": i["edir"],
         "driver__drain": i["runsub"], "driver__sbsno": i["esnow"],
         "driver__snohf": i["qsnbot"] * CON_HFUS,
@@ -2718,7 +3115,7 @@ def land_body_hij_after_canopy(
         "driver__albdvis": _radiation.albd[:, 0], "driver__albdnir": _radiation.albd[:, 1],
         "driver__albivis": _radiation.albi[:, 0], "driver__albinir": _radiation.albi[:, 1],
         "driver__tvxy": leaf_temperature,
-        "driver__tgxy": bare.tgb if veg_flux is None else torch.where(active_canopy, state.fveg * veg_flux.tgv + (1.0 - state.fveg) * bare.tgb, bare.tgb),
+        "driver__tgxy": energy_ground,
         "driver__tahxy": (state.tskin if state.temperature_canopy_air is None else state.temperature_canopy_air) if veg_flux is None else torch.where(active_canopy, veg_flux.tah, state.tskin if state.temperature_canopy_air is None else state.temperature_canopy_air),
         "driver__eahxy": (state.eair if state.vapor_pres_canopy_air is None else state.vapor_pres_canopy_air) if veg_flux is None else torch.where(active_canopy, veg_flux.eah, state.eair if state.vapor_pres_canopy_air is None else state.vapor_pres_canopy_air),
         "driver__t2mmp": bare.t2mb if veg_flux is None else torch.where(active_canopy, state.fveg * veg_flux.t2mv + (1.0 - state.fveg) * bare.t2mb, bare.t2mb),

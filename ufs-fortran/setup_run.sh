@@ -23,11 +23,10 @@ for m in 01 02 03 04 05 06 07 08 09 10 11 12; do
   [ -e "aeroclim.m$m.nc" ] || { echo "missing aeroclim.m$m.nc: fetch the case with --all-aerosol-months" >&2; exit 1; }
 done
 
-# The case namelist runs the whole mesh as one block. Here: UFS blocks, and the heating-rate outputs that the
-# RRTMGP setup requires (they do not change the forecast).
+# The case namelist with the heating-rate outputs that the RRTMGP setup requires (they do not change the
+# forecast). It keeps one block per rank: the Noah-MP canopy exchange needs all columns of the rank in one call.
 rm input.nml
-sed -e 's/^\( *blocksize *=\).*/\1 32/' -e 's/^\( *swhtr *=\).*/\1 .true./' -e 's/^\( *lwhtr *=\).*/\1 .true./' \
-  "$case_dir/input.nml" > input.nml
+sed -e 's/^\( *swhtr *=\).*/\1 .true./' -e 's/^\( *lwhtr *=\).*/\1 .true./' "$case_dir/input.nml" > input.nml
 
 ic=$(sed -n "s/^ *ic_filename *= *'\(.*\)'.*/\1/p" input.nml)
 start=$(sed -n "s/^ *config_start_time *= *'\(.*\)'.*/\1/p" namelist.atmosphere)

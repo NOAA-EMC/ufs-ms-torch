@@ -22,7 +22,8 @@ def drag_suite_psl(
     """Port drag_suite_psl: SS, then TOFD, then large-scale GWD plus blocking (LS/BL).
 
     UGWP v0 (unified_ugwp) runs SS/TOFD after legacy gwdps; GFS v17 (ugwpv1_gsldrag) runs
-    LS/BL and TOFD here. The source's gsd_diss_ht_opt=0 leaves temperature tendency at zero.
+    LS/BL and TOFD here. All stationary components return their combined finite
+    mean-flow loss as heat. Nonstationary waves and PBL cross-work stay separate.
     dx_factor_scale (parameter scale gwd.dx_factor, a device-local scalar in the working dtype, or its 1-element
     view as a compiled region's argument) multiplies the LS effective length cleff = psl_gwd_dx_factor*dx; None
     leaves the source expression.
@@ -116,10 +117,15 @@ def drag_suite_psl(
             waves.append(torch.where(stable[:, None] & in_pbl, tendency, 0.0))
         wave_u, wave_v = waves
     if control["do_gsl_drag_tofd"]:
+        torch_compat.assert_async((torch.isfinite(dtp) & (dtp > 0.0)), "invalid TOFD timestep")
+        torch_compat.assert_async((torch.isfinite(alpha_fd) & (alpha_fd >= 0.0)), "invalid TOFD coefficient")
+        torch_compat.assert_async((torch.isfinite(varss) & (varss >= 0.0)).all(), "invalid TOFD orography")
+        torch_compat.assert_async((~land[:, None] | (torch.isfinite(zl) & (zl > 0.0))).all(), "invalid TOFD height")
         a1 = 0.00026615161 * varss.square()
         a2 = a1 * 0.005363
         safe_z = torch.where(land[:, None], zl, 1.0)
-        factor = alpha_fd * 6.325e-3 * torch.exp(-torch.pow(safe_z / 1500.0, t.new_full((), 1.5))) * a2[:, None]
+        factor = alpha_fd * static_tensor(6.325e-3, dtype=t.dtype, device=t.device)
+        factor = factor * torch.exp(-torch.pow(safe_z / 1500.0, t.new_full((), 1.5))) * a2[:, None]
         factor = factor * torch.pow(safe_z, t.new_full((), -1.2))
         speed2 = u.square() + v.square()
         nonzero = land[:, None] & (speed2 > 0.0)
@@ -133,6 +139,9 @@ def drag_suite_psl(
         lsm = large["lsm"][:, None]
         dudt = torch.where(lsm, (large["dtaux"] + large["dtauxb"]) + dudt, dudt)
         dvdt = torch.where(lsm, (large["dtauy"] + large["dtauyb"]) + dvdt, dvdt)
+    # Heat from the finite-step work of the combined orographic drag forces.
+    half_step = dtp * static_tensor(0.5, dtype=t.dtype, device=t.device)
+    form_heat = -((u + half_step * dudt) * dudt + (v + half_step * dvdt) * dvdt) / CP
     def integrate(tendency):
         result = torch.zeros_like(var)
         terms = (tendency * dp).t().contiguous()
@@ -154,7 +163,7 @@ def drag_suite_psl(
             dusfc = torch.where(lsm, (dusfc + ls_u[k]) + bl_u[k], dusfc)
             dvsfc = torch.where(lsm, (dvsfc + ls_v[k]) + bl_v[k], dvsfc)
         rdxzb = large["rdxzb"]
-    result = {"dudt": dudt, "dvdt": dvdt, "dtdt": torch.zeros_like(t),
+    result = {"dudt": dudt, "dvdt": dvdt, "dtdt": form_heat,
               "dusfc": -(1.0 / GRAV) * dusfc, "dvsfc": -(1.0 / GRAV) * dvsfc,
               "rdxzb": rdxzb}
     if "dtend" in fields:
@@ -162,6 +171,9 @@ def drag_suite_psl(
         if control["ldiag3d"] and not control["flag_for_gwd_generic_tend"]:
             dtend = dtend.clone()
             process = control["index_of_process_orographic_gwd"] - 1
+            temperature_slot = fields["dtidx"][control["index_of_temperature"] - 1, process]
+            torch_compat.assert_async(temperature_slot <= dtend.shape[2], "PSL diagnostic slot outside allocation")
+            add_diagnostic_(dtend, form_heat * dtp, temperature_slot)
             for name, wave, form in (("index_of_x_wind", wave_u, form_u), ("index_of_y_wind", wave_v, form_v)):
                 slot = fields["dtidx"][control[name] - 1, process]
                 torch_compat.assert_async(slot <= dtend.shape[2], "PSL diagnostic slot outside allocation")

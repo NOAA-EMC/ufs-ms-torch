@@ -11,11 +11,12 @@ from contextvars import ContextVar
 from typing import Any
 
 import torch
+import torch.distributed as dist
 from mpas_pytorch import _torch_compat as torch_compat
 
 from mpas_pytorch.profiling import profile_section, profiling_enabled
 
-from .halo import HaloGroupPlan, HaloTransport, build_halo_plan
+from .halo import HaloGroupPlan, HaloTransport, build_halo_plan, build_local_halo_plans
 from .partition import MeshPartition
 
 # mpas_atm_halos.F. Python's separate *_old keys represent time level one;
@@ -79,6 +80,9 @@ HALO_GROUPS = {
     # increments before the edge update reads its donor cells, then the eight-field commit
     # group before the output refresh. Both cover every halo layer, as the source exchanges.
     "ufs_commit:wind_increment": (("cell", (1, 2), ("zonal", "meridional")),),
+    # The physics-entry moist density that the edge update reads at the donor and vertex cells of each owned
+    # edge (momentum.adjoint_wind_increment): halo rows from their owners.
+    "ufs_commit:entry_density": (("cell", (1, 2), ("density",)),),
     "ufs_commit:primaries": (
         (
             "cell",
@@ -117,22 +121,64 @@ def current_dynamics_halo_exchange() -> DynamicsHaloExchange | None:
     return _CURRENT_EXCHANGER.get()
 
 
+def _plan_keys() -> tuple[tuple[str, tuple[int, ...]], ...]:
+    return tuple(
+        dict.fromkeys(
+            (entity, layers)
+            for bindings in HALO_GROUPS.values()
+            for entity, layers, _ in bindings
+        )
+    )
+
+
 class DynamicsHaloExchange:
     """Blocking phase policy; numerical expressions stay in the existing model."""
 
     def __init__(
         self, partitions: Sequence[MeshPartition], transport: HaloTransport
     ) -> None:
-        self.transport = transport
-        self.partitions = tuple(partitions)
-        self.partition = partitions[transport.rank]
-        self.plans = {
-            (entity, layers): build_halo_plan(
-                partitions, rank=transport.rank, entity=entity, layers=layers
+        partition = partitions[transport.rank]
+        plans = {
+            key: build_halo_plan(
+                partitions, rank=transport.rank, entity=key[0], layers=key[1]
             )
-            for bindings in HALO_GROUPS.values()
-            for entity, layers, _ in bindings
+            for key in _plan_keys()
         }
+        owned = tuple(
+            p.cells.global_ids[: p.cells.owned_count] for p in partitions
+        )
+        self._bind(partition, transport, plans, owned)
+
+    @classmethod
+    def local(
+        cls, partition: MeshPartition, transport: HaloTransport, *, group=None
+    ) -> "DynamicsHaloExchange":
+        """The same exchange from this rank's partition alone (setup over ``group``, Gloo)."""
+        plans = build_local_halo_plans(partition, _plan_keys(), group=group)
+        cells = partition.cells
+        owned = cells.global_ids[: cells.owned_count]
+        counts = [torch.zeros(1, dtype=torch.int64) for _ in range(partition.world_size)]
+        dist.all_gather(counts, torch.tensor([owned.numel()]), group=group)
+        width = max(int(c) for c in counts)
+        parts = [torch.empty(width, dtype=torch.int64) for _ in counts]
+        dist.all_gather(
+            parts, torch.cat((owned, owned.new_zeros(width - owned.numel()))), group=group
+        )
+        exchange = cls.__new__(cls)
+        exchange._bind(
+            partition,
+            transport,
+            plans,
+            tuple(part[: int(c)] for part, c in zip(parts, counts, strict=True)),
+        )
+        return exchange
+
+    def _bind(self, partition, transport, plans, owned_cell_ids) -> None:
+        self.transport = transport
+        self.partition = partition
+        # Each rank's owned zero-based global cell IDs, in its owned row order.
+        self.owned_cell_ids = owned_cell_ids
+        self.plans = plans
         if isinstance(transport, HaloTransport):
             self.plans = {
                 key: transport.bind_plan(plan) for key, plan in self.plans.items()

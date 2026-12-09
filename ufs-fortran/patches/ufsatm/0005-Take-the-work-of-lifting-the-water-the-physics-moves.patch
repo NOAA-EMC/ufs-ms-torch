@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Xiaoxu Tian <ianicweather@gmail.com>
+Date: Wed, 9 Dec 2026 10:17:09 -0500
+Subject: [PATCH] Take the work of lifting the water the physics moves from the
+ layer heat
+
+The GFS physics changes water at fixed layer pressure mass (vapour goes up,
+dry air down), while the commit to MPAS keeps the dry mass of each layer, so
+the water change of a layer is a vertical mass change whose potential energy
+came from nothing. The thermal power of the commit now subtracts that work,
+
+  - phil*(water_dry_after - water_dry_before),
+
+with phil the geopotential of the layer and the water mixing ratios (vapour
+and the five condensates) summed in MPAS scalar order before and after the
+commit. Vapour that evaporates at the surface enters with its potential
+energy at the surface.
+---
+ mpas/atmos_coupling.F90 | 30 ++++++++++++++++++++++++++++--
+ 1 file changed, 28 insertions(+), 2 deletions(-)
+
+diff --git a/mpas/atmos_coupling.F90 b/mpas/atmos_coupling.F90
+index 3c2c3d1..5a2bfbe 100644
+--- a/mpas/atmos_coupling.F90
++++ b/mpas/atmos_coupling.F90
+@@ -1444,6 +1444,8 @@ contains
+     real(kind=RKIND) :: ccpp_to_mpas_mass_scale
+     real(kind=RKIND) :: moist_virtual_factor
+     real(kind=RKIND) :: physical_capacity, liquid_dry, ice_dry
++    ! Gravitational work of the water the physics moves at fixed dry mass
++    real(kind=RKIND) :: water_dry_before, water_dry_after
+     real(kind=RKIND) :: qv_dry_before
+     real(kind=RKIND) :: pressure_total
+     real(kind=RKIND) :: temperature_target
+@@ -1611,6 +1613,17 @@ contains
+                UFSATM_statein % prsi(iCol,iLay+1)) / gravity * MPAS_state % areaCell(iCol)
+           ccpp_to_mpas_mass_scale = ccpp_entry_layer_mass / dry_layer_mass
+           qv_dry_before = MPAS_state % tracers(index_qv,iLay,iCol)
++          water_dry_before = 0._RKIND
++          do iTracer = 1, size(MPAS_state % tracers,1)
++             if (iTracer == index_qv) then
++                water_dry_before = water_dry_before + MPAS_state % tracers(iTracer,iLay,iCol)
++             else
++                select case (trim(constituent_name(iTracer)))
++                case ('qc', 'qr', 'qi', 'qs', 'qg')
++                   water_dry_before = water_dry_before + MPAS_state % tracers(iTracer,iLay,iCol)
++                end select
++             end if
++          enddo
+           do iTracer = 1, nTracerApply
+              if (.not. tracer_apply(iTracer)) cycle
+              iMpasTracer = index_constituent_to_mpas_scalar(iTracer)
+@@ -1667,11 +1680,23 @@ contains
+           enddo
+           physical_capacity = (cp-rgas)*(1._RKIND+rvord*MPAS_state % tracers(index_qv,iLay,iCol)) + &
+                0._RKIND*liquid_dry + 0._RKIND*ice_dry
++          water_dry_after = 0._RKIND
++          do iTracer = 1, size(MPAS_state % tracers,1)
++             if (iTracer == index_qv) then
++                water_dry_after = water_dry_after + MPAS_state % tracers(iTracer,iLay,iCol)
++             else
++                select case (trim(constituent_name(iTracer)))
++                case ('qc', 'qr', 'qi', 'qs', 'qg')
++                   water_dry_after = water_dry_after + MPAS_state % tracers(iTracer,iLay,iCol)
++                end select
++             end if
++          enddo
+           ! Radiation and physics reach the dycore as thermal power (W m-3), which
+           ! each Runge-Kutta stage converts with its own equation of state: the
+           ! change from the native temperature to the physics-entry temperature,
+           ! the heat of the vapour the physics adds at fixed temperature, and the
+-          ! GFS Cp heating on the entry pressure mass.
++          ! GFS Cp heating on the entry pressure mass, less the work of lifting
++          ! the water the physics moves (geopotential phil at fixed dry mass).
+           if (.not. completed_state_uses_post_vapor_basis) then
+              native_temperature_before = MPAS_state % theta(iLay,iCol) * MPAS_state % exner(iLay,iCol)
+              entry_temperature = UFSATM_statein % tgrs(iCol,iLay)
+@@ -1679,7 +1704,8 @@ contains
+                   (physical_capacity * (entry_temperature-native_temperature_before) + &
+                    physical_capacity * rvord / moist_virtual_factor * native_temperature_before * &
+                     (MPAS_state % tracers(index_qv,iLay,iCol)-qv_dry_before) + &
+-                   cp * ccpp_to_mpas_mass_scale * (temperature_target-entry_temperature)) / UFSATM_control % dtp
++                   cp * ccpp_to_mpas_mass_scale * (temperature_target-entry_temperature) - &
++                   UFSATM_statein % phil(iCol,iLay) * (water_dry_after - water_dry_before)) / UFSATM_control % dtp
+              if (.not. ieee_is_finite(ufs_thermal_energy_physics(iLay,iCol))) &
+                   call mpas_log_write('invalid native thermal power', messageType=MPAS_LOG_CRIT)
+           endif

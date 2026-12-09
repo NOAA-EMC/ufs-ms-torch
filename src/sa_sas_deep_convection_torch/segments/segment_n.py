@@ -8,7 +8,10 @@ from __future__ import annotations
 import torch
 
 from sa_sas_deep_convection_torch.compile import run_compile_island, run_recurrence_chunk, ordered_chunks_enabled
-from sa_sas_deep_convection_torch.state import runtime_dimensions, SaSasDeepConvectionState, require_real
+from sa_sas_deep_convection_torch.samf_interstitials import (
+    convective_condensate_ratios, environment_vapor_heat, reconstruct_vapor_heat_flux,
+)
+from sa_sas_deep_convection_torch.state import runtime_dimensions, SaSasDeepConvectionState, require_real, tracer_layout
 
 
 def _limiter_ratio(numerator: torch.Tensor, denominator: torch.Tensor) -> torch.Tensor:
@@ -44,7 +47,8 @@ def run(state: SaSasDeepConvectionState) -> SaSasDeepConvectionState:
     for name, tensor in {"ctr": ctr, "ctro": ctro, "dellae": dellae}.items():
         require_real(name, tensor, (ncol, KM, NTR))
 
-    q_diff, e_diff, flxtvd, dellaq, dellae = _limiter_coordinator(
+    liquid, ice = convective_condensate_ratios(q1, state.require("gq0"), state.require("qtr"), tracer_layout(state))
+    q_diff, e_diff, flxtvd, dellaq, dellae, dellah, native_environment_heat = _limiter_coordinator(
         "n_tvd_limiter",
         "tvd_limiter",
         _tvd_limiter_block,
@@ -64,6 +68,17 @@ def run(state: SaSasDeepConvectionState) -> SaSasDeepConvectionState:
         dellae,
         state.require("grav"),
         bool(state.config.get("hwrf_samfdeep", False)),
+        state.require("dellah"),
+        state.require("hvap"),
+        state.require("t1"),
+        state.require("phase_entry_temperature"),
+        state.require("q"),
+        state.require("cp"),
+        state.require("rd"),
+        state.require("rv"),
+        state.require("phil"),
+        liquid,
+        ice,
     )
 
     return state.with_updates(
@@ -73,6 +88,8 @@ def run(state: SaSasDeepConvectionState) -> SaSasDeepConvectionState:
             "flxtvd": flxtvd,
             "dellaq": dellaq,
             "dellae": dellae,
+            "dellah": dellah,
+            "native_environment_heat": native_environment_heat,
             "asqecflg": torch.zeros_like(cnvflg),
         }
     )
@@ -95,15 +112,33 @@ def _tvd_limiter_block(
     dellae: torch.Tensor,
     grav: torch.Tensor,
     hwrf_samfdeep: bool,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    dellah: torch.Tensor,
+    hvap: torch.Tensor,
+    temperature: torch.Tensor,
+    entry_temperature: torch.Tensor,
+    entry_vapor: torch.Tensor,
+    cp: torch.Tensor,
+    rd: torch.Tensor,
+    rv: torch.Tensor,
+    layer_geopotential: torch.Tensor,
+    liquid=0.,
+    ice=0.,
+) -> tuple[torch.Tensor, ...]:
     q_diff, flxtvd, dellaq = run_recurrence_chunk("n_tensor_backward", "tvd_moisture", _tvd_moisture_block,
         cnvflg, ktcon, kb, jmin, eta, etad, edto, del_, q1, qo, dellaq, grav)
+    _, layer_le, layer_lt, _, _, mass_flux = _tvd_geometry(cnvflg, ktcon, kb, jmin, eta, etad, edto)
+    # Capture the water flux before tracer transport reuses the diagnostic buffer.
+    dellah = reconstruct_vapor_heat_flux(dellah, flxtvd[:, 1:], mass_flux, qo[:, :-1],
+        1000.*del_/grav, layer_lt, layer_le, hvap)
+    native_environment_heat = environment_vapor_heat(flxtvd[:, 1:], mass_flux, temperature, q1,
+        entry_temperature, entry_vapor, 1000.*del_/grav, layer_lt, layer_le, cp, rd, rv,
+        layer_geopotential, liquid, ice)
     if hwrf_samfdeep:
         e_diff = torch.zeros_like(ctr)
     else:
         e_diff, flxtvd, dellae = run_recurrence_chunk("n_tensor_backward", "tvd_tracer", _tvd_tracer_block,
             cnvflg, ktcon, kb, jmin, eta, etad, edto, del_, ctr, ctro, dellae, grav)
-    return q_diff, e_diff, flxtvd, dellaq, dellae
+    return q_diff, e_diff, flxtvd, dellaq, dellae, dellah, native_environment_heat
 
 
 def _tvd_geometry(cnvflg, ktcon, kb, jmin, eta, etad, edto):
@@ -182,18 +217,17 @@ def _tvd_tracer_block(cnvflg, ktcon, kb, jmin, eta, etad, edto, del_, ctr, ctro,
     ph_neg_e = _limiter_ratio(e_diff[:, : KM - 1, :], e_diff[:, 1:, :])
     tem1_neg_e = ctr[:, : KM - 1, :] + ph_neg_e * (ctro[:, : KM - 1, :] - ctr[:, : KM - 1, :])
     tem_e = tem[:, :, None]
-    tem1_e = torch.where(tem_e > 0.0, tem1_pos_e, torch.where(tem_e < 0.0, tem1_neg_e, ctro[:, : KM - 1, :]))
-    flux_e = torch.where(tem_e > 0.0, tem_e * tem1_pos_e, torch.where(tem_e < 0.0, tem_e * tem1_neg_e, torch.zeros_like(tem1_e)))
+    flux_e = torch.where(tem_e > 0.0, tem_e * tem1_pos_e, torch.where(tem_e < 0.0, tem_e * tem1_neg_e, torch.zeros_like(tem1_pos_e)))
     flxtvd_e = torch.zeros_like(ctr)
     flxtvd_e[:, 1:, :] = torch.where(level_layer_lt[:, :, None], flux_e, flxtvd_e[:, 1:, :])
     dellae[:, 1:, :] = torch.where(
         top_double[:, :, None],
-        dellae[:, 1:, :] - edto[:, None, None] * etad[:, : KM - 1, None] * tem1_e * grav / (1000.0 * del_[:, 1:, None]),
+        dellae[:, 1:, :] - edto[:, None, None] * etad[:, : KM - 1, None] * ctro[:, : KM - 1, :] * grav / (1000.0 * del_[:, 1:, None]),
         dellae[:, 1:, :],
     )
     dellae[:, : KM - 1, :] = torch.where(
         base_double[:, :, None],
-        dellae[:, : KM - 1, :] - eta[:, : KM - 1, None] * tem1_e * grav / (1000.0 * del_[:, : KM - 1, None]),
+        dellae[:, : KM - 1, :] - eta[:, : KM - 1, None] * ctro[:, : KM - 1, :] * grav / (1000.0 * del_[:, : KM - 1, None]),
         dellae[:, : KM - 1, :],
     )
     delta_e = (flxtvd_e[:, 1:, :] - flxtvd_e[:, : KM - 1, :]) * grav / (1000.0 * del_[:, : KM - 1, None])

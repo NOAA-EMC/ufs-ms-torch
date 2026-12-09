@@ -32,12 +32,25 @@ from sa_sas_shallow_convection_torch.constants import (
 from sa_sas_shallow_convection_torch.state import SaSasShallowConvectionState, require_real, require_same_device
 from sa_sas_deep_convection_torch.samf_interstitials import (
     ConvectionTracerLayout,
+    convective_condensate_ratios,
+    convective_native_temperature,
+    _native_environment_temperature,
     convective_rain_scale,
     detrain_cloud_condensate,
+    environment_vapor_heat,
+    gas_mass_vapor,
+    native_tracer_feedback,
+    pressure_mass_condensate,
+    pressure_mass_vapor,
     rescale_convective_tracers,
+    shallow_plume_vapor_heat,
+    rain_face_geopotentials,
+    reconstruct_vapor_heat_flux,
     rain_host_tracer_tendencies,
     layout_from_config,
     legacy_layout,
+    momentum_transport_heat,
+    vapor_borrowing_heat,
 )
 from sa_sas_shallow_convection_torch.thermo import fpvs, _fpvs_lookup, _fpvs_table_for_device
 
@@ -128,11 +141,15 @@ def _masked_values(mask: torch.Tensor, values: torch.Tensor) -> torch.Tensor:
     return values.masked_fill(~mask, 0.0)
 
 
-def _masked_sum(mask: torch.Tensor, values: torch.Tensor, *, dim: int = 1) -> torch.Tensor:
+def _masked_sum(mask: torch.Tensor, values: torch.Tensor, *, dim: int = 1,
+                descending: bool = False) -> torch.Tensor:
     masked = _masked_values(mask, values)
     if masked.shape[dim] == 0:
         return masked.sum(dim=dim)
-    # The source's loop order: torch.sum groups terms differently, which changes the last bit.
+    # Rain totals traverse the same top-down levels as their evaporation recurrence.
+    if descending:
+        masked = masked.flip(dim)
+    # torch.sum groups terms differently, which changes the last bit.
     return level_sum(masked, dim)
 
 
@@ -248,8 +265,8 @@ def _e_cloud_base_block(cnvflg_bool, kb, kbcon, kpbl, kbm, kmax, dot, zi, pfld,
                         heo, heso, hpbl, islimsk, pdot, cinpcr_scale=None):
     dot_kbcon, zi_kbcon = _gather2_many(kbcon, dot, zi)
     pdot = _where(cnvflg_bool, 0.01 * dot_kbcon, pdot)
-    w3 = _where(islimsk == 1.0, -5.0e-3, -1.0e-3)
-    w4 = _where(islimsk == 1.0, -5.0e-4, -2.0e-5)
+    w3 = _where(islimsk == 1.0, pdot.new_full((), -5.0e-3), pdot.new_full((), -1.0e-3))
+    w4 = _where(islimsk == 1.0, pdot.new_full((), -5.0e-4), pdot.new_full((), -2.0e-5))
     tem = _where(pdot <= w4, (pdot - w4) / (w3 - w4),
                  _where(pdot >= -w4, -(pdot + w4) / (w4 - w3), 0.0))
     tem = torch.clamp(tem, min=-1.0, max=1.0)
@@ -428,7 +445,9 @@ def _k_tendencies(cnvflg_bool, kb, ktcon, del_, zi, xlamue, xlamud, eta,
     return dellah, dellaq, dellau, dellav, dellal, dellae
 
 
-def _l_tvd(cnvflg_bool, kb, ktcon, del_, eta, q1, qo, dellaq, dellae, grav, tracers):
+def _l_tvd(cnvflg_bool, kb, ktcon, del_, eta, q1, qo, dellaq, dellae, grav, tracers, dellah, hvap,
+           temperature, entry_temperature, entry_vapor, cp, rd, rv, layer_geopotential,
+           liquid=0., ice=0.):
     """Independent TVD interfaces and their tendency updates, without mutating inputs."""
     km = q1.shape[1]
     levels_left = _level_values(1, km, reference=q1)
@@ -444,6 +463,8 @@ def _l_tvd(cnvflg_bool, kb, ktcon, del_, eta, q1, qo, dellaq, dellae, grav, trac
     rrkp = _where(qvalid, q_diff[:, next_idx] / torch.where(qvalid, qden, 1.0), 0.0)
     phkp = (rrkp + torch.abs(rrkp)) / (1.0 + torch.abs(rrkp))
     tem1_flux = q1[:, 1:km] + phkp * (qo[:, :km-1] - q1[:, 1:km])
+    # The lower boundary must withdraw the humidity that seeded the plume.
+    tem1_flux = _where(levels_left == kb[:, None], qo[:, :km-1], tem1_flux)
     cond_flux = cnvflg_bool[:, None] & (levels_left >= kb[:, None]) & (levels_left < ktcon[:, None]) & (eta[:, :km-1] > 0.0)
     flxtvd = _where(cond_flux, eta[:, :km-1] * tem1_flux, 0.0)
     levels_mid = _level_values(2, km, reference=q1)
@@ -451,6 +472,12 @@ def _l_tvd(cnvflg_bool, kb, ktcon, del_, eta, q1, qo, dellaq, dellae, grav, trac
     dp_mid = 1000.0 * del_[:, 1:km-1]
     dellaq = _place(dellaq, dellaq[:, 1:km-1] + _where(
         cond_mid, (flxtvd[:, 1:km-1] - flxtvd[:, :km-2]) * grav / dp_mid, 0.0), 1)
+    heat_layers = cnvflg_bool[:, None] & (levels_left > kb[:, None]) & (levels_left <= ktcon[:, None])
+    dellah = reconstruct_vapor_heat_flux(dellah, flxtvd, eta[:, :-1], qo[:, :-1],
+        1000.*del_/grav, cond_flux, heat_layers, hvap)
+    native_environment_heat = environment_vapor_heat(flxtvd, eta[:, :-1], temperature, q1,
+        entry_temperature, entry_vapor, 1000.*del_/grav, cond_flux, heat_layers, cp, rd, rv,
+        layer_geopotential, liquid, ice)
     e_diff = torch.zeros_like(dellae)
     if tracers:
         ctr, ctro = tracers
@@ -465,12 +492,13 @@ def _l_tvd(cnvflg_bool, kb, ktcon, del_, eta, q1, qo, dellaq, dellae, grav, trac
         errkp = _where(evalid, e_diff[:, next_idx, :] / torch.where(evalid, eden, 1.0), 0.0)
         ephkp = (errkp + torch.abs(errkp)) / (1.0 + torch.abs(errkp))
         etem1 = ctr[:, 1:km, :] + ephkp * (ctro[:, :km-1, :] - ctr[:, 1:km, :])
+        etem1 = _where((levels_left == kb[:, None])[:, :, None], ctro[:, :km-1, :], etem1)
         flxtvd_all = _where(cond_flux[:, :, None], eta[:, :km-1, None] * etem1, 0.0)
         flxtvd = flxtvd_all[:, :, -1]
         dellae = _place(dellae, dellae[:, 1:km-1, :] + _where(
             cond_mid[:, :, None], (flxtvd_all[:, 1:km-1, :] - flxtvd_all[:, :km-2, :]) * grav / dp_mid[:, :, None],
             0.0), 1)
-    return q_diff, e_diff, flxtvd, dellaq, dellae
+    return q_diff, e_diff, flxtvd, dellaq, dellae, dellah, native_environment_heat
 
 
 def _f_recurrence_block(
@@ -742,14 +770,22 @@ def _o_evap_recurrence_block(
     el2orc: torch.Tensor,
     entry_q: torch.Tensor,
     entry_temperature: torch.Tensor,
+    layer_geopotential: torch.Tensor,
     cp: torch.Tensor,
     rd: torch.Tensor,
     rv: torch.Tensor,
     grav: float,
     km: int,
+    donor_temperature: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, ...]:
     levels = _level_values(1, km + 1, reference=new_t1)[0]
-    profiles = recurrence_chunks.pack_profiles(pwo, del_, qeso, new_t1, new_q1, entry_q, entry_temperature)
+    upper, lower = rain_face_geopotentials(layer_geopotential)
+    if donor_temperature is None:
+        donor_temperature = _native_environment_temperature(new_t1, new_q1, entry_temperature,
+            entry_q, torch.ones_like(new_q1, dtype=torch.bool), cp, rd, rv)[0]
+    upper_temperature = torch.cat((donor_temperature[:, 1:], donor_temperature[:, -1:]), dim=1)
+    profiles = recurrence_chunks.pack_profiles(pwo, del_, qeso, new_t1, new_q1, entry_q,
+        entry_temperature, layer_geopotential, upper, lower, donor_temperature, upper_temperature)
     zero = torch.zeros_like(rn)
     carry = (rn, zero, zero, zero, zero, delqbar, deltbar, cnvflg_bool.clone())
     t_parts, q_parts = [], []
@@ -1335,7 +1371,7 @@ def _run_scheme_through_e(state: SaSasShallowConvectionState, through: str) -> d
         xlamue[:, KM - 1] = _where(cnvflg_bool, xlamue[:, KM - 2], xlamue[:, KM - 1])
         xlamud = _where(cnvflg_bool, 0.001 * clamt, xlamud)
     cnvflg = cnvflg_bool.to(dtype)
-    fields.update({"pdot": pdot, "cina": cina, "rhbar": rhbar, "tkemean": tkemean, "clamt": clamt, "xlamue": xlamue, "xlamud": xlamud, "cnvflg": cnvflg, "return_stage": torch.zeros_like(ps)})
+    fields.update({"kb": kb, "kbcon": kbcon, "pdot": pdot, "cina": cina, "rhbar": rhbar, "tkemean": tkemean, "clamt": clamt, "xlamue": xlamue, "xlamud": xlamud, "cnvflg": cnvflg, "return_stage": torch.zeros_like(ps)})
     if through == "E":
         return None
     return dict(zip(_E_LOCALS, (
@@ -1719,15 +1755,23 @@ def _run_scheme(state: SaSasShallowConvectionState, through: str,
         eta, heo, hcko, qrcko, qcko, uo, ucko, vo, vcko, dellal, qlko_ktcon, GRAV,
         () if hwrf else (ercko, ecko), ntr=NTR,
     )
+    liquid, ice = convective_condensate_ratios(q1, fields["gq0"], qtr, tracer_layout(state))
+    levels_full = _level_values(1, KM+1, reference=q1)
+    native_plume_heat = _recurrence_chunk(
+        "plume_vapor_heat", shallow_plume_vapor_heat, cnvflg_bool, kb, kbcon, ktcon,
+        eta, qcko, qeso, to, dbyo, hcko, zi, dellaq, fields["phase_entry_temperature"],
+        1000.*del_/GRAV, t1, q1, q, CP, RD, fields["rv"].reshape(()), HVAP, el2orc, GRAV,
+        fields["phil"], qlko_ktcon, liquid, ice)
     delubar = torch.zeros_like(ps)
     delvbar = torch.zeros_like(ps)
-    fields.update({"dellah": dellah, "dellaq": dellaq, "dellau": dellau, "dellav": dellav, "dellal": dellal, "dellae": dellae, "delubar": delubar, "delvbar": delvbar})
+    fields.update({"dellah": dellah, "dellaq": dellaq, "dellau": dellau, "dellav": dellav, "dellal": dellal, "dellae": dellae, "delubar": delubar, "delvbar": delvbar, "native_plume_heat": native_plume_heat})
     if through == "K":
         return state
 
-    q_diff, e_diff, flxtvd, dellaq, dellae = _recurrence_chunk(
+    q_diff, e_diff, flxtvd, dellaq, dellae, dellah, native_environment_heat = _recurrence_chunk(
         "tvd", _l_tvd, cnvflg_bool, kb, ktcon, del_, eta, q1, qo, dellaq, dellae, GRAV,
-        () if hwrf else (ctr, ctro))
+        () if hwrf else (ctr, ctro), dellah, HVAP, t1, fields["phase_entry_temperature"],
+        q, CP, RD, fields["rv"].reshape(()), fields["phil"], liquid, ice)
     dtconv = torch.zeros_like(ps)
     levels_mid = _level_values(2, KM, reference=ps)
     cond_wind = cnvflg_bool[:, None] & (levels_mid >= kbcon1[:, None]) & (levels_mid < ktcon1[:, None])
@@ -1751,7 +1795,7 @@ def _run_scheme(state: SaSasShallowConvectionState, through: str,
     advfac_raw = tauadv / torch.where(cnvflg_bool, dtconv, 1.0)
     advfac_raw = CAT_ADJ_SHAL * advfac_raw
     advfac = _where(cnvflg_bool, torch.clamp_max(advfac_raw, 1.0), advfac)
-    fields.update({"q_diff": q_diff, "e_diff": e_diff, "flxtvd": flxtvd, "dtconv": dtconv, "umean": umean, "advfac": advfac, "dellaq": dellaq, "dellae": dellae})
+    fields.update({"q_diff": q_diff, "e_diff": e_diff, "flxtvd": flxtvd, "dtconv": dtconv, "umean": umean, "advfac": advfac, "dellaq": dellaq, "dellae": dellae, "dellah": dellah, "native_environment_heat": native_environment_heat})
     if through == "L":
         return state
 
@@ -1807,12 +1851,18 @@ def _run_scheme(state: SaSasShallowConvectionState, through: str,
     qes = EPS * es / (pfld + EPSM1 * es)
     qeso = _where(cond_qeso, torch.clamp_min(qes, 1.0e-8), qeso)
     cond_update = cnvflg_bool[:, None] & (levels_full > kb[:, None]) & (levels_full <= ktcon[:, None])
-    dellat = (dellah - HVAP * dellaq) / CP
+    feedback_entry = torch.where(cond_update, q, q1)
+    source_q = pressure_mass_vapor(q1, q, cond_update)
+    # M holds pressure-mass amounts until N completes positivity borrowing.
+    new_q1 = pressure_mass_vapor(new_q1, q, cond_update)
+    dellat = (dellah - HVAP * dellaq + native_environment_heat + native_plume_heat) / CP
     # Preserve the source's left-associated feedback products.
     new_t1 = _where(cond_update, t1 + dellat * xmb[:, None] * DELT, new_t1)
-    new_q1 = _where(cond_update, q1 + dellaq * xmb[:, None] * DELT, new_q1)
+    new_q1 = _where(cond_update, source_q + dellaq * xmb[:, None] * DELT, new_q1)
     new_u1 = _where(cond_update, u1 + dellau * xmb[:, None] * DELT, new_u1)
     new_v1 = _where(cond_update, v1 + dellav * xmb[:, None] * DELT, new_v1)
+    # The resolved kinetic energy that the momentum transport removes returns as local heat.
+    new_t1 = _where(cond_update, new_t1 - momentum_transport_heat(u1, v1, new_u1, new_v1) / CP, new_t1)
     tem_mass = xmb[:, None] * (1000.0 * del_) / GRAV
     delhbar = _masked_sum(cond_update, tem_mass * dellah)
     delqbar = _masked_sum(cond_update, tem_mass * dellaq)
@@ -1843,23 +1893,28 @@ def _run_scheme(state: SaSasShallowConvectionState, through: str,
     updated_q = _where(cond_borrow & more_pos[:, None] & (qk > 0.0), (1.0 + rtnp)[:, None] * qk, updated_q)
     updated_q = _where(cond_borrow & (~more_pos)[:, None] & (qk < 0.0), (1.0 + rtnp)[:, None] * qk, updated_q)
     updated_q = _where(cond_borrow & (~more_pos)[:, None] & (qk > 0.0), 0.0, updated_q)
+    borrow_heat = vapor_borrowing_heat(qk, updated_q, new_t1[:, :KM-1],
+        fields["phase_entry_temperature"][:, :KM-1], q[:, :KM-1],
+        delp[:, :KM-1]/GRAV, fields["phil"][:, :KM-1], cond_borrow,
+        CP, RD, fields["rv"].reshape(()), liquid[:, :KM-1], ice[:, :KM-1])
+    new_t1 = new_t1+torch.nn.functional.pad(borrow_heat/CP, (0, 1))
     new_q1[:, : KM - 1] = updated_q
     if not hwrf:
         indx = ntk - 2
         cond_tr = cond_update
-        ctr = ctr + _masked_values(cond_tr[:, :, None], dellae * xmb[:, None, None] * DELT)
+        ctr = rescale_convective_tracers(ctr, q1, feedback_entry, ntk - 3)
+        tracer_tendency = native_tracer_feedback(dellae, q, cond_tr, ntk - 3)
+        ctr = ctr + _masked_values(cond_tr[:, :, None], tracer_tendency * xmb[:, None, None] * DELT)
         dp_mass = xmb[:, None] * (1000.0 * del_) / GRAV
         delebar = _masked_sum(cond_tr[:, :, None], dellae * dp_mass[:, :, None])
 
-        prev_zi = torch.zeros_like(zi[:, : KM - 1])
-        prev_zi[:, 1 : KM - 1] = zi[:, : KM - 2]
-        dz_borrow = zi[:, : KM - 1] - prev_zi
         tracer_ids = _level_values(1, NTR + 1, reference=ps).reshape(1, 1, NTR)
         ctr_mid = ctr[:, : KM - 1, :].clone()
+        pressure_amount = ctr_mid * delp[:, : KM - 1, None] / GRAV
         tracer_mass = torch.where(
             tracer_ids == float(indx),
-            ctr_mid * dz_borrow[:, :, None],
-            ctr_mid * delp[:, : KM - 1, None] / GRAV,
+            pressure_amount * (1. - q[:, : KM - 1, None]),
+            pressure_amount,
         )
         cond_tr_mid = cond_tr[:, : KM - 1, None]
         tsumn_tr = _masked_sum(cond_tr_mid & (ctr_mid < 0.0), tracer_mass)
@@ -1875,6 +1930,7 @@ def _run_scheme(state: SaSasShallowConvectionState, through: str,
         updated_ctr = _where(cond_tr_borrow & (~borrow_pos_tr)[:, None, :] & (ctr_mid < 0.0), (1.0 + rtnp_tr)[:, None, :] * ctr_mid, updated_ctr)
         updated_ctr = _where(cond_tr_borrow & (~borrow_pos_tr)[:, None, :] & (ctr_mid > 0.0), 0.0, updated_ctr)
         ctr[:, : KM - 1, :] = updated_ctr
+        new_qtr = rescale_convective_tracers(new_qtr, q1, feedback_entry, ntk - 1)
         new_qtr[:, :, 2 : 2 + NTR] = _where(cond_tr[:, :, None], ctr, new_qtr[:, :, 2 : 2 + NTR].clone())
         tsumn = tsumn_tr[:, NTR - 1]
         tsump = tsump_tr[:, NTR - 1]
@@ -1900,7 +1956,13 @@ def _run_scheme(state: SaSasShallowConvectionState, through: str,
             qtr_final = _where(not_enough, qtr_after_enough + wet_final / dp_aer[:, :, None], qtr_after_enough)
             wet_dep[:, 1 : KM - 1, :] = wet_final
             new_qtr[:, 1 : KM - 1, itc - 1 : itc - 1 + NTC] = qtr_final
-    fields.update({"new_q1": new_q1, "new_qtr": new_qtr, "ctr": ctr, "wet_dep": wet_dep, "tsumn": tsumn, "tsump": tsump, "rtnp": rtnp, "delebar": delebar})
+    else:
+        new_qtr = rescale_convective_tracers(new_qtr, q1, feedback_entry, ntk - 1)
+    new_q1 = gas_mass_vapor(new_q1, q, cond_update)
+    new_qtr = rescale_convective_tracers(new_qtr, feedback_entry, new_q1, ntk - 1)
+    if not hwrf:
+        ctr = rescale_convective_tracers(ctr, feedback_entry, new_q1, ntk - 3)
+    fields.update({"new_q1": new_q1, "new_t1": new_t1, "new_qtr": new_qtr, "ctr": ctr, "wet_dep": wet_dep, "tsumn": tsumn, "tsump": tsump, "rtnp": rtnp, "delebar": delebar})
     if through == "N":
         return state
 
@@ -1910,9 +1972,11 @@ def _run_scheme(state: SaSasShallowConvectionState, through: str,
     qes = EPS * es / (pfld + EPSM1 * es)
     qeso = _where(cond_o, torch.clamp_min(qes, 1.0e-8), qeso)
     cond_rntot = cnvflg_bool[:, None] & (levels_full < ktcon[:, None]) & (levels_full > kb[:, None])
-    rntot = _masked_sum(cond_rntot, pwo * xmb[:, None] * 0.001 * DELT)
+    rntot = _masked_sum(cond_rntot, pwo * xmb[:, None] * 0.001 * DELT, descending=True)
     deltbar = fields["deltbar"]
     delqbar = fields["delqbar"] if "delqbar" in fields else delqbar
+    rain_temperature = convective_native_temperature(new_t1, new_q1,
+        fields["phase_entry_temperature"], q, fields["gq0"], new_qtr, tracer_layout(state), CP, RD, fields["rv"])
     rn, qevap, delqev, delqbar, deltbar, new_t1, new_q1, flg = run_compile_island(
         "o_recurrence",
         "evap_recurrence",
@@ -1937,11 +2001,13 @@ def _run_scheme(state: SaSasShallowConvectionState, through: str,
         el2orc=el2orc,
         entry_q=q,
         entry_temperature=fields["phase_entry_temperature"],
+        layer_geopotential=fields["phil"],
         cp=CP,
         rd=RD,
         rv=fields["rv"],
         grav=GRAV,
         km=KM,
+        donor_temperature=rain_temperature,
     )
     rain_evaporation_scale = convective_rain_scale(fields["new_q1"], new_q1)
     new_qtr = rescale_convective_tracers(new_qtr, fields["new_q1"], new_q1, ntk - 1)
@@ -1951,6 +2017,7 @@ def _run_scheme(state: SaSasShallowConvectionState, through: str,
         return state
 
     rn = _where(cnvflg_bool & ((rn < 0.0) | (~flg)), 0.0, rn)
+    fields["precipitation_enthalpy"] = torch.zeros_like(rn)  # constant-kappa liquid carries no sensible heat
     ktop = _where(cnvflg_bool, ktcon, ktop)
     kbot = _where(cnvflg_bool, kbcon, kbot)
     kcnv = _where(cnvflg_bool, 2.0, kcnv)
@@ -1962,9 +2029,10 @@ def _run_scheme(state: SaSasShallowConvectionState, through: str,
     if ncloud > 0:
         cond_detrain = cnvflg_bool[:, None] & (levels_full[:, : KM - 1] >= kbcon[:, None]) & (levels_full[:, : KM - 1] <= ktcon[:, None])
         tem = dellal[:, : KM - 1] * xmb[:, None] * DELT
+        tem = pressure_mass_condensate(tem, new_q1[:, : KM - 1], q[:, : KM - 1], cond_detrain)
         ice_after, liq_after, temperature_after = detrain_cloud_condensate(new_qtr[:, : KM - 1, 0],
             new_qtr[:, : KM - 1, 1], new_t1[:, : KM - 1], new_q1[:, : KM - 1],
-            q[:, : KM - 1], tem, cond_detrain, CP)
+            q[:, : KM - 1], tem, cond_detrain, CP, fields["phase_entry_temperature"][:, : KM - 1])
         new_qtr[:, : KM - 1, 0] = ice_after
         new_qtr[:, : KM - 1, 1] = liq_after
         new_t1 = _place(new_t1, temperature_after, 0)
@@ -1987,9 +2055,9 @@ def _run_scheme(state: SaSasShallowConvectionState, through: str,
     ten_u = (new_u1 - u1) / DELT
     ten_v = (new_v1 - v1) / DELT
     ten_q[:, :, 0] = (new_q1 - q1) / DELT
-    ten_q = rain_host_tracer_tendencies(fields["gq0"], fields["rain_evaporation_scale"], ten_q[:, :, 0], DELT)
+    ten_q = rain_host_tracer_tendencies(fields["gq0"], convective_rain_scale(q1, new_q1), ten_q[:, :, 0], DELT)
     dqtr = (new_qtr - qtr) / DELT
-    fields.update({"rn": rn, "kbot": kbot, "ktop": ktop, "kcnv": kcnv, "cnvw": cnvw, "cnvc": cnvc, "ud_mf": ud_mf, "dt_mf": dt_mf, "new_qtr": new_qtr, "ten_t": ten_t, "ten_u": ten_u, "ten_v": ten_v, "ten_q": ten_q, "dqtr": dqtr})
+    fields.update({"rn": rn, "kbot": kbot, "ktop": ktop, "kcnv": kcnv, "cnvw": cnvw, "cnvc": cnvc, "ud_mf": ud_mf, "dt_mf": dt_mf, "new_t1": new_t1, "new_qtr": new_qtr, "ten_t": ten_t, "ten_u": ten_u, "ten_v": ten_v, "ten_q": ten_q, "dqtr": dqtr})
     return state
 
 

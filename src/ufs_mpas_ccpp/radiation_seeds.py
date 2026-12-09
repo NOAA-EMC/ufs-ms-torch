@@ -9,9 +9,10 @@ from dataclasses import dataclass
 
 import torch
 from mpas_pytorch import _torch_compat as torch_compat
-from rrtmgp_radiation_torch.radiation_group import gfs_mersenne_twister_uniform
+from rrtmgp_radiation_torch.radiation_group import gfs_mersenne_twister_uniform, gfs_mersenne_twister_words
+from ufs_physics_common.precision import wide_dtype
 
-from .clock import _nint_nonnegative
+from .clock import clock_milliseconds
 
 
 @dataclass(frozen=True)
@@ -55,11 +56,17 @@ def radiation_seed_offset(idate: torch.Tensor) -> torch.Tensor:
 def _permutation_seeds(
     sec: torch.Tensor, ipsd0: torch.Tensor, *, ipsdlim: int
 ) -> torch.Tensor:
-    """The radiation permutation seed of each of ``sec[B]``: the source's nonnegative NINT/MOD arithmetic and int32
-    addition, elementwise."""
+    """The radiation permutation seed of each of ``sec[B]`` (the clock, clock.py): the source's nonnegative NINT/MOD
+    arithmetic and int32 addition, elementwise.
+
+    NINT(100 sqrt(sec)) is NINT(sqrt(N)) for N = 10000 sec, ten times the clock's exact milliseconds: the integer
+    square root r and the half-integer test N > r**2 + r, in int64. The source's float64 form gives the same integer
+    (sqrt(N) is at least 1/(8 sqrt(N)) from a half-integer, far above its rounding, for sec under 1e10 s); the float32
+    clock of MPS could not form it in floats.
+    """
     if (
         sec.ndim != 1
-        or sec.dtype != torch.float64
+        or sec.dtype not in (torch.float32, torch.float64)
         or ipsd0.numel() != 1
         or ipsd0.dtype != torch.int32
         or ipsd0.device != sec.device
@@ -68,27 +75,77 @@ def _permutation_seeds(
     if type(ipsdlim) is not int or not 0 < ipsdlim <= torch.iinfo(torch.int32).max:
         raise ValueError("ipsdlim must be a positive source int32 limit")
     torch_compat.assert_async(torch.isfinite(sec).all(), "nonfinite radiation seed time")
-    value = 100.0 * torch.sqrt(torch.clamp_min(sec, 0.0))
+    rounded = _nint_sqrt(10 * clock_milliseconds(torch.clamp_min(sec, 0.0)), sec.dtype)
     torch_compat.assert_async(
-        (value < 2147483647.5).all(), "radiation seed NINT exceeds source int32"
+        (rounded <= 2147483647).all(), "radiation seed NINT exceeds source int32"
     )
-    rounded = _nint_nonnegative(value)
     return (
         torch.remainder(rounded, ipsdlim) + 1 + ipsd0.reshape(()).to(torch.int64)
     ).to(torch.int32)
 
 
+def _nint_sqrt(n: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """NINT(sqrt(n)) of int64 ``n >= 0`` (below 2**62), exactly: the integer square root r from the ``dtype`` root
+    (within one of r: the float32 root of n below 2**38 is within 0.05, the float64 root within 1e-6) corrected once each
+    way, then r + 1 where n > r**2 + r (sqrt(n) above r + 1/2; n is an integer, so never equal)."""
+    root = torch.floor(torch.sqrt(n.to(dtype))).to(torch.int64)
+    root = root - (root * root > n).to(torch.int64)
+    root = root + ((root + 1) * (root + 1) <= n).to(torch.int64)
+    return root + (n - root * root > root).to(torch.int64)
+
+
 def _random_index_rows(seeds: torch.Tensor, *, imax: int, count: int) -> torch.Tensor:
     """Source random_index_t of each of ``seeds[B]`` as rows ``[B, count]``: the MT stream in 624-value blocks,
-    CEILING then MAX(1) (the twist is row by row)."""
+    CEILING then MAX(1) (the twist is row by row).
+
+    Where the device holds float64, the source FP64 uniform (word / (2**32 - 1)) times ``imax``. MPS has no float64:
+    there the source FP64 division, multiplication and CEILING formed from the integer bits (``_indices_from_words``).
+    """
     if type(imax) is not int or not 0 < imax <= torch.iinfo(torch.int32).max:
         raise ValueError("random_index imax must be a positive source int32 limit")
     if type(count) is not int or count < 0:
         raise ValueError("random_index count must be a nonnegative static integer")
     if count == 0:
         return torch.empty((seeds.shape[0], 0), dtype=torch.int32, device=seeds.device)
+    if wide_dtype(seeds) != torch.float64:
+        return _indices_from_words(gfs_mersenne_twister_words(seeds, count), imax=imax)
     uniform = gfs_mersenne_twister_uniform(seeds, count)
     return torch.clamp_min(torch.ceil(uniform * imax), 1.0).to(torch.int32)
+
+
+def _integer_log2(value: torch.Tensor) -> torch.Tensor:
+    """Floor log2 of positive int32-range values, with zero mapped to zero."""
+    result = torch.zeros_like(value)
+    for shift in (16, 8, 4, 2, 1):
+        moved = value >> shift
+        use = moved > 0
+        result = result + use.to(torch.int64) * shift
+        value = torch.where(use, moved, value)
+    return result
+
+
+def _indices_from_words(words: torch.Tensor, *, imax: int) -> torch.Tensor:
+    """Source FP64 division, multiplication and CEILING using integer bits on MPS.
+
+    FP32 uniforms lose random-index bits. Exact rational CEILING also differs
+    when the source multiplication rounds a value just above an integer down.
+    Keep the rounded 53-bit uniform and the split product; no FP64 tensor is needed.
+    """
+    mask = 4294967295
+    exponent = _integer_log2(words) - 31
+    scaled = words << (21 - exponent)
+    mantissa = scaled + scaled // mask + ((scaled % mask) * 2 > mask).to(torch.int64)
+    lower_product = (mantissa & mask) * imax
+    upper_product = (mantissa >> 32) * imax + (lower_product >> 32)
+    lower_product = lower_product & mask
+    shift = 21 - exponent
+    integral = upper_product >> shift
+    upper_remainder = upper_product - (integral << shift)
+    half_ulp = torch.ones_like(words) << (_integer_log2(integral) - exponent)
+    rounds_down = (integral > 0) & ((upper_remainder < (half_ulp >> 32))
+        | ((upper_remainder == (half_ulp >> 32)) & (lower_product <= (half_ulp & mask))))
+    zero = (upper_remainder == 0) & (lower_product == 0)
+    return torch.clamp_min(integral + (~(zero | rounds_down)).to(torch.int64), 1).to(torch.int32)
 
 
 def radiation_seed_draws(

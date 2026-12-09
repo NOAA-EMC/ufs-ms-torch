@@ -16,6 +16,7 @@ from ufs_physics_common.precision import working_power
 from . import nsst_thermal as thermal
 from .nsst_dtm import WARM_FIELDS, dtl_reset, dtm_1p
 from .physics_prefix import merge_prefix_writes
+from .radiation_scaling import water_lw_boundary
 from .runtime_policy import scheme
 
 NSST_FIELDS = WARM_FIELDS + (
@@ -326,7 +327,9 @@ def apply_nsst(
         raise ValueError("surface iteration must be 1 or 2")
     if iteration == 1:
         prefix = nsst_first_guess(prefix)
-    return merge_prefix_writes(prefix, scheme(nsst_writes)(statein, grid, prefix, solhr, table, control))
+    surface, work, coupling = scheme(nsst_writes)(statein, grid, prefix, solhr, table, control)
+    result = merge_prefix_writes(prefix, (surface, work))
+    return replace(result, carry=replace(result.carry, coupling={**result.carry.coupling, **coupling}))
 
 
 def nsst_first_guess(prefix):
@@ -335,7 +338,7 @@ def nsst_first_guess(prefix):
     return replace(prefix, interstitial={**work, "flag_guess": work["flag_guess"] | (work["wind"] < 2.0)})
 
 
-def nsst_writes(statein, grid, prefix, solhr, table, control: NSSTControl) -> tuple[dict, dict]:
+def nsst_writes(statein, grid, prefix, solhr, table, control: NSSTControl) -> tuple[dict, dict, dict]:
     """The sfcprop and interstitial fields NSST pre/run/post write (``apply_nsst`` after loop-control1)."""
     surface, work = prefix.sfcprop, prefix.interstitial  # read by key only: unread fields stay unguarded
     written = {}
@@ -382,6 +385,15 @@ def nsst_writes(statein, grid, prefix, solhr, table, control: NSSTControl) -> tu
     )
     for name, member in bindings.items():
         f[name] = work[member + "_water"]
+    active = f["wet"] & f["flag_iter"] & (surface.use_lake_model != 1)
+    temperature = torch.where(active, f["tsurf"], 290.)
+    squared = temperature * temperature
+    emission = f["sfcemis"] * SBC * squared * squared
+    ocean, _, down, _ = water_lw_boundary(statein, prefix, emission)
+    f["dlwflx"] = torch.where(ocean, f["sfcemis"] * down, f["dlwflx"])
+    committed = ocean & active & ~f["flag_guess"]
+    coupling = {name: torch.where(committed, value, prefix.carry.coupling[name])
+                for name, value in (("water_lw_emission", emission), ("water_lw_down", down))}
     out = sfc_nst_run(f, solhr, table, control)
     nsst = {n: out[n] for n in NSST_FIELDS}
     written.update(tseal=out["tskin"], tsurf_water=out["tsurf"])
@@ -396,4 +408,4 @@ def nsst_writes(statein, grid, prefix, solhr, table, control: NSSTControl) -> tu
     written["tsfc_water"] = torch.where(
         post, torch.clamp_min(surface.tref + written["dtzm"], TGICE), work["tsfc_water"]
     )
-    return nsst, written
+    return nsst, written, coupling

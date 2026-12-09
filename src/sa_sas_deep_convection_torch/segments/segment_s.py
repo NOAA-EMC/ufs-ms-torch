@@ -10,6 +10,15 @@ from ufs_physics_common.ordered_sum import level_sum
 
 from sa_sas_deep_convection_torch.compile import run_compile_island
 from sa_sas_deep_convection_torch.constants import EPS, EPSM1, GRAV
+from sa_sas_deep_convection_torch.samf_interstitials import (
+    convective_condensate_ratios,
+    gas_mass_vapor,
+    momentum_transport_heat,
+    native_tracer_feedback,
+    pressure_mass_vapor,
+    rescale_convective_tracers,
+    vapor_borrowing_heat,
+)
 from sa_sas_deep_convection_torch.state import runtime_dimensions, SaSasDeepConvectionState, require_real, tracer_layout
 from sa_sas_deep_convection_torch.thermo import NXPVS, PVS_XMAX, PVS_XMIN, _fpvs_table_for_device
 
@@ -87,6 +96,7 @@ def run(state: SaSasDeepConvectionState) -> SaSasDeepConvectionState:
     for name, tensor in {"chem_pw": chem_pw, "wet_dep": wet_dep}.items():
         require_real(name, tensor, (ncol, KM, NTC))
 
+    liquid, ice = convective_condensate_ratios(q1, state.require("gq0"), qtr, tracer_layout(state))
     (
         to,
         qo,
@@ -154,6 +164,13 @@ def run(state: SaSasDeepConvectionState) -> SaSasDeepConvectionState:
         int(state.config.get("itc", 0)),
         int(state.config.get("ntc", 0)),
         int(state.config.get("ntr", 0)),
+        state.require("q"),
+        state.require("native_environment_heat"),
+        state.require("native_plume_heat"),
+        entry_temperature=state.require("phase_entry_temperature"),
+        layer_geopotential=state.require("phil"),
+        liquid=liquid, ice=ice,
+        rd=state.require("rd"), rv=state.require("rv"),
     )
 
     return state.with_updates(
@@ -230,6 +247,16 @@ def _feedback_borrow_wetdep_block(
     itc: int,
     ntc: int,
     ntr: int,
+    entry_vapor: torch.Tensor,
+    native_environment_heat: torch.Tensor,
+    native_plume_heat: torch.Tensor,
+    *,
+    entry_temperature=None,
+    layer_geopotential=None,
+    liquid=None,
+    ice=None,
+    rd=287.05,
+    rv=461.5,
 ) -> tuple[torch.Tensor, ...]:
     KM = q1.shape[1]
     NTR = ntr
@@ -250,6 +277,15 @@ def _feedback_borrow_wetdep_block(
     if not hwrf_samfdeep:
         ctro = torch.where(active_to_kmax[:, :, None], qtr[:, :, 2 : 2 + NTR], ctro)
 
+    # Feedback fluxes and positivity borrowing use frozen entry pressure mass.
+    # Convert the available reservoir before borrowing, not its final increment.
+    feedback_entry = torch.where(active_to_ktcon, entry_vapor, q1)
+    source_q = pressure_mass_vapor(q1, entry_vapor, active_to_ktcon)
+    new_q1 = pressure_mass_vapor(new_q1, entry_vapor, active_to_ktcon)
+    new_qtr = rescale_convective_tracers(new_qtr, q1, feedback_entry, ntk - 1)
+    if not hwrf_samfdeep:
+        ctr = rescale_convective_tracers(ctr, q1, feedback_entry, ntk - 3)
+
     zero_col = torch.zeros_like(cnvflg)
     delhbar = zero_col.clone()
     delqbar = zero_col.clone()
@@ -260,11 +296,13 @@ def _feedback_borrow_wetdep_block(
     delebar = torch.zeros((ncol, NTR), dtype=cnvflg.dtype, device=cnvflg.device)
 
     tem2 = xmb[:, None] * delt
-    dellat_all = (dellah - hvap * dellaq) / cp
+    dellat_all = (dellah - hvap * dellaq + native_environment_heat + native_plume_heat) / cp
     new_t1 = torch.where(feedback_layer, t1 + tem2 * dellat_all, new_t1)
-    new_q1 = torch.where(feedback_layer, q1 + tem2 * dellaq, new_q1)
+    new_q1 = torch.where(feedback_layer, source_q + tem2 * dellaq, new_q1)
     new_u1 = torch.where(feedback_layer, u1 + tem2 * dellau, new_u1)
     new_v1 = torch.where(feedback_layer, v1 + tem2 * dellav, new_v1)
+    # The resolved kinetic energy that the momentum transport removes returns as local heat.
+    new_t1 = torch.where(feedback_layer, new_t1 - momentum_transport_heat(u1, v1, new_u1, new_v1) / cp, new_t1)
 
     tem_mass = xmb[:, None] * (1000.0 * del_) / GRAV
     delhbar = _ordered_sum(torch.where(feedback_layer, tem_mass * dellah, torch.zeros_like(dellah)))
@@ -293,23 +331,32 @@ def _feedback_borrow_wetdep_block(
     adjusted_q1 = torch.where(pos_matrix & (new_q1 > 0.0), (1.0 + rtnp_matrix) * new_q1, adjusted_q1)
     adjusted_q1 = torch.where((~pos_matrix) & (new_q1 < 0.0), (1.0 + rtnp_matrix) * new_q1, adjusted_q1)
     adjusted_q1 = torch.where((~pos_matrix) & (new_q1 > 0.0), torch.zeros_like(new_q1), adjusted_q1)
-    new_q1 = torch.where(borrow_layer, adjusted_q1, new_q1)
+    borrowed_q1 = torch.where(borrow_layer, adjusted_q1, new_q1)
+    if liquid is None or ice is None:
+        denominator = torch.where(active_to_ktcon, 1.-q1, 1.)
+        liquid = torch.where(active_to_ktcon, torch.clamp_min(qtr[..., 1], 0.), 0.)/denominator
+        ice = torch.where(active_to_ktcon, torch.clamp_min(qtr[..., 0], 0.), 0.)/denominator
+    borrow_heat = vapor_borrowing_heat(new_q1, borrowed_q1, new_t1,
+        t1 if entry_temperature is None else entry_temperature, entry_vapor,
+        delp/GRAV, torch.zeros_like(t1) if layer_geopotential is None else layer_geopotential,
+        borrow_layer, cp, rd, rv, liquid, ice)
+    new_t1 = new_t1+borrow_heat/cp
+    new_q1 = borrowed_q1
 
     if not hwrf_samfdeep:
         tke_tracer_one_based = ntk - 2
         tracer_feedback = feedback_layer[:, :, None]
-        ctr = torch.where(tracer_feedback, ctr + dellae * xmb[:, None, None] * delt, ctr)
+        tracer_tendency = native_tracer_feedback(dellae, entry_vapor, feedback_layer, ntk - 3)
+        ctr = torch.where(tracer_feedback, ctr + tracer_tendency * xmb[:, None, None] * delt, ctr)
         delebar = _ordered_sum(torch.where(tracer_feedback, dellae * xmb[:, None, None] * (1000.0 * del_)[:, :, None] / GRAV, torch.zeros_like(dellae)))
 
-        dz_prefix = torch.zeros_like(delp[:, : KM - 1])
-        dz_prefix[:, 0] = zi[:, 0]
-        dz_prefix[:, 1:] = zi[:, 1 : KM - 1] - zi[:, : KM - 2]
         tracer_ids = torch.arange(1, NTR + 1, dtype=cnvflg.dtype, device=cnvflg.device).reshape(1, 1, NTR)
         ctr_prefix = ctr[:, : KM - 1, :]
+        pressure_amount = ctr_prefix * delp[:, : KM - 1, None] / GRAV
         ctr_mass = torch.where(
             tracer_ids == float(tke_tracer_one_based),
-            ctr_prefix * dz_prefix[:, :, None],
-            ctr_prefix * delp[:, : KM - 1, None] / GRAV,
+            pressure_amount * (1. - entry_vapor[:, : KM - 1, None]),
+            pressure_amount,
         )
         tracer_prefix_layer = prefix_layer[:, :, None]
         tsumn_tr = _ordered_sum(torch.where(tracer_prefix_layer & (ctr_prefix < 0.0), ctr_mass, torch.zeros_like(ctr_mass)))
@@ -351,6 +398,11 @@ def _feedback_borrow_wetdep_block(
             wet_dep = torch.where(layer & ~enough, torch.zeros_like(wet_after_enough), wet_after_enough)
             new_qtr = new_qtr.clone()
             new_qtr[:, :, qtr_start:qtr_stop] = qtr_aerosols
+
+    new_q1 = gas_mass_vapor(new_q1, entry_vapor, active_to_ktcon)
+    new_qtr = rescale_convective_tracers(new_qtr, feedback_entry, new_q1, ntk - 1)
+    if not hwrf_samfdeep:
+        ctr = rescale_convective_tracers(ctr, feedback_entry, new_q1, ntk - 3)
 
     return (
         to,

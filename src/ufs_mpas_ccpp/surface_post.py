@@ -628,7 +628,8 @@ def run_surface_sequence(
         budget = {} if water_budgets is not None else None
         if iteration == 1:
             prefix = scheme(apply_noahmp)(
-                statein, grid, prefix, hpbl, noahmp_case_with_plan(noah_case, device=statein.pgr.device),
+                statein, grid, prefix, hpbl, noahmp_case_with_plan(noah_case,
+                    device=statein.pgr.device, dtype=statein.tgrs.dtype),
                 julian=julian, yearlen=yearlen, water_budget=budget, parameter_scales=noahmp_scales,
             )
         else:
@@ -639,7 +640,7 @@ def run_surface_sequence(
             prefix, cpllnd2atm=noah_case["driver_options"]["cpllnd2atm"]
         )
         prefix = apply_sea_ice(
-            statein, prefix, table, delt, thsfc_loc=surface_config.thsfc_loc
+            statein, prefix, table, delt, thsfc_loc=surface_config.thsfc_loc, iteration=iteration
         )
         prefix = finish_surface_iteration(
             prefix,

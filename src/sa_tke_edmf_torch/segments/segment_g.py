@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import torch
+from ufs_physics_common.precision import wide_dtype
 from ufs_physics_common.ordered_sum import level_sum
 
 from sa_tke_edmf_torch.compile import run_compile_island
@@ -33,6 +34,14 @@ if NTCW != 2:
     raise ImportError(f"_plume_block concatenates the qv, ql, tracer and TKE slots; it needs NTCW == 2, got {NTCW}")
 
 
+def _saturation_gamma(qs: torch.Tensor, temperature: torch.Tensor, active: torch.Tensor) -> torch.Tensor:
+    if qs.device.type == "mps":
+        vapor = torch.where(active, qs, torch.zeros_like(qs))
+        thermal = torch.where(active, safe_signed_denominator(temperature), torch.ones_like(temperature))
+        return EL2ORC * vapor / thermal ** 2
+    return (EL2ORC * qs.to(wide_dtype(qs)) / safe_signed_denominator(temperature).to(wide_dtype(qs)) ** 2).to(qs.dtype)
+
+
 def levels_over(base: torch.Tensor, first: int, levels: list[torch.Tensor]) -> torch.Tensor:
     """``base`` with levels ``first, first + 1, ...`` (dim 1) replaced by ``levels``, in one slice.
 
@@ -45,6 +54,8 @@ def levels_over(base: torch.Tensor, first: int, levels: list[torch.Tensor]) -> t
 
 
 def _levels_over(base, first, levels):
+    if not levels:
+        return base
     return torch.slice_scatter(base, torch.stack(levels, dim=0).movedim(0, 1), dim=1, start=first,
                                end=first + len(levels))
 
@@ -107,8 +118,7 @@ def _first_plume_thermo_recurrence(
         qs = torch.maximum(qmin, EPS * es / (plyr_rows[j] + EPSM1 * es))
         dq = qtu_j - qs
         saturated = cnvflg & (dq > 0.0)
-        # Float64 quotient rounded once (no-op in float64): the floored tlu**2 underflows float32.
-        gamma = (EL2ORC * qs.double() / safe_signed_denominator(tlu).double() ** 2).to(qs.dtype)
+        gamma = _saturation_gamma(qs, tlu, saturated)
         qlu = dq / (1.0 + gamma)
         qtu_j = torch.where(saturated, qs + qlu, qtu_j)
         tem1 = torch.where(saturated, 1.0 + FV * qs - qlu, 1.0 + FV * qtu_j)
@@ -204,8 +214,7 @@ def _cloud_plume_recurrence(
         qs = torch.maximum(qmin, EPS * es / (plyr_rows[j] + EPSM1 * es))
         dq = qtu_j - qs
         saturated = active & (dq > 0.0)
-        # Float64 quotient rounded once (no-op in float64): the floored tlu**2 underflows float32.
-        gamma = (EL2ORC * qs.double() / safe_signed_denominator(tlu).double() ** 2).to(qs.dtype)
+        gamma = _saturation_gamma(qs, tlu, saturated)
         qlu = dq / (1.0 + gamma)
         qtu_j = torch.where(saturated, qs + qlu, qtu_j)
         thlu_cols.append(thlu_j)

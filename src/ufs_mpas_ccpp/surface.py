@@ -43,6 +43,28 @@ def bounded_surface_temperature(
     return torch.where(valid(temperature), temperature, 273.15)
 
 
+def cold_ice_temperatures(
+    surface: torch.Tensor, thickness: torch.Tensor, snow_water_mm: torch.Tensor
+) -> torch.Tensor:
+    """Initialize Winton layer centers from steady snow/ice conduction.
+
+    Internal analyses are unavailable. Use the model's admitted mass, a
+    melting-limited top and its -1.8 C basal boundary, never copied skin heat.
+    This sets the cold inventory only; it is not a timestep energy correction.
+    """
+    hice = torch.clamp(thickness, min=0.1, max=8.0)
+    snow = torch.clamp(snow_water_mm * 0.001, min=0.0, max=2.0)
+    snow = torch.where(snow > 2.0 * hice, hice + hice, snow) * (1000.0 / 330.0)
+    top = torch.minimum(
+        surface - 273.15,
+        torch.where(snow > 0.0, torch.zeros_like(snow), torch.full_like(snow, -0.054)),
+    )
+    total = snow / 0.31 + hice / 2.03
+    upper = top + (-1.8 - top) * (snow / 0.31 + hice / (4.0 * 2.03)) / total
+    lower = top + (-1.8 - top) * (snow / 0.31 + 3.0 * hice / (4.0 * 2.03)) / total
+    return torch.clamp_max(torch.stack((upper, lower), dim=1), -0.0541) + 273.15
+
+
 def initialize_surface(
     native: NativeSurface,
     physics: Statein,
@@ -62,6 +84,9 @@ def initialize_surface(
         raise ValueError("invalid static surface owned extent")
     if type(control.initialize_noahmp_liquid) is not bool:
         raise TypeError("initialize_noahmp_liquid must be a static bool")
+    if (type(control.min_seaice) not in (int, float) or not math.isfinite(control.min_seaice)
+            or not 0.0 < control.min_seaice <= 1.0):
+        raise ValueError("cold surface min_seaice must be in (0, 1]")
     if any(type(x) is not int for x in (control.jdat_month, control.imn, control.ntqv)):
         raise TypeError("surface month and tracer controls must be static integers")
     device, real = physics.tgrs.device, physics.tgrs.dtype
@@ -227,7 +252,16 @@ def initialize_surface(
     set_members(sst, "tsfco", "tref")
     ti = bounded_surface_temperature(x("ufs_sfc_tisfc"), skin)
     set_members(ti, "tisfc")
-    set_members(ti[:, None], "tiice")
+    # Use the same tiles as the first surface call, not an unrelated analyzed skin.
+    active_ice = ~land_mask & (ice >= control.min_seaice)
+    # Match the first composite's grid-mean to per-ice-area snow conversion.
+    ice_water = water * (1.0 / torch.where(active_ice, ice, 1.0))
+    internal_ice = cold_ice_temperatures(ti, x("ufs_sfc_hice"), ice_water)
+    set_members(torch.where(active_ice[:, None], internal_ice, ti[:, None]), "tiice")
+    fraction = torch.where(active_ice, ice, 0.0)
+    water_skin = torch.where(active_ice & (ice < 1.0), torch.clamp_min(ti, 271.2), sst)
+    composite = fraction * ti + (1.0 - fraction) * water_skin
+    set_members(torch.where(land_mask, skin, composite), "tsfc")
     set_members(ice, "fice")
     set_members(torch.clamp_min(x("ufs_sfc_hice"), 0.0), "hice")
     set_members(water, "snowd", "weasd", "weasdl", "weasdi", "sneqvoxy")
@@ -259,6 +293,10 @@ def initialize_surface(
     set_members(green, "vfrac")
     tg3 = bounded_surface_temperature(x("ufs_sfc_tg3"), x("tmn"))
     set_members(torch.where(glacier, torch.clamp_max(tg3, 263.15), tg3), "tg3")
+    set_members(tg3 - 273.16, "taqxy")
+    set_members(0., "slc_roundoffxy")
+    set_members(-1., "canopy_heat_capacityxy")  # Cold initialization, not a missing warm state.
+    set_members(tg3, "tburxy")
     set_members(x("ter"), "oro", "oro_uf")
     set_members(torch.clamp_min(x("ufs_sfc_ust"), 0.0), "uustar")
     set_members(qv, "qss")
@@ -297,6 +335,10 @@ def initialize_surface(
         "iceprv",
         "snowprv",
         "graupelprv",
+        "precipheatprv",
+        "pheatmp",
+        "pheatdeep",
+        "pheatshal",
         "draincprv",
         "drainncprv",
         "diceprv",

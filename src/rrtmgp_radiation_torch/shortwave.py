@@ -13,9 +13,6 @@ from .tables import RrtmgpTableBundle, RrtmgpTableFile
 TensorOrString = torch.Tensor | str
 
 
-_SHORTWAVE_CLOUD_TABLE_CACHE: dict[tuple[int, int], tuple[object, ...]] = {}
-
-
 def _to_real(value: TensorOrString, *, name: str) -> torch.Tensor:
     if not isinstance(value, torch.Tensor):
         raise TypeError(f"{name} must be a torch tensor")
@@ -125,8 +122,9 @@ def _shortwave_cloud_table_inputs(
     roughness = int(table.dimensions.get("nrghice", tensors["lut_extice"].shape[0])) - 1
     if ice_roughness_index is not None:
         roughness = int(ice_roughness_index)
-    key = (id(table), roughness)
-    cached = _SHORTWAVE_CLOUD_TABLE_CACHE.get(key)
+    if table._cloud_inputs is None:
+        object.__setattr__(table, "_cloud_inputs", {})
+    cached = table._cloud_inputs.get(roughness)
     if cached is not None:
         return cached
 
@@ -152,7 +150,7 @@ def _shortwave_cloud_table_inputs(
         liq_step,
         ice_step,
     )
-    _SHORTWAVE_CLOUD_TABLE_CACHE[key] = prepared
+    table._cloud_inputs[roughness] = prepared
     return prepared
 
 
