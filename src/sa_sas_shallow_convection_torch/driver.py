@@ -978,6 +978,12 @@ def run_sa_sas_shallow_convection_compacted(
     kept = [name for name in outputs if is_column(fields[name])]
     columns.update({f"at_e.{name}": fields[name] for name in kept})
     batch = {}
+    need = fields["cnvflg"] != 0.0
+    # The scheme reads the buffer's copies and these non-column values only: the full-size fields and A-E locals
+    # at E are released once gathered (run_compacted release_inputs), not live beside the buffer through F onwards.
+    field_values = {name: None if name in field_slots else value for name, value in fields.items()}
+    env_values = {name: None if name in env_slots else value for name, value in env.items()}
+    at_e = env = fields = None
 
     def scheme(part: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         size = part[field_slots["q1"]].shape[0]
@@ -985,9 +991,9 @@ def run_sa_sas_shallow_convection_compacted(
         if "im" in config:  # the declared column count is the buffer's
             config = {**config, "im": size}
         buffer = SaSasShallowConvectionState(
-            {name: part[field_slots[name]] if name in field_slots else value for name, value in fields.items()},
+            {name: part[field_slots[name]] if name in field_slots else value for name, value in field_values.items()},
             config, mutable=True)
-        locals_e = {name: part[env_slots[name]] if name in env_slots else value for name, value in env.items()}
+        locals_e = {name: part[env_slots[name]] if name in env_slots else value for name, value in env_values.items()}
         locals_e["ncol"] = size
         _separate_new_qtr(buffer.fields, locals_e)
         current = _in_scheme_context(buffer, lambda: _run_scheme(buffer, through, locals_e))
@@ -997,8 +1003,8 @@ def run_sa_sas_shallow_convection_compacted(
     def tensor_call(fn, *args):
         return run_compile_island("recurrence_chunks", fn.__name__, fn, *args)
 
-    merged = run_compacted(scheme, columns, fields["cnvflg"] != 0.0, region=region,
-                           fraction=fraction, tensor_call=tensor_call, inputs=gathered)
+    merged = run_compacted(scheme, columns, need, region=region, fraction=fraction, tensor_call=tensor_call,
+                           inputs=gathered, release_inputs=True)
     return SaSasShallowConvectionState(
         {name: batch[name] if name in batch else merged[f"at_e.{name}"] for name in outputs}, state.config)
 

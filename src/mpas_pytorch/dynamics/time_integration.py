@@ -15,7 +15,7 @@ import functools
 import warnings
 import weakref
 from collections.abc import Callable, Mapping
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, cast
@@ -28,19 +28,6 @@ from mpas_pytorch.autodiff.checkpoint import (
     checkpoint_if_enabled,
     checkpoint_state_dict,
 )
-
-try:
-    from torch.utils.checkpoint import (
-        CheckpointPolicy as _CheckpointPolicy,
-    )
-    from torch.utils.checkpoint import (
-        create_selective_checkpoint_contexts as _create_selective_checkpoint_contexts,
-    )
-except ImportError:  # pragma: no cover - exercised by older CUDA images.
-    _CheckpointPolicy = None  # type: ignore[misc,assignment]
-    _create_selective_checkpoint_contexts = None  # type: ignore[assignment]
-
-
 from mpas_pytorch.config_defaults import (
     ATMOSPHERE_INERT_ADVECTION_ORDER_KEYS,
     FORTRAN_DEFAULTS,
@@ -70,6 +57,7 @@ from mpas_pytorch.dynamics.stencil_ops import (
 )
 from mpas_pytorch.initialization import resolve_len_disp
 from mpas_pytorch.precision import (
+    DeviceChecks,
     assert_async,
     floating_dtype,
     require_uniform_precision,
@@ -158,29 +146,6 @@ def _reverse_ad_region_names(
     )
 
 
-# Inner non-reentrant checkpoints must preserve autograd.grad reachability while
-# avoiding activation saves during the forward pass. MUST_RECOMPUTE is the
-# PyTorch 2.7 save-nothing policy; PREFER_RECOMPUTE is equivalent to vanilla
-# checkpointing and still allows the default activation-saving behavior.
-
-
-def _missing_save_nothing_context():
-    raise RuntimeError(
-        "gradient_checkpointing with save-nothing selective checkpointing requires "
-        "torch.utils.checkpoint.CheckpointPolicy/create_selective_checkpoint_contexts. "
-        f"Installed PyTorch {torch.__version__} does not provide that API."
-    )
-
-
-if _CheckpointPolicy is not None and _create_selective_checkpoint_contexts is not None:
-    _SAVE_NOTHING_CONTEXT: Callable[..., Any] = functools.partial(
-        _create_selective_checkpoint_contexts,
-        lambda ctx, op, *args, **kwargs: _CheckpointPolicy.MUST_RECOMPUTE,
-    )
-else:
-    _SAVE_NOTHING_CONTEXT = _missing_save_nothing_context
-
-
 def _checkpoint_non_tensor_signature_for_policy(config: Mapping[str, Any]) -> Any:
     """Full distributed replay compares diagnostic cache bindings, not addresses."""
     if config.get("_halo_exchanger") is None:
@@ -194,35 +159,33 @@ def _checkpoint_non_tensor_signature_for_policy(config: Mapping[str, Any]) -> An
 
 def _checkpoint_context_for_policy(
     config: Mapping[str, Any],
-) -> Callable[..., Any] | None:
-    """Preserve eager selective recomputation without suppressing cold compilation.
+) -> Callable[..., Any]:
+    """Run a checkpoint's forward and its recompute under the policies of the calling step.
 
-    The selective TorchDispatchMode prevents Dynamo from compiling a cold nested
-    region on the pinned toolchain. Standard non-reentrant checkpointing still
-    recomputes activations and supports autograd.grad, without that dispatch mode.
-    Numerical expressions and checkpoint boundaries are identical in both cases.
+    Plain non-reentrant checkpointing already saves no activation of the region. A
+    selective "recompute everything" mode keeps the same memory, doubles the time of a
+    gradient step (a Python dispatch per operator) and stops Dynamo from compiling a
+    cold region, so eager and compiled steps both use the plain form.
     """
-    from .compile_utils import compile_enabled
     from .stencil_ops import (
         _STENCIL_COMPILE_POLICY,
         use_prepared_stencil_compile_policy,
     )
 
-    compiled = compile_enabled(dict(config))
+    # Recompute occurs after atm_srk3 has left its policy scope. Capture the
+    # immutable owner, not a new plan or a differently grouped numerical path.
     stencil_policy = _STENCIL_COMPILE_POLICY.get()
     exchanger = config.get("_halo_exchanger")
 
-    class _WithPlan:
-        """Policy scope around a checkpoint context; it can be entered again.
+    class _PolicyScope:
+        """The step's policies; the scope can be entered again.
 
         Non-reentrant checkpointing enters one recompute context on every recompute,
         that is once per backward pass through the region (a second pass follows
-        ``retain_graph=True``). Each entry therefore builds its own policy scope
-        around the same inner dispatch mode.
+        ``retain_graph=True``). Each entry therefore builds its own scope.
         """
 
-        def __init__(self, inner: Callable[[], Any]) -> None:
-            self._inner = inner
+        def __init__(self) -> None:
             self._stacks: list[ExitStack] = []
 
         def __enter__(self) -> None:
@@ -234,7 +197,6 @@ def _checkpoint_context_for_policy(
                     )
                 if exchanger is not None:
                     stack.enter_context(dynamics_halo_policy(exchanger))
-                stack.enter_context(self._inner())
             except BaseException:
                 stack.close()
                 raise
@@ -243,18 +205,7 @@ def _checkpoint_context_for_policy(
         def __exit__(self, *exc: Any) -> bool | None:
             return self._stacks.pop().__exit__(*exc)
 
-    def contexts():
-        # Recompute occurs after atm_srk3 has left its policy scope. Capture the
-        # immutable owner, not a new plan or a differently grouped numerical path.
-        if compiled:
-            return _WithPlan(nullcontext), _WithPlan(nullcontext)
-        # The forward and recompute modes of one checkpoint call must share one
-        # storage: PyTorch 2.15 looks up every recomputed op, MUST_RECOMPUTE ones
-        # included, in what the forward mode recorded.
-        forward_mode, recompute_mode = _SAVE_NOTHING_CONTEXT()
-        return _WithPlan(lambda: forward_mode), _WithPlan(lambda: recompute_mode)
-
-    return contexts
+    return lambda: (_PolicyScope(), _PolicyScope())
 
 
 # =============================================================================
@@ -3001,6 +2952,17 @@ _COMPILED_STEP_PLAN_EXECUTION_CONFIG_KEYS = frozenset(
 )
 
 
+# These choose when a run starts and how long it runs; no dycore kernel reads them. Kept in the key, they made a new
+# specialization (and a new compile-store key) for every start date of one configuration.
+_COMPILED_STEP_PLAN_RUN_CONFIG_KEYS = frozenset(
+    {
+        "config_start_time",
+        "config_stop_time",
+        "config_run_duration",
+    }
+)
+
+
 def _compiled_plan_freeze_value(value: Any) -> Any | None:
     """Return a hashable, static representation of a plan config value."""
     if isinstance(value, torch.Tensor):
@@ -3042,6 +3004,8 @@ def _compiled_step_namelist_key(
         if key in _COMPILED_STEP_PLAN_INTERNAL_CONFIG_KEYS:
             continue
         if key in _COMPILED_STEP_PLAN_EXECUTION_CONFIG_KEYS:
+            continue
+        if key in _COMPILED_STEP_PLAN_RUN_CONFIG_KEYS:
             continue
         if key.startswith("config_torch_compile_"):
             continue
@@ -5080,18 +5044,48 @@ def physics_energy_to_rtheta(power, rtheta, zz, *, constants, heat_capacity=None
     EOS and must not evaluate a fractional power or its singular derivative.
     Cached diagnostic Exner remains fixed within a dynamics substep.
     """
-    assert_async((torch.isfinite(power) & torch.isfinite(rtheta) & (rtheta > 0.)
-                  & torch.isfinite(zz) & (zz > 0.)).all(), "invalid native thermal power operands")
+    checks = DeviceChecks("invalid native thermal power")  # one device assertion, one reduction per shape
+    checks.require(torch.isfinite(power) & torch.isfinite(rtheta) & (rtheta > 0.) & torch.isfinite(zz) & (zz > 0.),
+                   "invalid native thermal power operands")
+    # The exponent is filled on the device: a step graph cannot copy a host value (new_tensor does).
     pi = (zz * (constants.RD / constants.P0) * rtheta).pow(
-        rtheta.new_tensor(constants.RD / constants.CV))
+        rtheta.new_full((), constants.RD / constants.CV))
     forcing = power / (constants.CP * pi)
     if heat_capacity is not None:
         vapor = vapor + torch.zeros_like(rtheta)
-        assert_async((torch.isfinite(heat_capacity) & (heat_capacity > 0.)
-                      & torch.isfinite(vapor) & (1.+constants.RVORD*vapor > 0.)).all(),
-                     "invalid physical mixture heat capacity")
+        checks.require(torch.isfinite(heat_capacity) & (heat_capacity > 0.)
+                       & torch.isfinite(vapor) & (1.+constants.RVORD*vapor > 0.),
+                       "invalid physical mixture heat capacity")
         forcing = forcing * (constants.CV * (1.+constants.RVORD*vapor) / heat_capacity)
+    checks.finish()
     return forcing
+
+
+PHYSICS_ENERGY_COMPILE_TARGET = "dynamics_tendency_physics_energy_region"
+
+
+def _physics_energy_rtheta_tendency_numeric(energy_physics, rtheta_base, rtheta_p, zz, scalars, theta_physics, *,
+                                            lo, hi, vapor_index, constants):
+    """The RK theta forcing with the native thermal power of solve rows [lo, hi) converted
+    (``physics_energy_to_rtheta``), zero elsewhere, added to ``theta_physics`` when given. ``vapor_index`` (or
+    None): the mixture's vapour in ``scalars``, for the live heat capacity. One region
+    (``PHYSICS_ENERGY_COMPILE_TARGET``): eagerly it is about 50 full-field kernels a call."""
+    heat_capacity, vapor = None, 0.
+    if vapor_index is not None:
+        vapor = scalars[lo:hi][..., vapor_index]
+        heat_capacity = constants.CV*(1.+constants.RVORD*vapor)
+    converted = physics_energy_to_rtheta(
+        energy_physics[lo:hi], rtheta_base[lo:hi] + rtheta_p[lo:hi], zz[lo:hi],
+        constants=constants, heat_capacity=heat_capacity, vapor=vapor)
+    converted = torch.cat((torch.zeros_like(energy_physics[:lo]), converted, torch.zeros_like(energy_physics[hi:])),
+                          dim=0)
+    return converted if theta_physics is None else theta_physics + converted
+
+
+def physics_energy_rtheta_tendency(numeric, *args, **kwargs):
+    """Call ``numeric`` (``_physics_energy_rtheta_tendency_numeric``, compiled or not). It stays an eager call in each
+    step, so a tool can fail it while a step graph is captured (tools/coupled/step_graph_check.py)."""
+    return numeric(*args, **kwargs)
 
 
 def execute_rk_step(
@@ -6286,25 +6280,26 @@ def execute_rk_step(
         theta_physics = get_optional_tensor_dynamics_tendency("tend_rtheta_physics")
         energy_physics = get_optional_tensor_dynamics_tendency("tend_energy_physics")
         calorics = config.get("_physics_calorics")
-        heat_capacity, vapor = None, 0.
         lo, hi = cellSolveStart_dynamics_tendency - 1, cellSolveEnd_dynamics_tendency
-        if calorics is not None:
-            vapor_index, _liquid_indices, _ice_indices = calorics
-            scalar_state = get_tensor_dynamics_tendency("scalars")[lo:hi]
-            vapor = scalar_state[..., vapor_index]
-            heat_capacity = constants.CV*(1.+constants.RVORD*vapor)
         if energy_physics is not None:
             reference = get_tensor_dynamics_tendency("rho_zz")
             if (energy_physics.shape != reference.shape or energy_physics.dtype != reference.dtype
                     or energy_physics.device != reference.device):
                 raise ValueError("native thermal power differs from the RK atmosphere")
-            converted = physics_energy_to_rtheta(
-                energy_physics[lo:hi],
-                state_dict["rtheta_base"][lo:hi] + get_tensor_dynamics_tendency("rtheta_p")[lo:hi],
-                state_dict["zz"][lo:hi], constants=constants, heat_capacity=heat_capacity, vapor=vapor)
-            converted = torch.cat((torch.zeros_like(reference[:lo]), converted,
-                                   torch.zeros_like(reference[hi:])), dim=0)
-            theta_physics = converted if theta_physics is None else theta_physics + converted
+            vapor_index = None if calorics is None else calorics[0]
+            energy_numeric = _maybe_compile_kernel(
+                PHYSICS_ENERGY_COMPILE_TARGET,
+                _physics_energy_rtheta_tendency_numeric,
+                enabled=compile_on and not torch.is_grad_enabled() and _kernel_compile_enabled_for_device(
+                    PHYSICS_ENERGY_COMPILE_TARGET, config, device=energy_physics.device),
+                mode=compile_mode,
+                backend=compile_backend,
+                specialization_key=(lo, hi, vapor_index, theta_physics is None),
+            )
+            theta_physics = physics_energy_rtheta_tendency(
+                energy_numeric, energy_physics, state_dict["rtheta_base"], get_tensor_dynamics_tendency("rtheta_p"),
+                state_dict["zz"], get_tensor_dynamics_tendency("scalars") if calorics is not None else None,
+                theta_physics, lo=lo, hi=hi, vapor_index=vapor_index, constants=constants)
 
         dynamics_tendency_compile_region_names: tuple[str, ...] = ()
         compile_whole_dynamics_tendency = False

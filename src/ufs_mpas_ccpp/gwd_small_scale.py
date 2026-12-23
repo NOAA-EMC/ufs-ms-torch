@@ -8,6 +8,7 @@ from collections.abc import Mapping
 
 import torch
 from mpas_pytorch import _torch_compat as torch_compat
+from mpas_pytorch.precision import DeviceChecks
 from gfs_surface_layer_torch.driver import CP, GRAV, RD, RVRDM1
 from sa_tke_edmf_torch.diagnostics import add_diagnostic_
 
@@ -45,7 +46,8 @@ def drag_suite_psl(
         if value.shape != () or value.dtype != t.dtype or value.device != t.device:
             raise ValueError(f"PSL {name} requires a device-local scalar in the working dtype")
     kpbl = fields["kpbl"].to(torch.int64)
-    torch_compat.assert_async(((kpbl >= 1) & (kpbl <= km)).all(), "invalid PSL PBL index")
+    checks = DeviceChecks("invalid PSL drag")  # one device assertion, one reduction per shape
+    checks.require((kpbl >= 1) & (kpbl <= km), "invalid PSL PBL index")
     vtj = t * (1.0 + RVRDM1 * q)
     ro = (1.0 / RD) * prsl / vtj
     zl = phil * (1.0 / GRAV)
@@ -117,10 +119,10 @@ def drag_suite_psl(
             waves.append(torch.where(stable[:, None] & in_pbl, tendency, 0.0))
         wave_u, wave_v = waves
     if control["do_gsl_drag_tofd"]:
-        torch_compat.assert_async((torch.isfinite(dtp) & (dtp > 0.0)), "invalid TOFD timestep")
-        torch_compat.assert_async((torch.isfinite(alpha_fd) & (alpha_fd >= 0.0)), "invalid TOFD coefficient")
-        torch_compat.assert_async((torch.isfinite(varss) & (varss >= 0.0)).all(), "invalid TOFD orography")
-        torch_compat.assert_async((~land[:, None] | (torch.isfinite(zl) & (zl > 0.0))).all(), "invalid TOFD height")
+        checks.require(torch.isfinite(dtp) & (dtp > 0.0), "invalid TOFD timestep")
+        checks.require(torch.isfinite(alpha_fd) & (alpha_fd >= 0.0), "invalid TOFD coefficient")
+        checks.require(torch.isfinite(varss) & (varss >= 0.0), "invalid TOFD orography")
+        checks.require(~land[:, None] | (torch.isfinite(zl) & (zl > 0.0)), "invalid TOFD height")
         a1 = 0.00026615161 * varss.square()
         a2 = a1 * 0.005363
         safe_z = torch.where(land[:, None], zl, 1.0)
@@ -172,11 +174,11 @@ def drag_suite_psl(
             dtend = dtend.clone()
             process = control["index_of_process_orographic_gwd"] - 1
             temperature_slot = fields["dtidx"][control["index_of_temperature"] - 1, process]
-            torch_compat.assert_async(temperature_slot <= dtend.shape[2], "PSL diagnostic slot outside allocation")
+            checks.require(temperature_slot <= dtend.shape[2], "PSL diagnostic slot outside allocation")
             add_diagnostic_(dtend, form_heat * dtp, temperature_slot)
             for name, wave, form in (("index_of_x_wind", wave_u, form_u), ("index_of_y_wind", wave_v, form_v)):
                 slot = fields["dtidx"][control[name] - 1, process]
-                torch_compat.assert_async(slot <= dtend.shape[2], "PSL diagnostic slot outside allocation")
+                checks.require(slot <= dtend.shape[2], "PSL diagnostic slot outside allocation")
                 if control["do_gsl_drag_ss"]:
                     add_diagnostic_(dtend, wave * dtp, slot)
                 if control["do_gsl_drag_tofd"]:
@@ -199,6 +201,7 @@ def drag_suite_psl(
             result["dtaux2d_" + tag], result["dtauy2d_" + tag] = x, y
             result["dusfc_" + tag] = -(1.0 / GRAV) * integrate(x)
             result["dvsfc_" + tag] = -(1.0 / GRAV) * integrate(y)
+    checks.finish()
     return result
 
 

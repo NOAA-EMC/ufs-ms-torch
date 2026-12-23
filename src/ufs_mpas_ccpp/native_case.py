@@ -51,7 +51,7 @@ from noahmp_land_surface_torch.tables import (
 )
 from rrtmgp_radiation_torch.radiation_group import _table_metadata
 from rrtmgp_radiation_torch.tables import TABLE_FILES, load_rrtmgp_tables
-from rrtmgp_radiation_torch.merra2 import GRIDCOMP, months_needed
+from rrtmgp_radiation_torch.merra2 import GRIDCOMP
 from rrtmgp_radiation_torch.setup import CO2_MIN_YEAR
 from tempo_torch.mp_tempo import mp_tempo_init
 
@@ -76,7 +76,8 @@ from . import (
     prepare_timestep_clock,
 )
 from .land import prepare_noahmp_coupled_case
-from .initialization import RADIATION_DATA_HOURS, V17_DATA_YEARS, validate_gwd_suite
+from .initialization import V17_DATA_YEARS, aerosol_months, validate_gwd_suite
+from .read_ahead import read_ahead
 
 TRACERS = ("qv", "qc", "qr", "qi", "qs", "qg", "ni", "nr", "sgs_tke", "o3mr")
 OZONE_SHA256 = "41315c2c3ae49311a6e2ca36b0e08ace6242e1d15cf3ae08f2f90644094a5cc5"  # global_o3prdlos.f77
@@ -289,12 +290,12 @@ def load_ozone_table(asset, *, expected_sha256: str, device="cpu") -> Prognostic
 
 def case_grid(run_dir: Path) -> Path:
     """The mesh file of a runtime folder."""
-    return _ic_and_grid(Path(run_dir), f90nml.read(Path(run_dir) / "input.nml"), None)[2]
+    return _ic_and_grid(Path(run_dir), f90nml.read(Path(run_dir) / "input.nml"))[2]
 
 
-def _ic_and_grid(run_dir: Path, namelist, ic_name: str | None) -> tuple[Path, str, Path]:
-    """The initial conditions, the mesh name in their file name and the mesh file."""
-    ic = run_dir / (ic_name or namelist["atmos_model_nml"]["ic_filename"])
+def _ic_and_grid(run_dir: Path, namelist) -> tuple[Path, str, Path]:
+    """The initial conditions, the mesh name and the mesh file named by the initial-condition file."""
+    ic = run_dir / namelist["atmos_model_nml"]["ic_filename"]
     # MPAS mesh names are x<refinement>.<cells>: x1.10242, and variable-resolution x4.2562 or x20.835586.
     match = re.search(r"\bx\d+\.\d+", ic.name)
     if match is None:
@@ -329,8 +330,7 @@ def configured_start(run_dir: Path, config_start_time: str) -> datetime:
                          "YYYY-MM-DD_hh:mm:ss; give it in that form or add the folder's model_configure") from None
 
 
-def runtime_inputs(run_dir: Path, *, ic_name: str | None = None,
-                   physics_overrides: dict | None = None) -> dict[str, Path]:
+def runtime_inputs(run_dir: Path, *, physics_overrides: dict | None = None) -> dict[str, Path]:
     """Every file ``build_native_case`` reads, by role, at the path where it reads it.
 
     The list follows ``input.nml``: ``h2o_phys``, UGWP v1, ``isol = 2``, ``ico2 = 2`` and
@@ -345,7 +345,7 @@ def runtime_inputs(run_dir: Path, *, ic_name: str | None = None,
         return files
     namelist = f90nml.read(files["input.nml"])
     physics = {**namelist["gfs_physics_nml"], **(physics_overrides or {})}
-    ic, _, grid = _ic_and_grid(run_dir, namelist, ic_name)
+    ic, _, grid = _ic_and_grid(run_dir, namelist)
     files.update({"namelist.atmosphere": run_dir / "namelist.atmosphere", "initial conditions": ic,
                   "mesh": grid, "noahmptable.tbl": run_dir / "noahmptable.tbl",
                   "global_o3prdlos.f77": run_dir / "global_o3prdlos.f77"})
@@ -376,7 +376,7 @@ def runtime_inputs(run_dir: Path, *, ic_name: str | None = None,
                 name = f"co2historicaldata_{max(found, default=year):04d}.txt"
                 files[f"co2historicaldata for {year}"] = run_dir / name
         if iaer == 1011:
-            months = months_needed(start.year, start.month, start.day, start.hour, hours=RADIATION_DATA_HOURS)
+            months = aerosol_months(start.year, start.month, start.day, start.hour)
             files.update((f"aeroclim.m{m:02d}.nc", run_dir / f"aeroclim.m{m:02d}.nc") for m in sorted({1, *months}))
             files.update((f"optics_{s}.dat", run_dir / f"optics_{s}.dat") for s in GRIDCOMP)
     return files
@@ -454,7 +454,6 @@ def build_native_case(
     run_dir: Path,
     output: Path,
     *,
-    ic_name: str | None = None,
     physics_overrides: dict | None = None,
     boundary_marker: bool = True,
     rank_rows: RankRows | None = None,
@@ -470,12 +469,12 @@ def build_native_case(
     rank's rows of the files; the shard equals ``distributed.partition_coupled_case`` of the whole case.
     """
     if rank_rows is None:
-        return _build_native_case(run_dir, output, ic_name=ic_name, physics_overrides=physics_overrides,
+        return _build_native_case(run_dir, output, physics_overrides=physics_overrides,
                                   boundary_marker=boundary_marker)
     if boundary_marker:
         raise ValueError("a rank's shard does not take the whole-mesh marker")
     with rows_per_rank(rank_rows.group):
-        return _build_native_case(run_dir, output, ic_name=ic_name, physics_overrides=physics_overrides,
+        return _build_native_case(run_dir, output, physics_overrides=physics_overrides,
                                   boundary_marker=False, rank_rows=rank_rows)
 
 
@@ -508,13 +507,15 @@ def _build_native_case(
     run_dir: Path,
     output: Path,
     *,
-    ic_name: str | None = None,
     physics_overrides: dict | None = None,
     boundary_marker: bool = True,
     rank_rows: RankRows | None = None,
 ) -> dict:
     run_dir, output = Path(run_dir), Path(output)
-    check_runtime_inputs(run_dir, ic_name=ic_name, physics_overrides=physics_overrides)
+    inputs = check_runtime_inputs(run_dir, physics_overrides=physics_overrides)
+    if rank_rows is not None:  # each rank reads only its own rows of these two
+        inputs = {role: path for role, path in inputs.items() if role not in ("initial conditions", "mesh")}
+    read_ahead(inputs.values())
     output.mkdir(parents=True, exist_ok=True)
     namelist = f90nml.read(run_dir / "input.nml")
     physics_nml = namelist["gfs_physics_nml"]
@@ -527,7 +528,7 @@ def _build_native_case(
         "mpas_dt"
     ]  # passed to setup as the source holds it
     dt = float(dt_namelist)
-    ic, mesh_name, grid_file = _ic_and_grid(run_dir, namelist, ic_name)
+    ic, mesh_name, grid_file = _ic_and_grid(run_dir, namelist)
     config = load_active_config(run_dir, output, require_dt=None)
     with Dataset(ic) as d:
         start = datetime.strptime(d.config_start_time, "%Y-%m-%d_%H:%M:%S")

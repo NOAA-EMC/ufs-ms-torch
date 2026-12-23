@@ -10,6 +10,7 @@ from dataclasses import dataclass, fields, replace
 import torch
 from mpas_pytorch import _torch_compat as torch_compat
 from mpas_pytorch.constants import UFS_CONSTANTS
+from ufs_physics_common.precision import working_power
 
 from .precision import WORKING_DTYPES
 
@@ -119,7 +120,7 @@ def project_grid(
         "sinlat": sine,
         "coslat": torch.sqrt(1.0 - sine * sine),
         "area": area_cell[:n],
-        "dx": length / mesh_density[:n] ** 0.25,
+        "dx": length / working_power(mesh_density[:n], 0.25),
     }
     return GridProjection(
         replace(

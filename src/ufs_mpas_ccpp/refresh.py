@@ -8,7 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 
 import torch
-from mpas_pytorch import _torch_compat as torch_compat
+from mpas_pytorch.precision import DeviceChecks
 from mpas_pytorch.constants import UFS_CONSTANTS, ConstantsProfile
 from mpas_pytorch.diagnostics import native_output_diagnostics
 from mpas_pytorch.dynamics.vector_reconstruction import mpas_reconstruct_2d
@@ -104,9 +104,9 @@ def refresh_host_diagnostics(
     ):
         raise ValueError("invalid native refresh scalar extent")
     cell_field("exchanged_u", exchanged_u, ne)
-    torch_compat.assert_async(
-        torch.isfinite(exchanged_u[:ne]).all(), "nonfinite refresh edge velocity"
-    )
+    # One device assertion for the refresh's checks (DeviceChecks): one reduction per shape.
+    checks = DeviceChecks("invalid native refresh")
+    checks.require(torch.isfinite(exchanged_u[:ne]), "nonfinite refresh edge velocity")
 
     edges, counts = mesh.edges_on_cell, mesh.n_edges_on_cell
     if (
@@ -133,19 +133,11 @@ def refresh_host_diagnostics(
             raise ValueError(f"invalid native refresh coordinate extent: {name}")
     active = torch.arange(slots, device=device)[None, :] < counts[:owned, None]
     donors = edges[:owned]
-    torch_compat.assert_async(
-        ((counts[:owned] > 0) & (counts[:owned] <= slots)).all(),
-        "invalid native refresh stencil count",
-    )
-    torch_compat.assert_async(
-        (~active | ((donors >= 1) & (donors <= ne))).all(),
-        "invalid native refresh edge donor",
-    )
+    checks.require((counts[:owned] > 0) & (counts[:owned] <= slots), "invalid native refresh stencil count")
+    checks.require(~active | ((donors >= 1) & (donors <= ne)), "invalid native refresh edge donor")
     # Mask coefficients before multiplication, including unused NaN IC slots.
     safe_coeffs = torch.where(active[..., None], coeffs[:owned], 0.0)
-    torch_compat.assert_async(
-        torch.isfinite(safe_coeffs).all(), "nonfinite refresh coefficient"
-    )
+    checks.require(torch.isfinite(safe_coeffs), "nonfinite refresh coefficient")
     payload = {
         "edge_rows_u": torch.where(active, donors - 1, 0),
         "valid": active,
@@ -185,9 +177,7 @@ def refresh_host_diagnostics(
     def retain_tail(
         value: torch.Tensor, active_value: torch.Tensor, count: int
     ) -> torch.Tensor:
-        torch_compat.assert_async(
-            torch.isfinite(active_value[:count]).all(), "nonfinite refreshed diagnostic"
-        )
+        checks.require(torch.isfinite(active_value[:count]), "nonfinite refreshed diagnostic")
         return torch.cat((active_value[:count], value[count:]), dim=0)
 
     refreshed = replace(
@@ -207,4 +197,5 @@ def refresh_host_diagnostics(
         retain_tail(carried.u_reconstruct_y, winds["uReconstructY"], owned),
         retain_tail(carried.u_reconstruct_z, winds["uReconstructZ"], owned),
     )
+    checks.finish()
     return DiagnosticRefresh(refreshed, diagnostics)

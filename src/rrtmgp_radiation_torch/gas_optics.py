@@ -26,7 +26,9 @@ M_DRY = 0.028964
 M_H2O = 0.018016
 GRAV = 9.80665
 _MinorTauRecord = tuple[int, int, int, bool, int, bool, int, int]
-_REDUCED_GAS_TABLE_CACHE: dict[tuple[str, str, str, torch.dtype, tuple[str, ...]], "ReducedGasOpticsTable"] = {}
+# Keyed by the table's content (sha256), not its file path: one table file read from two run folders is one
+# reduced table, and a compiled region that traces this lookup holds a key valid for every run of that table.
+_REDUCED_GAS_TABLE_CACHE: dict[tuple[str, str, torch.dtype, tuple[str, ...]], "ReducedGasOpticsTable"] = {}
 
 
 @dataclass(frozen=True)
@@ -91,6 +93,41 @@ class _GasInterpolationPlan:
     fminor: torch.Tensor
     col_mix: torch.Tensor
     flavor: torch.Tensor | None = None  # the table's gpoint_flavor [2, ngpt]
+
+
+@dataclass(frozen=True)
+class SpectralBlock:
+    """A spectral block's g-points as tensors, so one compiled graph serves every block: the g-point indices
+    (``[ngpt]``) and flavors (``[2, ngpt]``, in the numbering of the plan the block reads), and the minor-gas records
+    of both domains as slots (``_minor_slots``) with the recipes of either (the whole table's: the same for every
+    block). The g-point axis of each tensor is marked dynamic."""
+    gpoints: torch.Tensor
+    gpoint_flavor: torch.Tensor
+    slots: torch.Tensor
+    recipes: tuple[tuple[int, bool, int, bool], ...]
+
+
+def spectral_block(table: "ReducedGasOpticsTable", first: int, end: int, *, view=None) -> SpectralBlock:
+    """The ``SpectralBlock`` of the g-points ``first:end`` of ``table``. ``view``: the table whose flavor numbering
+    and records the block's plan reads (``radiation_group._flavor_view``; default ``table``). Built from table
+    constants."""
+    view = table if view is None else view
+    device = table.kmajor.device
+    domains = [(getattr(view, f"minor_records_{domain}"), getattr(table, f"minor_records_{domain}"))
+               for domain in ("lower", "upper")]
+    recipes = _minor_recipes(domains[0][1] + domains[1][1])
+    depth = max(_minor_slot_depth(records) for _, records in domains)
+    # The two domains' kminor columns lie side by side (``_accumulate_minor_tau_slots``): the upper ones start there.
+    offsets = (0, table.kminor_lower.shape[-1])
+    block = SpectralBlock(
+        gpoints=torch.arange(first, end, dtype=torch.int64, device=device),
+        gpoint_flavor=view.gpoint_flavor[:, first:end].to(device=device, dtype=torch.int64).contiguous(),
+        slots=torch.stack([_minor_slots(records, recipes, first, end, depth, device, offset=offset)
+                           for (records, _), offset in zip(domains, offsets, strict=True)], dim=2),
+        recipes=recipes)
+    for tensor, axis in ((block.gpoints, 0), (block.gpoint_flavor, 1), (block.slots, 3)):
+        torch._dynamo.maybe_mark_dynamic(tensor, axis)
+    return block
 
 
 def _device_of(table: RrtmgpTableFile) -> torch.device:
@@ -327,7 +364,7 @@ def reduce_gas_optics_table(
 
     active = tuple(name.strip().lower() for name in active_gases)
     device = _device_of(table)
-    cache_key = (str(table.path), table.sha256, str(device), _table_tensor(table, "kmajor").dtype, active)
+    cache_key = (table.sha256, str(device), _table_tensor(table, "kmajor").dtype, active)
     cached = _REDUCED_GAS_TABLE_CACHE.get(cache_key)
     if cached is not None:
         return cached
@@ -596,6 +633,17 @@ def _build_interpolation_plan(
     )
 
 
+def _gpoint_index(gpt_range, gpoints, table_ngpt: int, device, level_major: bool) -> torch.Tensor:
+    """The g-points read, ``[ngpt, 1, 1]`` (``level_major``: ``[1, ngpt, 1]``): ``gpoints``, else the range
+    ``gpt_range`` (first, end), else all ``table_ngpt``."""
+    if gpoints is None:
+        start, end = (0, table_ngpt) if gpt_range is None else gpt_range
+        gpoints = torch.arange(start, end, dtype=torch.int64, device=device)
+    elif gpt_range is not None:
+        raise ValueError("give the g-points as a range or as a tensor, not both")
+    return gpoints.reshape((1, -1, 1) if level_major else (-1, 1, 1))
+
+
 def _flavor_indices(gpoint_flavor: torch.Tensor, itropo: torch.Tensor, *, level_major: bool = False) -> torch.Tensor:
     """One shared interpolation index, instead of two spectral gathers per operand (``level_major``:
     ``[nlay, ngpt, ncol]``)."""
@@ -643,19 +691,20 @@ def _interp3d_all_gpoints_tensor(
     fminor: torch.Tensor | None = None,
     fpress: torch.Tensor | None = None,
     level_major: bool = False,
+    gpt_range: tuple[int, int] | None = None,
+    gpoints: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Without ``fmajor`` (an inference plan), each corner weight is formed as the plan forms it: the pressure weight
     (``1 - fpress`` or ``fpress``) times the flavor-selected ``fminor`` element. ``level_major`` (that form, as the
     compiled inference regions take it): the result is computed in a ``[nlay, ngpt, ncol]`` buffer and returned as its
     ``[ngpt, nlay, ncol]`` transposed view, so each layer's ``[ncol]`` index and weight rows are read once for all
-    g-points. Every element is the same expression either way."""
+    g-points. Every element is the same expression either way. ``gpt_range`` (first, end): only those g-points of
+    the table (``flavor`` then has their columns only). ``gpoints``: those g-points as a tensor (a ``SpectralBlock``'s),
+    in place of ``gpt_range``."""
     if level_major and fmajor is not None:
         raise ValueError("the level-major interpolation forms its weights from fminor (a plan without fmajor)")
-    ngpt = coeff_t.shape[-1]
-    nlay, ncol = jtemp.shape
     g_axis = 1 if level_major else 0
-    gpt_index = torch.arange(ngpt, dtype=torch.int64, device=jtemp.device).reshape(
-        (1, ngpt, 1) if level_major else (ngpt, 1, 1))
+    gpt_index = _gpoint_index(gpt_range, gpoints, coeff_t.shape[-1], jtemp.device, level_major)
     p_indices = (jpress_arg - 2, jpress_arg - 1)
     t_indices = (jtemp - 1, jtemp)
     # Backward saves gather indices: share that storage under AD. Without a derivative
@@ -707,11 +756,13 @@ def _interp3d_all_gpoints(
     scale_by_col_mix: bool,
     fpress: torch.Tensor | None = None,
     level_major: bool = False,
+    gpt_range: tuple[int, int] | None = None,
+    gpoints: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """``fpress``: the pressure fraction of the interpolation coordinates, for an inference plan (no ``fmajor``);
-    ``level_major``: ``_interp3d_all_gpoints_tensor``."""
+    ``level_major``, ``gpt_range``: ``_interp3d_all_gpoints_tensor``."""
     coeff_t = coeff.to(device=plan.itropo.device)
-    return _interp3d_all_gpoints_tensor(coeff_t, _gpoint_flavor(table, plan), plan.itropo, plan.jtemp, plan.jpress_arg, plan.jeta, plan.fmajor, plan.col_mix, scale_by_col_mix=scale_by_col_mix, fminor=plan.fminor, fpress=fpress, level_major=level_major)
+    return _interp3d_all_gpoints_tensor(coeff_t, _gpoint_flavor(table, plan), plan.itropo, plan.jtemp, plan.jpress_arg, plan.jeta, plan.fmajor, plan.col_mix, scale_by_col_mix=scale_by_col_mix, fminor=plan.fminor, fpress=fpress, level_major=level_major, gpt_range=gpt_range, gpoints=gpoints)
 
 
 def _coefficient_corner_tensor(
@@ -757,13 +808,15 @@ def _interp3d_lw_major_planck_tensor(
     fpress: torch.Tensor | None = None,
     level_major: bool = False,
     inference: bool,
+    gpoints: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Interpolate LW major absorption and Planck fractions together.
 
     Without ``fmajor`` (an inference plan), each corner weight is formed as the plan forms it: the
     pressure weight (``1 - fpress`` or ``fpress``) times the flavor-selected ``fminor`` element.
     ``level_major`` and ``inference``: as ``_interp3d_all_gpoints_tensor`` (the arrays are returned as
-    ``[ngpt, nlay, ncol]`` transposed views of level-major buffers).
+    ``[ngpt, nlay, ncol]`` transposed views of level-major buffers). ``gpt_range``, ``gpoints``:
+    ``_interp3d_all_gpoints_tensor``.
 
     Both tables use the same eight interpolation corners.  Keeping the two
     accumulators in one tensor island shares all flavor, eta, pressure, and
@@ -772,14 +825,10 @@ def _interp3d_lw_major_planck_tensor(
     """
 
     table_ngpt = kmajor_t.shape[-1]
-    start, end = (0, table_ngpt) if gpt_range is None else gpt_range
-    ngpt = end - start
-    nlay, ncol = jtemp.shape
     if level_major and fmajor is not None:
         raise ValueError("the level-major interpolation forms its weights from fminor (a plan without fmajor)")
     g_axis = 1 if level_major else 0
-    gpt_index = torch.arange(start, end, dtype=torch.int64, device=jtemp.device).reshape(
-        (1, ngpt, 1) if level_major else (ngpt, 1, 1))
+    gpt_index = _gpoint_index(gpt_range, gpoints, table_ngpt, jtemp.device, level_major)
     p_indices = (jpress_arg - 2, jpress_arg - 1)
     t_indices = (jtemp - 1, jtemp)
     flavor_indices = (_flavor_indices(flavor, itropo) if fmajor is not None
@@ -855,6 +904,7 @@ def _interp3d_lw_major_planck_banded(
     kmajor_t: torch.Tensor, planck_fraction_t: torch.Tensor, itropo: torch.Tensor, jtemp: torch.Tensor,
     jpress_arg: torch.Tensor, jeta: torch.Tensor, fminor: torch.Tensor, fpress: torch.Tensor,
     col_mix: torch.Tensor, band_flavors: tuple[tuple[int, int, int, int], ...],
+    gpt_range: tuple[int, int] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``_interp3d_lw_major_planck_tensor`` for inference (no derivative, eager), with less live memory.
 
@@ -866,8 +916,11 @@ def _interp3d_lw_major_planck_banded(
     ``((c0 + c1) + c2) + c3`` per temperature, the column mix times the absorption sum, the two
     temperatures in order. The results are the same bits. A corner weight is the plan's ``fmajor``
     element, formed here as it is there: the pressure weight times the ``fminor`` element.
+    ``gpt_range`` (first, end; the g-points of ``band_flavors``, a spectral block): only those rows are formed.
     """
     table_ngpt = kmajor_t.shape[-1]
+    start, end = (0, table_ngpt) if gpt_range is None else gpt_range
+    ngpt = end - start
     nlay, ncol = jtemp.shape
     npres = kmajor_t.shape[2]
     upper = (itropo != 0).reshape(nlay, ncol)
@@ -881,14 +934,14 @@ def _interp3d_lw_major_planck_banded(
     def interpolate(coefficient, scale_by_col_mix):
         flat = coefficient.reshape(-1)
         total = None
-        linear = torch.empty((table_ngpt, nlay, ncol), dtype=torch.int32, device=jtemp.device)
+        linear = torch.empty((ngpt, nlay, ncol), dtype=torch.int32, device=jtemp.device)
         for itemp, t_index in enumerate(t_indices):
             offset = (t_index.to(torch.int32) * (kmajor_t.shape[1] * npres) + p_first.to(torch.int32)) * table_ngpt
             for band in band_flavors:
-                first, end = band[0], band[1]
+                first, last = band[0], band[1]
                 eta = per_band(jeta[:, itemp], band).to(torch.int32)
-                gpoints = torch.arange(first, end, dtype=torch.int32, device=jtemp.device).view(-1, 1, 1)
-                linear[first:end] = (eta * (npres * table_ngpt) + offset).unsqueeze(0) + gpoints
+                gpoints = torch.arange(first, last, dtype=torch.int32, device=jtemp.device).view(-1, 1, 1)
+                linear[first - start:last - start] = (eta * (npres * table_ngpt) + offset).unsqueeze(0) + gpoints
                 del eta, gpoints
             del offset
             subtotal = None
@@ -896,18 +949,18 @@ def _interp3d_lw_major_planck_banded(
                 for eta_slot in range(2):
                     linear.add_(npres * table_ngpt if eta_slot
                                 else (table_ngpt if press_slot else 0) - npres * table_ngpt)
-                    corner = flat.index_select(0, linear.reshape(-1)).view(table_ngpt, nlay, ncol)
+                    corner = flat.index_select(0, linear.reshape(-1)).view(ngpt, nlay, ncol)
                     pressure = (1.0 - fpress) if press_slot == 0 else fpress
                     for band in band_flavors:
                         weight = pressure * per_band(fminor[:, eta_slot, itemp], band)
-                        corner[band[0]:band[1]].mul_(weight)
+                        corner[band[0] - start:band[1] - start].mul_(weight)
                         del weight
                     subtotal = corner if subtotal is None else subtotal.add_(corner)
                     del corner
             if scale_by_col_mix:
                 # scale * sum, as the joint form (the product commutes bit for bit)
                 for band in band_flavors:
-                    subtotal[band[0]:band[1]].mul_(per_band(col_mix[:, itemp], band))
+                    subtotal[band[0] - start:band[1] - start].mul_(per_band(col_mix[:, itemp], band))
             total = subtotal if total is None else total.add_(subtotal)
             del subtotal
         return total
@@ -927,15 +980,17 @@ def _interp3d_lw_major_planck(
     inference: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``band_flavors`` (``radiation_group._table_metadata``): each band's g-points and flavor pair, for the banded
-    eager inference form (``_interp3d_lw_major_planck_banded``); ``level_major``, ``inference``:
-    ``_interp3d_lw_major_planck_tensor``."""
+    eager inference form (``_interp3d_lw_major_planck_banded``; with a ``gpt_range``, the bands of that range);
+    ``level_major``, ``inference``: ``_interp3d_lw_major_planck_tensor``."""
     if table.planck_fraction is None:
         raise ValueError("longwave table does not include Planck fractions")
-    if (band_flavors is not None and fpress is not None and gpt_range is None and inference and not level_major
+    covers = band_flavors is not None and (gpt_range is None or gpt_range == (band_flavors[0][0], band_flavors[-1][1]))
+    if (covers and fpress is not None and inference and not level_major
             and table.kmajor.numel() <= 2**31 and table.kmajor.shape == table.planck_fraction.shape):
         return _interp3d_lw_major_planck_banded(
             table.kmajor.to(device=plan.itropo.device), table.planck_fraction.to(device=plan.itropo.device),
-            plan.itropo, plan.jtemp, plan.jpress_arg, plan.jeta, plan.fminor, fpress, plan.col_mix, band_flavors)
+            plan.itropo, plan.jtemp, plan.jpress_arg, plan.jeta, plan.fminor, fpress, plan.col_mix, band_flavors,
+            gpt_range=gpt_range)
     arguments = (
         table.kmajor.to(device=plan.itropo.device),
         table.planck_fraction.to(device=plan.itropo.device),
@@ -1110,14 +1165,17 @@ def _interp2d_all_gpoints_tensor(
     *,
     upper_coeff: torch.Tensor | None = None,
     level_major: bool = False,
+    gpt_range: tuple[int, int] | None = None,
+    gpoints: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """``level_major`` (the compiled inference form): the same elements in a ``[nlay, ngpt, ncol]`` array."""
-    ngpt = coeff_t.shape[-1]
+    """``level_major`` (the compiled inference form): the same elements in a ``[nlay, ngpt, ncol]`` array.
+    ``gpt_range``, ``gpoints``: as ``_interp3d_all_gpoints_tensor``."""
     nlay, ncol = jtemp.shape
     g_axis = 1 if level_major else 0
+    gpt_index = _gpoint_index(gpt_range, gpoints, coeff_t.shape[-1], jtemp.device, level_major)
+    ngpt = gpt_index.shape[g_axis]
     shape = (nlay, ngpt, ncol) if level_major else (ngpt, nlay, ncol)
-    gpt_index = torch.arange(ngpt, dtype=torch.int64, device=jtemp.device).reshape(
-        (1, ngpt, 1) if level_major else (ngpt, 1, 1)).expand(shape)
+    gpt_index = gpt_index.expand(shape)
     result = torch.zeros(shape, dtype=coeff_t.dtype, device=coeff_t.device)
     flavor_indices = _flavor_indices(flavor, itropo) if fminor.requires_grad else None
     # The domain is constant across the four corners. Select table entries
@@ -1152,6 +1210,124 @@ def _column_reciprocal_tensor(column: torch.Tensor) -> torch.Tensor:
             torch.where(magnitude < 2.**-exponent, 2.**exponent, scale),
         )
     return (1. / (column * scale)) * scale
+
+
+def _minor_scaling_tensor(col_gas: torch.Tensor, play: torch.Tensor, tlay: torch.Tensor,
+                          recipe: tuple[int, bool, int, bool]) -> torch.Tensor:
+    """The ``[nlay, ncol]`` scaling of a minor-gas record's coefficient; ``recipe``: its gas, density scaling,
+    scaling gas and complement fields."""
+    gas_index, scales_with_density, scale_index, scale_by_complement = recipe
+    scaling = col_gas[gas_index, :, :]
+    if scales_with_density:
+        scaling = scaling * (0.01 * play / tlay)
+        if scale_index > 0:
+            vmr_fact = _column_reciprocal_tensor(col_gas[0, :, :])
+            dry_fact = 1.0 / (1.0 + col_gas[1, :, :] * vmr_fact)
+            scale_value = col_gas[scale_index, :, :] * vmr_fact * dry_fact
+            scaling = scaling * (1.0 - scale_value if scale_by_complement else scale_value)
+    return scaling
+
+
+def _minor_recipes(records: tuple[_MinorTauRecord, ...]) -> tuple[tuple[int, bool, int, bool], ...]:
+    """The distinct scalings (``_minor_scaling_tensor``) of ``records``, in the order they first occur."""
+    return tuple(dict.fromkeys(record[2:6] for record in records))
+
+
+def _minor_slots(records: tuple[_MinorTauRecord, ...], recipes, first: int, end: int, depth: int,
+                 device: torch.device, *, offset: int = 0) -> torch.Tensor:
+    """The records of the g-points ``first:end`` as slots: an int64 ``[4, depth, end - first]`` table whose
+    ``[:, k, j]`` is the kminor column, the recipe (index into ``recipes``), the flavor and 1 for the k-th record
+    (in record order) that covers g-point ``first + j``; a g-point with fewer records has 0 in the remaining slots.
+    ``offset`` is added to the kminor columns.
+    Built once per spectral block from the table's records (host constants)."""
+    rows = [[[0] * (end - first) for _ in range(depth)] for _ in range(4)]
+    for j, gpoint in enumerate(range(first, end)):
+        covering = [record for record in records if record[0] <= gpoint < record[1]]
+        if len(covering) > depth:
+            raise ValueError("more minor-gas records cover a g-point than the slots hold")
+        for k, (start, _, *recipe, flavor, column) in enumerate(covering):
+            rows[0][k][j] = offset + column + gpoint - start
+            rows[1][k][j] = recipes.index(tuple(recipe))
+            rows[2][k][j] = flavor
+            rows[3][k][j] = 1
+    return torch.tensor(rows, dtype=torch.int64, device=device)
+
+
+def _minor_slot_depth(records: tuple[_MinorTauRecord, ...]) -> int:
+    """The most records that cover one g-point."""
+    edges = sorted({edge for record in records for edge in record[:2]})
+    return max((sum(record[0] <= gpoint < record[1] for record in records) for gpoint in edges[:-1]), default=0)
+
+
+def _minor_tau_slots_tensor(
+    coeff_t: torch.Tensor,
+    initial_tau: torch.Tensor,
+    itropo: torch.Tensor,
+    jtemp: torch.Tensor,
+    jeta: torch.Tensor,
+    fminor: torch.Tensor,
+    scalings: torch.Tensor,
+    slots: torch.Tensor,
+    *,
+    level_major: bool = False,
+) -> torch.Tensor:
+    """``_minor_tau_delta_for_domain_tensor`` of a spectral block for both domains, whose records are given as
+    tensors: ``slots`` (``[4, depth, 2, ngpt]``: ``_minor_slots`` of the lower and the upper domain) and ``scalings``
+    (``[nrecipe, nlay, ncol]``: ``_minor_scaling_tensor`` of each recipe). Each layer reads the records of its own
+    domain only, selected before the table lookups (the record form reads both domains' tables in every layer and
+    multiplies the other domain's contributions by zero). Each g-point gets the same nonzero contributions, the same
+    expressions, added in the same order (slot k is its k-th record), so the same bits; a g-point leaves a slot it has
+    no record in unchanged. No block-specific constant enters the graph: one compiled graph serves every spectral
+    block (the record form compiles one per block). ``level_major``: ``initial_tau`` is the ``[ngpt, nlay, ncol]``
+    transposed view of a level-major buffer and the result is the same kind of view."""
+    g_axis = 1 if level_major else 0
+    tau = initial_tau.transpose(0, 1) if level_major else initial_tau
+    t0 = (jtemp - 1).unsqueeze(g_axis)
+    t1 = jtemp.unsqueeze(g_axis)
+    for k in range(slots.shape[1]):
+        # Each [2, ngpt] table (lower, upper) read at the layer's domain, as the g-point flavors are.
+        minor_index = _flavor_indices(slots[0, k], itropo, level_major=level_major)
+        used = _flavor_indices(slots[3, k], itropo, level_major=level_major) != 0
+        flavor = _flavor_indices(slots[2, k], itropo, level_major=level_major)
+
+        def by_flavor(values, flavor=flavor, k=k):
+            return _gather_flavor(values, slots[2, k], itropo, indices=flavor, level_major=level_major)
+
+        eta1, eta2 = by_flavor(jeta[:, 0]), by_flavor(jeta[:, 1])
+        # The four-corner association of the source: (w00 c00 + w10 c10) + w01 c01 + w11 c11.
+        values = (
+            by_flavor(fminor[:, 0, 0]) * coeff_t[t0, eta1 - 1, minor_index]
+            + by_flavor(fminor[:, 1, 0]) * coeff_t[t0, eta1, minor_index]
+            + by_flavor(fminor[:, 0, 1]) * coeff_t[t1, eta2 - 1, minor_index]
+            + by_flavor(fminor[:, 1, 1]) * coeff_t[t1, eta2, minor_index]
+        )
+        contribution = _gather_flavor(scalings, slots[1, k], itropo, level_major=level_major) * values
+        tau = torch.where(used, tau + contribution, tau)
+    return tau.transpose(0, 1) if level_major else tau
+
+
+def _accumulate_minor_tau_slots(
+    table: "ReducedGasOpticsTable",
+    plan: "_GasInterpolationPlan",
+    block: "SpectralBlock",
+    *,
+    play: torch.Tensor,
+    tlay: torch.Tensor,
+    col_gas: torch.Tensor,
+    initial_tau: torch.Tensor,
+    floor: float | None = None,
+    level_major: bool = False,
+) -> torch.Tensor:
+    """``_accumulate_minor_tau`` of a spectral block (``SpectralBlock``): each layer's records of its own domain added
+    to ``initial_tau`` (``floor``: clamp_min of the result)."""
+    tau = initial_tau
+    if block.recipes:
+        scalings = torch.stack([_minor_scaling_tensor(col_gas, play, tlay, recipe) for recipe in block.recipes])
+        coeff = torch.cat([kminor.to(device=tau.device, dtype=tau.dtype)
+                           for kminor in (table.kminor_lower, table.kminor_upper)], dim=-1)
+        tau = _minor_tau_slots_tensor(coeff, tau, plan.itropo, plan.jtemp, plan.jeta, plan.fminor, scalings,
+                                      block.slots, level_major=level_major)
+    return tau if floor is None else tau.clamp_min(floor)
 
 
 def _minor_tau_delta_for_domain_tensor(
@@ -1199,14 +1375,8 @@ def _minor_tau_delta_for_domain_tensor(
     slices = {} if initial_slices is None else dict(initial_slices)
     for gpt_start, gpt_end, gas_index, scales_with_density, scale_index, scale_by_complement, iflav, start in records:
         count = gpt_end - gpt_start
-        scaling = col_gas[gas_index, :, :]
-        if scales_with_density:
-            scaling = scaling * (0.01 * play / tlay)
-            if scale_index > 0:
-                vmr_fact = _column_reciprocal_tensor(col_gas[0, :, :])
-                dry_fact = 1.0 / (1.0 + col_gas[1, :, :] * vmr_fact)
-                scale_value = col_gas[scale_index, :, :] * vmr_fact * dry_fact
-                scaling = scaling * (1.0 - scale_value if scale_by_complement else scale_value)
+        scaling = _minor_scaling_tensor(col_gas, play, tlay, (gas_index, scales_with_density, scale_index,
+                                                              scale_by_complement))
         minor_index = torch.arange(start, start + count, dtype=torch.int64, device=coeff_t.device)
         minor_index = (minor_index.reshape(1, count, 1).expand(nlay, count, ncol) if level_major
                        else minor_index.reshape(count, 1, 1).expand(count, nlay, ncol))
@@ -1434,10 +1604,12 @@ def _rayleigh_and_finalize_shortwave_tensor(
     threshold: float,
     *,
     level_major: bool = False,
+    gpt_range: tuple[int, int] | None = None,
+    gpoints: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """``level_major``: ``tau_abs`` is the transposed view of a level-major buffer (the compiled inference form); the
     results are level-major too, returned as ``[ngpt, nlay, ncol]`` views: the same elements, each layer's rows read
-    once for all g-points."""
+    once for all g-points. ``gpt_range``: ``_interp2d_all_gpoints_tensor``."""
     rayleigh = _interp2d_all_gpoints_tensor(
         rayleigh_lower_coeff,
         flavor,
@@ -1447,6 +1619,8 @@ def _rayleigh_and_finalize_shortwave_tensor(
         fminor,
         upper_coeff=rayleigh_upper_coeff,
         level_major=level_major,
+        gpt_range=gpt_range,
+        gpoints=gpoints,
     )
     results = _finalize_shortwave_optics_tensor(
         tau_abs.transpose(0, 1) if level_major else tau_abs,
@@ -1468,10 +1642,12 @@ def _rayleigh_and_finalize_shortwave(
     tau_abs: torch.Tensor,
     moist_plus_dry_column: torch.Tensor,
     level_major: bool = False,
+    gpt_range: tuple[int, int] | None = None,
+    gpoints: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     if table.rayl_lower is None or table.rayl_upper is None:
         raise ValueError("shortwave gas table does not include Rayleigh coefficients")
-    return _rayleigh_and_finalize_shortwave_tensor(table.rayl_lower, table.rayl_upper, _gpoint_flavor(table, plan), plan.jtemp, plan.jeta, plan.fminor, tau_abs, plan.itropo, moist_plus_dry_column, torch.zeros((), dtype=tau_abs.dtype, device=tau_abs.device), 2.0 * torch.finfo(tau_abs.dtype).tiny, level_major=level_major)
+    return _rayleigh_and_finalize_shortwave_tensor(table.rayl_lower, table.rayl_upper, _gpoint_flavor(table, plan), plan.jtemp, plan.jeta, plan.fminor, tau_abs, plan.itropo, moist_plus_dry_column, torch.zeros((), dtype=tau_abs.dtype, device=tau_abs.device), 2.0 * torch.finfo(tau_abs.dtype).tiny, level_major=level_major, gpt_range=gpt_range, gpoints=gpoints)
 
 
 __all__ = [

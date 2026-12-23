@@ -49,9 +49,13 @@ Measured with captured coupled inputs:
   kernels. Torch 2.8 left it to ``TRITON_DEFAULT_FP_FUSION=0``; torch 2.15 passes ``enable_fp_fusion`` to Triton
   in every kernel's ``triton_meta`` (``not config.emulate_precision_casts``, so True), which overrides the variable:
   the policy sets it False (``_no_fp_fusion``). Contracted kernels gave different bytes under neighbouring launch
-  configurations (8 of 575 dycore kernels at 60 km), so coordinate-descent tuning changed GPU results between processes.
+  configurations, so coordinate-descent tuning changed GPU results between processes.
+* Triton lowers an FP32 ``x / y`` to the approximate ``div.full``; eager CUDA divides with round-to-nearest. Compiled
+  and eager forms of the dycore's physics energy conversion differed at a third of the values,
+  and the difference grew to full amplitude in 30 coupled steps. The policy turns on
+  ``eager_numerics.division_rounding`` (``div_rn``), after which both regions matched eager bitwise.
 * The policy turns on Inductor's coordinate-descent tuning of Triton launch shapes: it changes only GPU
-  launch configurations, not CPU code, and it lengthens the first GPU compile about three times. Set
+  launch configurations, not CPU code. Only a kernel slow enough to matter is tuned (``compile_cost``). Set
   ``TORCHINDUCTOR_COORDINATE_DESCENT_TUNING=0`` before the first compile to turn it off.
 * Inductor's in-place buffer reuse (``inplace_buffers``) gave wrong gradients for the RRTMGP SW
   two-stream solver (``radiation_group._sw_solve``): its compiled backward overwrote a saved
@@ -119,8 +123,10 @@ import dataclasses
 import functools
 import hashlib
 import logging
+import math
 import os
 import re
+import struct
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import TypeVar
@@ -129,7 +135,7 @@ import torch
 from mpas_pytorch import _torch_compat as torch_compat
 from torch._inductor.custom_graph_pass import CustomGraphPass
 
-from ufs_physics_common import cost_meter
+from ufs_physics_common import compile_cost, cost_meter
 
 POLICY_ID = "ufs-exact-numerics-v36"
 # Every lowering and patch of the policy is in this file; its bytes key the compile cache.
@@ -145,6 +151,8 @@ _compiled_asserts = False
 # to 24 per shape (48 with column chunks), convection 5 or 10, the shortwave daylit buffer up to 6.
 REGION_RECOMPILE_LIMIT = 64
 _compiled: dict[Callable[..., object] | tuple[Callable[..., object], str], Callable[..., object]] = {}
+# The keys of _compiled that ``compiled`` filled with a region (the registered compiled forms stay: ``forget_regions``).
+_made: set[Callable[..., object] | tuple[Callable[..., object], str]] = set()
 _eager = contextvars.ContextVar("ufs_compile_policy_eager", default=False)
 
 
@@ -232,11 +240,34 @@ class _PolicyKey(CustomGraphPass):
 
 
 def _exact_div_prim(a, b):
-    from torch._inductor import lowering
+    from torch._inductor import ir, lowering
 
     if all(lowering.is_boolean_type(x) or lowering.is_integer_type(x) for x in (a, b)):
         return lowering.truncdiv(a, b)
+    # Eager CUDA divides by a Python-scalar divisor as a * (1/b), 1/b rounded once in the operand's math type
+    # (div_true_kernel_cuda). A tensor divisor, and every CPU division, is a true division. FP16/BF16 (math in FP32,
+    # result rounded to the operand type) are not covered.
+    divisor = b.unwrap_view() if isinstance(b, ir.BaseView) else b  # a scalar is an (expanded) ir.Constant
+    if (
+        isinstance(divisor, ir.Constant)
+        and a.get_device().type == "cuda"
+        and divisor.dtype in (torch.float32, torch.float64)
+    ):
+        if divisor.value == 0:
+            return lowering.mul(a, math.copysign(math.inf, divisor.value))
+        if divisor.dtype == torch.float64:
+            return lowering.mul(a, 1.0 / divisor.value)
+        # Division in FP64 rounded to FP32 is the FP32 division: 53 >= 2 * 24 + 2 bits.
+        return lowering.mul(a, _float32(1.0 / _float32(divisor.value)))
     return lowering.make_pointwise(lambda *args: lowering.ops.truediv(*args))(a, b)
+
+
+def _float32(value: float) -> float:
+    """``value`` rounded to the nearest FP32 number."""
+    try:
+        return struct.unpack("f", struct.pack("f", value))[0]
+    except OverflowError:  # beyond the FP32 range after rounding
+        return math.copysign(math.inf, value)
 
 
 def _typed_mps_integer_constants() -> None:
@@ -623,6 +654,84 @@ def _per_kernel_metal_headers() -> None:
         self.headers = OrderedSet(["utils"])
 
     MetalKernel.__init__ = __init__
+
+
+def _bitset_fusion_cycle_check() -> None:
+    """Inductor's ``Scheduler.will_fusion_create_cycle`` with the same answer, over bit sets (compile time only).
+
+    torch 2.15 walks from the fused nodes among the ancestors of node1 and node2: through each fused node whose
+    operations are not all such ancestors, to the fused nodes of its other ancestors; there is a cycle when one of them
+    has an operation of node1 or node2 among its ancestors. It expands the ancestors of every fused node it visits
+    again, name by name, so one check costs the sum of their sizes, a third of the compile time of the Noah-MP region
+    under grad. This form walks the same fused nodes with each name expanded once per check, and holds each node's
+    ancestors and operations as bits of one Python int (bit i: the i-th name this scheduler met), built once per node
+    and rebuilt when its ancestors set is replaced or changes size (ForeachKernelSchedulerNode's constructor updates
+    an older node's set in place). The answer is the same boolean, so the fusions and the kernels are the same."""
+    from collections import deque
+    from itertools import compress, repeat
+
+    from torch._inductor import scheduler
+
+    original = scheduler.Scheduler.will_fusion_create_cycle
+    fused_type = scheduler.FusedSchedulerNode
+    digits, flags_of = bytes.maketrans(b"\0\1", b"01"), bytes.maketrans(b"01", b"\0\1")
+
+    @functools.wraps(original)
+    def will_fusion_create_cycle(self, node1, node2):
+        cache = self.__dict__.get("_bitset_cycle_check")
+        if cache is None:
+            cache = self._bitset_cycle_check = ({}, [], {})
+        index, order, by_node = cache  # name -> bit, bit -> name, node -> its sets and their bits
+
+        def bits(names):
+            for name in names:
+                if name not in index:
+                    index[name] = len(order)
+                    order.append(name)
+            if not names:
+                return 0
+            flags = bytearray(len(order))
+            deque(map(flags.__setitem__, map(index.__getitem__, names), repeat(1)), maxlen=0)
+            return int(flags.translate(digits)[::-1], 2)
+
+        def sets(node):
+            operations, ancestors = node.get_operation_names(), node.ancestors
+            entry = by_node.get(node)
+            if (entry is None or entry[0] is not operations or entry[1] is not ancestors
+                    or entry[2] != (len(operations), len(ancestors))):
+                entry = by_node[node] = (operations, ancestors, (len(operations), len(ancestors)), bits(operations),
+                                         bits(ancestors))
+            return entry[3], entry[4]
+
+        def names_of(found):
+            return compress(order, bin(found)[:1:-1].encode().translate(flags_of))
+
+        operations1, ancestors1 = sets(node1)
+        operations2, ancestors2 = sets(node2)
+        combined_names = operations1 | operations2
+        combined_ancestors = (ancestors1 | ancestors2) & ~combined_names
+        name_to_fused = self.name_to_fused_node
+        seen = frontier = combined_ancestors
+        visited = set()
+        while frontier:
+            pending = set(map(name_to_fused.__getitem__, names_of(frontier)))
+            frontier = 0
+            for node in pending:
+                if node in visited or not isinstance(node, fused_type):
+                    continue
+                visited.add(node)
+                operations, ancestors = sets(node)
+                if not operations & ~combined_ancestors:
+                    continue  # its operations add no path (the cases in torch's comment)
+                if ancestors & combined_names:
+                    scheduler.WhyNoFuse(node1, node2)("will create cycle")
+                    return True
+                new = ancestors & ~seen
+                seen |= new
+                frontier |= new
+        return False
+
+    scheduler.Scheduler.will_fusion_create_cycle = will_fusion_create_cycle
 
 
 def _bound_mps_fusion() -> None:
@@ -1080,6 +1189,39 @@ def _assert_messages(gm: torch.fx.GraphModule) -> int:
     return count
 
 
+_FOLDED_MESSAGE_LIMIT = 240
+
+
+def _fold_device_asserts(gm: torch.fx.GraphModule, example_inputs) -> int:
+    """One assertion per graph on CUDA and XPU: the conjunction of the graph's predicates, at its end.
+
+    Each retained assertion is a fallback kernel launch after its own predicate kernel. CUDA and XPU device assertions
+    report no message, so the joined message loses nothing there and the predicates may fuse. Every predicate is still
+    checked. CPU and MPS keep each assertion and its message: there the message names the failed check."""
+    if not _compiled_asserts:
+        return 0
+    kinds = {x.device.type for x in example_inputs if isinstance(x, torch.Tensor)}
+    if not kinds or not kinds <= {"cuda", "xpu"}:
+        return 0
+    nodes = [node for node in gm.graph.nodes
+             if node.op == "call_function" and node.target is torch_compat.assert_async and len(node.args) == 2]
+    if len(nodes) < 2:
+        return 0
+    output = next(node for node in gm.graph.nodes if node.op == "output")
+    with gm.graph.inserting_before(output):
+        combined = nodes[0].args[0]
+        for node in nodes[1:]:
+            combined = gm.graph.call_function(torch.logical_and, (combined, node.args[0]))
+        message = "; ".join(dict.fromkeys(str(node.args[1]) for node in nodes))
+        if len(message) > _FOLDED_MESSAGE_LIMIT:  # the XPU kernel refuses a message of 255 characters or more
+            message = message[: _FOLDED_MESSAGE_LIMIT - 12] + " (and more)"
+        gm.graph.call_function(torch_compat.assert_async, (combined, message))
+    for node in nodes:
+        gm.graph.erase_node(node)
+    gm.recompile()
+    return len(nodes)
+
+
 _DRIVER_OOM_MESSAGES = ("Triton Error [CUDA]: out of memory", "CUDA driver error: out of memory")
 
 
@@ -1282,18 +1424,31 @@ def install_exact_numerics() -> None:
         _make_cpu_clamp(lowering.minimum, lambda x, m: lowering.ops.gt(x, m), aten.clamp_max.default))
     config.cpp.simdlen = 1
     config.inplace_buffers = False  # in-place reuse overwrote aliased saved views (module docstring)
+    # Triton math as eager CUDA's (GPU kernels only; FP32 division by div_rn is set below): log from libdevice, and
+    # libdevice without flush-to-zero. Without these, compiled physics
+    # graphs differ from their eager forms.
+    config.eager_numerics.use_pytorch_libdevice = True
+    config.eager_numerics.disable_ftz = True
     # Triton launch shapes by coordinate descent (GPU kernels only; CPU code has no Triton launch). At 60 km FP32
     # the 10-step graph period fell 4.690 -> 4.526 s with equal digests. TORCHINDUCTOR_COORDINATE_DESCENT_TUNING=0
     # turns it off.
     if "TORCHINDUCTOR_COORDINATE_DESCENT_TUNING" not in os.environ:
         config.coordinate_descent_tuning = True
+    compile_cost.tune_slow_kernels()
+    compile_cost.cheap_fusion_search()
     # Loop reordering when two kernels fuse; Inductor reorders GPU nodes only (Scheduler.shared_data_after_reordering_loop
     # returns 0 for CPU nodes). At 60 km FP32 the 10-step graph period fell 3.279 -> 3.238 s with equal digests.
     # TORCHINDUCTOR_LOOP_ORDERING_AFTER_FUSION=0 turns it off.
     if "TORCHINDUCTOR_LOOP_ORDERING_AFTER_FUSION" not in os.environ:
         config.loop_ordering_after_fusion = True
+    # A region that calls a custom autograd.Function (TEMPO's _IceMassSum) keeps the AOTAutograd cache. Dynamo traces
+    # the function's forward and backward into the region's graph, so both are in the key: an edited backward compiles
+    # again. torch 2.15 bypasses the cache for such graphs by default, so each process traced and partitioned them
+    # again.
+    torch._functorch.config.autograd_cache_allow_custom_autograd_functions = True
     _tensor_constant_triton_index()
     _typed_mps_integer_constants()
+    config.eager_numerics.division_rounding = True  # div_rn on CUDA, as eager (module docstring)
     _no_fp_fusion()
     _normalize_tiling_solutions()
     _keep_signed_zero_operations()
@@ -1303,6 +1458,7 @@ def install_exact_numerics() -> None:
     _keep_separate_libm_calls()
     _vector_math_as_eager()
     _bound_mps_fusion()
+    _bitset_fusion_cycle_check()
     _keep_mps_mask_types()
     _no_cpu_outer_loop_fusion()
     _functional_accumulate()
@@ -1390,10 +1546,44 @@ def _inductor_backend(gm, example_inputs):
 
     _global_tables_as_device_constants(gm, example_inputs)
     _assert_messages(gm)
+    _fold_device_asserts(gm, example_inputs)
     policy = _policy_decompositions(example_inputs)
     return compile_fx(gm, example_inputs,
                       inner_compile=functools.partial(_policy_inner_compile, decomposition_policy=policy),
                       decompositions=policy())
+
+
+_PRODUCER_DIMS = "_dynamo_propagated_dynamic_indices"
+
+
+def _drop_producer_dims(value) -> None:
+    """Remove from the base of each view in ``value`` the dynamic dimensions that AOTAutograd (torch 2.15) puts on
+    the outputs of a compiled graph (``_dynamo_propagated_dynamic_indices``, which Dynamo reads as
+    ``maybe_mark_dynamic`` without a guard). A region's trace then depends on its arguments' own marks, not on
+    whether their producer ran compiled. Without this a view's base differs with the producer's state: Inductor
+    returns a fresh tensor (marked, so it becomes the base of the views a caller takes of it), while the eager
+    first call returns a view of an unmarked base, so a region stored from one state would miss in the other. Marks on
+    the arguments themselves are the same in either state and stay. Walks ``value`` as ``_canonical_layout`` does."""
+    if isinstance(value, torch.Tensor):
+        base = value._base
+        if base is not None and hasattr(base, _PRODUCER_DIMS):
+            delattr(base, _PRODUCER_DIMS)
+    elif isinstance(value, dict):
+        for item in value.values():
+            _drop_producer_dims(item)
+    elif isinstance(value, tuple) and not hasattr(value, "_fields"):
+        for item in value:
+            _drop_producer_dims(item)
+    elif dataclasses.is_dataclass(value) and not isinstance(value, type):
+        for f in dataclasses.fields(value):
+            _drop_producer_dims(getattr(value, f.name))
+
+
+def _keep_dynamic_dims(value: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    """``out`` (a copy or alias of ``value``) with the dimensions ``value`` has marked dynamic."""
+    for dim in getattr(value, "_dynamo_weak_dynamic_indices", ()):
+        torch._dynamo.maybe_mark_dynamic(out, dim)
+    return out
 
 
 def _canonical_layout(value, seen: set[int]):
@@ -1410,14 +1600,18 @@ def _canonical_layout(value, seen: set[int]):
     A later occurrence of one tensor object is a distinct alias (``view_as``, no copy; a copied view is
     copied again): Dynamo then sees distinct objects whatever the carry binds twice, and no bytes move
     (a copy of each repeat cost 67 mesh tensors per microphysics-prefix call at 60 km).
+    A copy or alias keeps the dimensions its tensor has marked dynamic (``maybe_mark_dynamic``). Without them a
+    marked view became static in the region: under grad the banded radiation regions, which read strided views
+    of the layer optics, compiled one graph per band width (stored cycle 13, radiation alone: 125 recompiles,
+    51 with the marks kept).
     """
     if isinstance(value, torch.Tensor):
         copy = (not value.is_contiguous() and 0 not in value.stride()
                 and value.untyped_storage().nbytes() > value.numel() * value.element_size())
         if id(value) in seen:
-            return value.contiguous() if copy else value.view_as(value)
+            return _keep_dynamic_dims(value, value.contiguous() if copy else value.view_as(value))
         seen.add(id(value))
-        return value.contiguous() if copy else value
+        return _keep_dynamic_dims(value, value.contiguous()) if copy else value
     if isinstance(value, dict):
         out = {k: _canonical_layout(v, seen) for k, v in value.items()}
         return out if any(out[k] is not v for k, v in value.items()) else value
@@ -1459,7 +1653,7 @@ def warm_through(wrapper: Callable[..., Result]) -> Callable[..., Result]:
     def warm(*args, **kwargs):
         warmed.add(_static_signature(kwargs))
         # Every island call inside stays eager: an island called twice in one wrapper call would otherwise compile
-        # a graph for the slice's shapes on its second call (x1.10242: 251 -> 384 recompiles).
+        # a graph for the slice's shapes on its second call (more recompiles).
         with eager_regions():
             wrapper(*args, **kwargs)
 
@@ -1472,9 +1666,11 @@ def compiled(fn: Callable[..., Result], *, normalize_layouts: bool = True,
              orchestration: bool = False) -> Callable[..., Result]:
     """Whole-call ``torch.compile`` of ``fn`` under the exact policy, built once per function.
 
-    The first call runs ``fn`` eagerly: schemes fill their table caches there (file
-    parsing, coefficient reduction), which Dynamo must not trace. Later calls run the
-    compiled region, which equals eager bit for bit under this policy. With ``cost_meter`` on,
+    The first call per signature also runs ``fn`` eagerly, on clones of its tensors, and drops that result: schemes
+    fill their table caches there (file parsing, coefficient reduction), which Dynamo must not trace. Every call's
+    result comes from the compiled region, which equals eager bit for bit under this policy on the CPU. On CUDA a
+    few graphs still differ from eager (Noah-MP calendar regions, TEMPO tendencies), so a first call that returned
+    the eager result would make a step's bits depend on whether a process started before it. With ``cost_meter`` on,
     each call outside a traced region is a timed region named ``fn.__name__``.
     ``normalize_layouts=False`` is for qualified read-only tensor islands/assembly only. Their
     producer layouts stay explicit in guards; all carried-state regions keep normalization.
@@ -1497,7 +1693,16 @@ def compiled(fn: Callable[..., Result], *, normalize_layouts: bool = True,
     found = _compiled.get(cache_key)
     if found is None:
         install_exact_numerics()
-        region = torch.compile(fn, backend=_inductor_backend, fullgraph=not orchestration, dynamic=False)
+        from mpas_pytorch import region_compile
+
+        if orchestration and region_compile.active():
+            # A store holds fullgraph regions only: the orchestration around the islands runs as Python, and each
+            # island is its own region.
+            return fn
+        flags = "orchestration" if orchestration else "" if normalize_layouts else "borrowed_layouts"
+        region = region_compile.compile_region(
+            fn, key=region_compile.region_key(f"{fn.__module__}.{fn.__qualname__}:{flags}", fn),
+            backend=_inductor_backend, fullgraph=not orchestration, dynamic=False)
         warmed: set[tuple] = set()
 
         signature = _static_signature
@@ -1527,14 +1732,20 @@ def compiled(fn: Callable[..., Result], *, normalize_layouts: bool = True,
             timed = meter is not None and meter.enter(fn.__name__)
             try:
                 key = signature(kwargs)
-                if key not in warmed or _eager.get():
+                if _eager.get():
                     warmed.add(key)
                     return fn(*args, **kwargs) if orchestration else eager_call(*args, **kwargs)
+                if key not in warmed:
+                    warmed.add(key)
+                    first = fn if orchestration else eager_call
+                    _eager_on_clones(first, args, kwargs)  # table caches only (docstring)
                 seen: set[int] = set()
                 limit = torch._dynamo.config.patch(recompile_limit=REGION_RECOMPILE_LIMIT)
                 limit.__enter__()
                 previous, _orchestrating = _orchestrating, orchestration
                 try:
+                    _drop_producer_dims(args)
+                    _drop_producer_dims(kwargs)
                     if normalize_layouts and not orchestration:
                         return region(*_canonical_layout(args, seen), **_canonical_layout(kwargs, seen))
                     return region(*args, **kwargs)
@@ -1553,7 +1764,7 @@ def compiled(fn: Callable[..., Result], *, normalize_layouts: bool = True,
                 meter = cost_meter.METER
                 timed = meter is not None and meter.enter(fn.__name__)
                 try:
-                    eager_call(*args, **kwargs)
+                    _eager_on_clones(eager_call, args, kwargs)
                 finally:
                     if timed:
                         meter.exit()
@@ -1566,7 +1777,53 @@ def compiled(fn: Callable[..., Result], *, normalize_layouts: bool = True,
         call.warm = warm
         call.warm_pending = warm_pending
         found = _compiled[cache_key] = call
+        _made.add(cache_key)
     return found  # type: ignore[return-value]
+
+
+def forget_regions() -> None:
+    """Forget the regions ``compiled`` made, as a new process has none: each is made again at its next call, under
+    the region compiler then installed (``region_compile``). The compiled forms a module registers in ``_compiled``
+    (land, PBL, radiation, ...) are not regions and stay."""
+    for key in _made:
+        _compiled.pop(key, None)
+    _made.clear()
+
+
+def _drop_saved(_tensor: torch.Tensor) -> None:
+    return None
+
+
+def _dropped_saved(_packed: None) -> torch.Tensor:
+    raise RuntimeError("the eager first call of a compiled region keeps no saved tensors: its result is dropped")
+
+
+def _eager_on_clones(call, args, kwargs) -> None:
+    """Run ``call`` on clones of the tensors in ``args``/``kwargs`` and leave the global overflow flags as they were
+    (``warm_slice`` does the same): on CUDA an eager count can exceed a capacity that the compiled count does not, and
+    the bit it sets would raise a rung that the run without this first call does not raise.
+
+    The result is dropped, so the call saves no tensor for a backward (``_drop_saved``). Under grad it saved them,
+    and inside a non-reentrant checkpoint (the radiation spectral blocks, ``radiation_group._reverse_checkpoint``) they
+    were saved into the checkpoint, which the recompute (the region warm) does not repeat: the backward of a region's
+    first compiled call raised ``CheckpointError`` (stored cycle 13, radiation alone compiled: 3738 tensors saved in
+    the forward, 1718 in the recompute)."""
+    from ufs_physics_common import compaction
+
+    before = {device: flag.clone() for device, flag in compaction._flags.items()}
+    try:
+        with torch.autograd.graph.saved_tensors_hooks(_drop_saved, _dropped_saved):
+            call(*_tensor_clones(args), **_tensor_clones(kwargs))
+    finally:
+        for device, flag in compaction._flags.items():
+            flag.copy_(before[device]) if device in before else flag.zero_()
+
+
+def _tensor_clones(tree):
+    """``tree`` with each tensor replaced by a clone: the eager first call must not change the caller's state."""
+    from torch.utils._pytree import tree_map
+
+    return tree_map(lambda leaf: leaf.clone() if isinstance(leaf, torch.Tensor) else leaf, tree)
 
 
 def stored(x: torch.Tensor) -> torch.Tensor:

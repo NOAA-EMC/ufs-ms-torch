@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import torch
+from ufs_physics_common.precision import working_power
 
 from .containers import static_tensor
 
@@ -36,9 +37,9 @@ def density(t, s):
         + 7.6438e-5 * tc**2 * s
         - 8.2467e-7 * tc**3 * s
         + 5.3875e-9 * tc4 * s
-        - 5.72466e-3 * s**1.5
-        + 1.0227e-4 * tc * s**1.5
-        - 1.6546e-6 * tc**2 * s**1.5
+        - 5.72466e-3 * working_power(s, 1.5)
+        + 1.0227e-4 * tc * working_power(s, 1.5)
+        - 1.6546e-6 * tc**2 * working_power(s, 1.5)
         + 4.8314e-4 * s**2
     )
 
@@ -57,8 +58,8 @@ def rhocoef(t, s, rho):
         + 2.0 * 7.6438e-5 * tc * s
         - 3.0 * 8.2467e-7 * tc**2 * s
         + 4.0 * 5.3875e-9 * tc**3 * s
-        + 1.0227e-4 * s**1.5
-        - 2.0 * 1.6546e-6 * tc * s**1.5
+        + 1.0227e-4 * working_power(s, 1.5)
+        - 2.0 * 1.6546e-6 * tc * working_power(s, 1.5)
     )
     beta = (
         8.24493e-1
@@ -149,7 +150,7 @@ def cool_skin(
     xi = torch.where(
         positive,
         ustar.new_full((), 6.0)
-        / (1.0 + (bigc * safe_hb / ustar4) ** 0.75) ** 0.3333333,
+        / working_power(1.0 + working_power(bigc * safe_hb / ustar4, 0.75), 0.3333333),
         6.0,
     )
     z_c = torch.clamp_max(xi * 1.0e-6 / (torch.sqrt(rho_a / rho_w) * ustar), 0.01)
@@ -172,9 +173,9 @@ def cool_skin(
     cc1 = torch.div(6.0 * 1.0e-6, 0.6 * ustar * torch.sqrt(rho_a / rho_w))
     cc2 = bigc * safe_alpha / ustar4
     cc3 = beta * sss * CP_W / (safe_alpha * le)
-    denominator = f_sol_0 * a_c - 4.0 * (cc1 * 0.6) ** 3 * (
-        safe_hb / safe_alpha
-    ) ** 0.25 / (cc2**0.75 * zcsq * zcsq)
+    denominator = f_sol_0 * a_c - 4.0 * (cc1 * 0.6) ** 3 * working_power(
+        safe_hb / safe_alpha, 0.25
+    ) / (working_power(cc2, 0.75) * zcsq * zcsq)
     b_c = (q_ts + cc3 * hl_ts) / torch.where(coupled, denominator, 1.0)
     c0 = (z_c * q_ts + (f_nsol - deltaf - f_sol_0 * a_c * z_c) * b_c) * (1.0 / 0.6)
     cd = (f_sol_0 * a_c * z_c * b_c - q_ts) * (1.0 / 0.6)

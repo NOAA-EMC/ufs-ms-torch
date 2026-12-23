@@ -133,15 +133,22 @@ def _validate_owners(owners: torch.Tensor, *, n_cells: int, world_size: int) -> 
         raise ValueError("cell owner is outside the process group")
 
 
-def spatial_cell_owners(mesh: Mapping[str, Any], world_size: int) -> torch.Tensor:
+def spatial_cell_owners(mesh: Mapping[str, Any], world_size: int, weights: torch.Tensor | None = None) -> torch.Tensor:
     """Balanced spatial bisection when an existing METIS partition is unavailable.
 
     This is a setup policy, not a claim of METIS-quality edge cuts. Coordinates
-    are consumed only here; the numerical kernels are unchanged.
+    are consumed only here; the numerical kernels are unchanged. ``weights``
+    (one positive value per cell) balance the summed weight of each part
+    instead of its cell count, e.g. a cost per column.
     """
     n_cells = int(mesh["nCells"])
     if not 1 <= world_size <= n_cells:
         raise ValueError("spatial partition count must be between one and nCells")
+    if weights is not None:
+        weights = torch.as_tensor(weights, dtype=torch.float64)
+        if (weights.device.type != "cpu" or weights.shape != (n_cells,)
+                or not bool((torch.isfinite(weights) & (weights > 0)).all())):
+            raise ValueError("partition weights must be one finite positive value per cell, on the CPU")
     xyz = torch.stack(
         [mesh[key][:n_cells].detach().cpu() for key in ("xCell", "yCell", "zCell")],
         dim=1,
@@ -158,7 +165,13 @@ def spatial_cell_owners(mesh: Mapping[str, Any], world_size: int) -> torch.Tenso
         axis = int((points.amax(dim=0) - points.amin(dim=0)).argmax())
         ordered = ids[torch.argsort(points[:, axis], stable=True)]
         left_count = count // 2
-        cut = ordered.numel() * left_count // count
+        if weights is None:
+            cut = ordered.numel() * left_count // count
+        else:
+            cumulative = torch.cumsum(weights[ordered], 0)
+            target = cumulative[-1] * left_count / count
+            cut = int(torch.searchsorted(cumulative, target)) + 1
+            cut = min(max(cut, left_count), ordered.numel() - (count - left_count))  # every part keeps a cell
         split(ordered[:cut], first_rank, left_count)
         split(ordered[cut:], first_rank + left_count, count - left_count)
 

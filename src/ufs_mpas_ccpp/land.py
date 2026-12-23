@@ -344,8 +344,8 @@ def _apply_noahmp_once_compiled(statein, grid, prefix: PhysicsPrefixResult, hpbl
     loop, one loop pass (four flag specializations, run 20 times from Python) and the part after.
     One region unrolled the 20 passes, which held 40 % of its FX graph and of its cold compile. Each
     part equals eager bit for bit. With a gradient recorded: one region, as before. Region
-    boundaries regroup the sums of gradient contributions, so the parts' reverse mode differed
-    from eager by up to 4 ulp (aot_eager, 80-column capture) where the single region's is exact.
+    boundaries regroup the sums of gradient contributions, so the parts' reverse mode differs from
+    eager in more inputs (13, by up to 192 ulp) than the single region's (one, by up to 8 ulp).
     The prefix is bound outside the regions (no tensor work).
     """
     # The calendar and the parameter scales enter the regions as 1-element views: see _region_calendar. The scales'
@@ -411,16 +411,24 @@ def _apply_noahmp_begin_region(statein, grid, prefix, hpbl, prepared_case, calen
     # The live case crosses as its full-grid columns only (inputs or one computed field); the finish
     # part rebuilds the rest from prepared_case for the deferred glacier partition.
     case = ctx["case"]
-    live = {key: case[key] for key in (PREPARED_TENSOR_COLUMNS_KEY, SMOOTH_TENSOR_OVERRIDE_KEY)}
+    live = {PREPARED_TENSOR_COLUMNS_KEY: case[PREPARED_TENSOR_COLUMNS_KEY],  # not a comprehension over case: see
+            SMOOTH_TENSOR_OVERRIDE_KEY: case[SMOOTH_TENSOR_OVERRIDE_KEY]}  # _apply_noahmp_finish_region
     return {**ctx, "groups": groups, "hij": hij, "case": live}
 
 
 def _apply_noahmp_finish_region(prepared_case, calendar, ctx, *, scales=None):
     options = _live_driver_options(prepared_case, *_region_calendar(calendar), _region_scales(scales))
     templates = [template for _, template, _ in prepared_case[NOAHMP_DRIVER_PLAN_KEY]["groups"]]
-    groups = [(glacier, None if subset is None else
-               {**subset, **{key: template[key] for key in _HOST_PARTITION_ENTRIES}, "driver_options": options},
-               selector) for (glacier, subset, selector), template in zip(ctx["groups"], templates, strict=True)]
+    # Loops, not comprehensions over the templates: Dynamo (torch 2.15) checks an inlined comprehension's closure by
+    # converting it to Python constants, which guarded every host column record of the template.
+    groups = []
+    for (glacier, subset, selector), template in zip(ctx["groups"], templates, strict=True):
+        if subset is not None:  # the subset, the template's host entries, the options: the keys in that order
+            subset = {**subset}
+            for key in _HOST_PARTITION_ENTRIES:
+                subset[key] = template[key]
+            subset["driver_options"] = options
+        groups.append((glacier, subset, selector))
     case = ({**prepared_case, **ctx["case"], "driver_options": options}
             if any(subset is None for _, subset, _ in groups) else {})
     hij = ctx["hij"]

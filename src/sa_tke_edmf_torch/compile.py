@@ -45,6 +45,11 @@ def regional_compile():
         _regional = previous
 
 
+def regional() -> bool:
+    """True while the islands run as compiled regions (``regional_compile``)."""
+    return _regional
+
+
 _BORROWED_ISLANDS = frozenset({"cloud", "advance_te_substeps_base"})
 
 

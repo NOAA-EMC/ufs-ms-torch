@@ -6,14 +6,16 @@
 from dataclasses import replace
 
 import torch
-from mpas_pytorch import _torch_compat as torch_compat
+from mpas_pytorch.precision import DeviceChecks
 from gfs_surface_layer_torch.driver import RVRDM1
 
 from .containers import NativeAtmosphere, ProjectionMesh, Stateout
-from .physics_prefix import _get_prs, _zero_like
+from .ozone import h2o_level_minimum, h2o_local_minimum
+from .physics_prefix import _get_prs
 from .photochemistry import apply_photochemistry
 from .projection import project_atmosphere, tracer_contract
 from .precision import working_like
+from .runtime_policy import glue
 
 
 def reset_microphysics_scratch(statein, prefix, *, nn):
@@ -26,31 +28,28 @@ def reset_microphysics_scratch(statein, prefix, *, nn):
         raise ValueError("microphysics requires a static clw extent >=2")
     shape = statein.tgrs.shape
     work = dict(prefix.interstitial)
+    # Every reset is a stride-0 view of one element per dtype and value (physics_prefix._zero_like: their readers
+    # write new tensors, and a write into one raises): one fill each, where each field's own fill was a kernel.
+    zero = statein.tgrs.new_zeros(())
     for name in ("dtdt", "dudt", "dvdt", "del", "rhc", "save_tcp"):
-        work[name] = torch.zeros_like(statein.tgrs)
-    # The tracer-wide zero resets are stride-0 zeros (no fills of [ncol, nlev, ntrac]; their readers write new
-    # tensors). Distinct tensor objects.
+        work[name] = zero.expand(shape)
     for name in ("dqdt", "save_q"):
-        work[name] = _zero_like(statein.qgrs)
-    work["del_gz"] = torch.zeros_like(statein.phii)
-    clw = statein.tgrs.new_zeros((*shape, nn))
-    channels = torch.arange(nn, device=clw.device)
-    work["clw"] = torch.where(channels == 1, -999.9, clw)
-    work["dclw"] = _zero_like(clw)
-    work["dvdftra"] = _zero_like(statein.qgrs)
-    work["tkeh"] = torch.zeros_like(statein.phii)
+        work[name] = zero.expand(statein.qgrs.shape)
+    work["del_gz"] = zero.expand(statein.phii.shape)
+    channels = torch.arange(nn, device=zero.device)
+    work["clw"] = torch.where(channels == 1, -999.9, zero.expand((*shape, nn)))
+    work["dclw"] = zero.expand((*shape, nn))
+    work["dvdftra"] = zero.expand(statein.qgrs.shape)
+    work["tkeh"] = zero.expand(statein.phii.shape)
     for name in ("dd_mf", "dt_mf", "cnvc", "ten_t", "ten_u", "ten_v"):
-        work[name] = torch.zeros_like(statein.tgrs)
-    work["ten_q"] = _zero_like(statein.qgrs)
-    for name in ("raincd", "raincs", "cld1d"):
-        work[name] = statein.tgrs.new_zeros(shape[0])
-    for name in ("kbot", "ktop", "kcnv"):
-        work[name] = torch.zeros(shape[0], dtype=torch.int32, device=clw.device)
-    for name in ("work1", "work2"):
-        work[name] = statein.tgrs.new_zeros(shape[0])
-    for name in ("kpbl", "islmsk"):
-        work[name] = torch.zeros(shape[0], dtype=torch.int32, device=clw.device)
-    work["kinver"] = torch.full((shape[0],), shape[1], dtype=torch.int32, device=clw.device)
+        work[name] = zero.expand(shape)
+    work["ten_q"] = zero.expand(statein.qgrs.shape)
+    for name in ("raincd", "raincs", "cld1d", "work1", "work2"):
+        work[name] = zero.expand(shape[0])
+    levels, integer_zero = (torch.full((), value, dtype=torch.int32, device=zero.device) for value in (shape[1], 0))
+    for name, value in (("kbot", integer_zero), ("ktop", integer_zero), ("kcnv", integer_zero), ("kpbl", integer_zero),
+                        ("islmsk", integer_zero), ("kinver", levels)):
+        work[name] = value.expand(shape[0])
     return replace(prefix, interstitial=work)
 
 
@@ -92,6 +91,8 @@ def interstitial_3(statein, prefix, *, control, crtrh, rhcmax):
         raise ValueError("invalid TEMPO cloud tracer indices")
     if work["clw"].ndim != 3 or work["clw"].shape[:2] != t.shape or work["clw"].shape[2] < 2:
         raise ValueError("invalid interstitial3 clw dimensions")
+    # One device assertion for these checks (DeviceChecks): one reduction per shape.
+    checks = DeviceChecks("invalid interstitial3 input")
     for name, value, shape in (
         ("Stateout tracers", q, q.shape), ("temperature", t, t.shape),
         ("prslk", statein.prslk, t.shape), ("clw", work["clw"], work["clw"].shape),
@@ -101,16 +102,16 @@ def interstitial_3(statein, prefix, *, control, crtrh, rhcmax):
     ):
         if value.shape != shape or not working_like(value, q) or value.device != q.device:
             raise ValueError(f"invalid interstitial3 {name}")
-        torch_compat.assert_async(torch.isfinite(value).all(), f"nonfinite interstitial3 {name}")
+        checks.require(torch.isfinite(value), f"nonfinite interstitial3 {name}")
     flags, kpbl = work["otsptflag"], work["kpbl"]
     if flags.shape != (ntrac,) or flags.dtype != torch.bool or flags.device != q.device:
         raise ValueError("invalid interstitial3 tracer transport flags")
     if kpbl.shape != (ncol,) or kpbl.dtype != torch.int32 or kpbl.device != q.device:
         raise ValueError("invalid interstitial3 PBL indices")
     kk = torch.clamp_min(kpbl.to(torch.int64), 10)
-    torch_compat.assert_async((kk <= nlev).all(), "interstitial3 PBL top exceeds model levels")
+    checks.require(kk <= nlev, "interstitial3 PBL top exceeds model levels")
     pbl_pressure = torch.gather(statein.prslk, 1, (kk - 1)[:, None])
-    torch_compat.assert_async(((pbl_pressure > 0.) & (pbl_pressure < 1.)).all(), "invalid interstitial3 PBL pressure")
+    checks.require((pbl_pressure > 0.) & (pbl_pressure < 1.), "invalid interstitial3 PBL pressure")
     levels = torch.arange(1, nlev + 1, device=q.device)[None, :]
     bottom = crtrh[0] - (crtrh[0] - crtrh[1]) * (1.0 - statein.prslk) / (1.0 - pbl_pressure)
     top = crtrh[1] - (crtrh[1] - crtrh[2]) * (pbl_pressure - statein.prslk) / pbl_pressure
@@ -121,10 +122,11 @@ def interstitial_3(statein, prefix, *, control, crtrh, rhcmax):
     channels = torch.arange(clw.shape[2], device=q.device)
     if control["cscnv"] or control["satmedmf"] or control["trans_trac"] or control["ras"]:
         destinations = torch.cumsum(flags[1:].to(torch.int64), dim=0) + 1
-        torch_compat.assert_async((destinations[-1] < clw.shape[2]), "interstitial3 transport exceeds clw allocation")
+        checks.require(destinations[-1] < clw.shape[2], "interstitial3 transport exceeds clw allocation")
         for n in range(1, ntrac):
             mask = flags[n] & (channels == destinations[n - 1])
             clw = torch.where(mask, q[:, :, n:n+1], clw)
+    checks.finish()
     # Ice and liquid take slots 1 and 2 in the same selection, so a compiled region writes the clw once (a cat of the
     # selected slots stored the whole selection first: 324 MB written and read again per 60 km step). Same values.
     clw = torch.where(channels == 0, q[:, :, ice-1:ice],
@@ -144,18 +146,38 @@ def prepare_microphysics_prefix(native_state, mesh, statein, grid, prefix, *,
     The caller retains the projection's native surface pressure. Deformation,
     soil state and all unrelated radiation/surface carries remain live. Source
     CCPP_step resets the microphysics scratch before entering this cap.
+
+    Two glue regions: with h2o_phys, the per-level minimum log pressure of all ranks' columns
+    (``h2o_level_minimum``) is gathered between them, outside compiled code, where a recording XPU graph can
+    cut out its transfer.
     """
+    projection, seeded, local_minimum = glue(_project_and_seed)(native_state, mesh, statein, prefix,
+        nn=control["nn"], h2o_phys=control["h2o_phys"])
+    level_minimum = None if local_minimum is None else h2o_level_minimum(local_minimum)
+    return glue(_chemistry_and_interstitial)(projection, grid, seeded, log_pressure=log_pressure,
+        forcing=forcing, dtp=dtp, control=control, crtrh=crtrh, rhcmax=rhcmax,
+        h2o_log_pressure=h2o_log_pressure, h2o_forcing=h2o_forcing, h2o_level_minimum=level_minimum)
+
+
+def _project_and_seed(native_state, mesh, statein, prefix, *, nn, h2o_phys):
+    """The projection, the reset and seeded prefix, and (h2o_phys) this rank's minimum log pressure per level."""
     projection = project_atmosphere(
         NativeAtmosphere.from_mpas_state(native_state, n_cells_solve=statein.tgrs.shape[0]),
         ProjectionMesh.from_mpas_state({**mesh, **native_state}), statein,
         tracers=tracer_contract())
     projected = projection.statein
-    reset = reset_microphysics_scratch(projected, prefix, nn=control["nn"])
+    reset = reset_microphysics_scratch(projected, prefix, nn=nn)
     seeded = replace(reset, stateout=Stateout.from_statein(projected),
         interstitial=_get_prs(projected, reset.interstitial))
+    return projection, seeded, h2o_local_minimum(projected.prsl) if h2o_phys else None
+
+
+def _chemistry_and_interstitial(projection, grid, seeded, *, log_pressure, forcing, dtp, control, crtrh, rhcmax,
+                                h2o_log_pressure, h2o_forcing, h2o_level_minimum):
+    projected = projection.statein
     chemistry = apply_photochemistry(projected, grid, seeded, log_pressure=log_pressure,
         forcing=forcing, dtp=dtp, control=control,
-        h2o_log_pressure=h2o_log_pressure, h2o_forcing=h2o_forcing)
+        h2o_log_pressure=h2o_log_pressure, h2o_forcing=h2o_forcing, h2o_level_minimum=h2o_level_minimum)
     heights, chemistry = get_phi(projected, chemistry)
     result = interstitial_3(heights, chemistry, control=control, crtrh=crtrh, rhcmax=rhcmax)
     return replace(projection, statein=heights), result

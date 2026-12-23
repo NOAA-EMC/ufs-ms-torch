@@ -169,7 +169,7 @@ def prepare_timestep_clock(
     sec: torch.Tensor,
     dtp: torch.Tensor,
     *,
-    initial_hour: int,
+    initial_hour: int | torch.Tensor,
     nsswr: int,
     nslwr: int,
     nhfrad: int,
@@ -179,10 +179,19 @@ def prepare_timestep_clock(
     GFS_time_vary_pre_timestep_init sets zhour=phour, replacing the earlier
     host bucket-hour reduction. UTC date construction, Julian day/year length,
     diagnostic resets and lifecycle initialization remain separate operations.
+    ``initial_hour`` is the start hour (``idate(1)``): an int, or the 0-d integer tensor the cycle passes
+    (``initial_date[4]``), which a compiled region reads as a graph input rather than guarding its value, so one
+    region serves every start hour.
     """
-    if any(type(v) is not int for v in (initial_hour, nsswr, nslwr, nhfrad)):
+    if any(type(v) is not int for v in (nsswr, nslwr, nhfrad)):
         raise TypeError("timestep clock configuration must be static integers")
-    if not 0 <= initial_hour < 24 or nsswr < 1 or nslwr < 1 or nhfrad < 0:
+    if nsswr < 1 or nslwr < 1 or nhfrad < 0:
+        raise ValueError("invalid timestep clock configuration")
+    if isinstance(initial_hour, torch.Tensor):
+        if initial_hour.numel() != 1 or initial_hour.is_floating_point() or initial_hour.device != sec.device:
+            raise ValueError("initial hour tensor must be one integer on the clock's device")
+        torch_compat.assert_async(((initial_hour >= 0) & (initial_hour < 24)).all(), "invalid initial hour")
+    elif type(initial_hour) is not int or not 0 <= initial_hour < 24:
         raise ValueError("invalid timestep clock configuration")
     if (
         sec.numel() != 1
@@ -198,6 +207,9 @@ def prepare_timestep_clock(
         "invalid elapsed time or physics timestep",
     )
     sec, dtp = sec.reshape(()), dtp.reshape(())
+    # The start hour in the clock dtype: an exact integer, so the sums below have the bits of the int form.
+    hour = (initial_hour.reshape(()).to(sec.dtype) if isinstance(initial_hour, torch.Tensor)
+            else torch.full_like(sec, initial_hour))
     hour_seconds = torch.full_like(sec, 3600.) if sec.dtype == torch.float32 else 3600.
     phour = sec / hour_seconds
     step = (sec + dtp) / dtp
@@ -216,7 +228,7 @@ def prepare_timestep_clock(
         kdt == 1,
         lsswr,
         lslwr,
-        (torch.fmod(torch.remainder(sec, torch.full_like(sec, 86400.)) / hour_seconds
-                    + torch.full_like(sec, initial_hour), torch.full_like(sec, 24.))
-         if sec.dtype == torch.float32 else torch.fmod(phour + initial_hour, 24.0)),
+        (torch.fmod(torch.remainder(sec, torch.full_like(sec, 86400.)) / hour_seconds + hour,
+                    torch.full_like(sec, 24.))
+         if sec.dtype == torch.float32 else torch.fmod(phour + hour, 24.0)),
     )

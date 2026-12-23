@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, fields
+from dataclasses import MISSING, dataclass, fields
 from typing import Mapping
 
 import torch
@@ -107,10 +107,22 @@ class NativeSurface:
     ol2ss: torch.Tensor
     ol3ss: torch.Tensor
     ol4ss: torch.Tensor
+    # UGWP large-scale ("ls") statistics; read only when SurfaceControl.gwd_inputs is "gfs_v17".
+    var2dls: torch.Tensor | None = None
+    conls: torch.Tensor | None = None
+    oa1ls: torch.Tensor | None = None
+    oa2ls: torch.Tensor | None = None
+    oa3ls: torch.Tensor | None = None
+    oa4ls: torch.Tensor | None = None
+    ol1ls: torch.Tensor | None = None
+    ol2ls: torch.Tensor | None = None
+    ol3ls: torch.Tensor | None = None
+    ol4ls: torch.Tensor | None = None
 
     @classmethod
     def from_mpas_state(cls, state: Mapping[str, torch.Tensor]) -> NativeSurface:
-        values = {field.name: state[field.name] for field in fields(cls)}
+        values = {field.name: state[field.name] for field in fields(cls)
+                  if field.default is MISSING or field.name in state}
         for name in ("isltyp", "ivgtyp", "landmask"):
             if values[name].dtype not in (torch.int32, torch.int64):
                 raise ValueError(f"native surface category is not an integer: {name}")
@@ -134,6 +146,11 @@ class SurfaceControl:
     initialize_noahmp_liquid: bool
     dzs: torch.Tensor
     min_seaice: float = 1.e-11
+    # Orographic statistics in hprime: "mpas_coupling" (the MPAS-GFS Fortran coupling: classic var2d..ol4 in slots
+    # 1-10, gwd_elvmax above sea level in slot 14) or "gfs_v17" (FV3 GFS v17, gwd_opt 2 with do_gsl_drag_ls_bl:
+    # the ls statistics in slots 1-10; slot 14 the maximum subgrid elevation above the grid mean, UFS_UTILS
+    # mtnlm7_oclsm max(elvmax - oro, 0), here with the model terrain ter as the grid mean).
+    gwd_inputs: str = "mpas_coupling"
 
 
 @dataclass(frozen=True)

@@ -473,7 +473,10 @@ def apply_sea_ice(
     statein, prefix: PhysicsPrefixResult, table, delt: torch.Tensor, *, thsfc_loc: bool,
     iteration: int = 1,
 ):
-    """sfc_sice on the live prefix; the compiled region (``scheme``) is ``sea_ice_writes``."""
+    """sfc_sice on the live prefix; the compiled region (``scheme``) is ``sea_ice_writes``. The second surface pass
+    revisits NSST, not a second ice timestep: every field keeps its value, so no region runs."""
+    if iteration == 2:
+        return prefix
     return merge_prefix_writes(prefix, scheme(sea_ice_writes)(statein, prefix, table, delt,
         thsfc_loc=thsfc_loc, iteration=iteration))
 

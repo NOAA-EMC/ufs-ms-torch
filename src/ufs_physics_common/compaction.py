@@ -22,6 +22,7 @@ import math
 import torch
 from mpas_pytorch import _torch_compat as torch_compat
 from mpas_pytorch import devices
+from mpas_pytorch.region_compile import graph_node
 
 LADDER = (1 / 16, 1 / 8, 1 / 4, 1 / 2, 1.0)
 MIN_COLUMNS = 512
@@ -61,7 +62,7 @@ def overflow_flag(device: torch.device | str) -> torch.Tensor:
     return flag
 
 
-@torch.compiler.allow_in_graph
+@graph_node  # allow_in_graph whose graphs the AOTAutograd cache keeps: every compacted region calls it
 def _record_overflow(flag: torch.Tensor, overflow: torch.Tensor, bit: int) -> torch.Tensor:
     """Trace the device diagnostic in AOT with both tensor operands explicit."""
     if torch_compat.functorch_level() is not None:
@@ -111,11 +112,13 @@ def merge_by_gather(original: torch.Tensor, update: torch.Tensor, axis: int, pos
 
     A gather and a select rather than a scatter: Inductor (torch 2.8) fused a later reader of an ``index_copy``
     result with the pre-scatter values (TEMPO's rain-number tendency in the compiled sedimentation tiers).
-    ``position`` is ``buffer_positions(need)``; the values are copied unchanged.
+    ``position`` is ``buffer_positions(need)``; the values are copied unchanged. A column past the buffer discards
+    its row, so any row is right: it reads its position modulo the size, not the last row. In backward every read
+    adds into its row, and columns that share one row serialize there on a GPU.
     """
     shape = [1] * original.ndim
     shape[axis] = position.shape[0]
-    rows = update.index_select(axis, position.clamp(max=update.shape[axis] - 1))
+    rows = update.index_select(axis, position % update.shape[axis])
     return torch.where(take.view(shape), rows, original)
 
 
@@ -128,7 +131,8 @@ def _compact_merge(originals, updates, axes, need, size):
 
 def run_compacted(run, columns: dict[str, torch.Tensor], need: torch.Tensor, *, region: str,
                   fraction: float, axes: dict[str, int] | None = None,
-                  tensor_call=None, inputs: tuple[str, ...] | None = None, multiple: int = 1) -> dict[str, torch.Tensor]:
+                  tensor_call=None, inputs: tuple[str, ...] | None = None, multiple: int = 1,
+                  release_inputs: bool = False) -> dict[str, torch.Tensor]:
     """Run ``run(columns)`` only on the columns where ``need`` is true; return the merged columns.
 
     ``columns`` maps names to tensors with a column axis (``axes[name]``, default 0); ``run``
@@ -138,6 +142,9 @@ def run_compacted(run, columns: dict[str, torch.Tensor], need: torch.Tensor, *, 
     columns) ``run`` sees every column, as the dense code. ``tensor_call(fn, *args)`` optionally
     dispatches the read-only gather and merge through the caller's existing tensor regions.
     ``inputs`` narrows the gathered contract; other columns remain available only as merge bases.
+    ``release_inputs``: the gathered inputs are not merge bases and the caller holds no other reference to them,
+    so they leave ``columns`` (and the result) once gathered: their full-size originals are not live beside the
+    buffer during ``run``. A gathered name that ``run`` returns is then a ``KeyError``.
     """
     axes = {name: (axes[name] if axes is not None and name in axes else 0) for name in columns}
     ncol = need.shape[0]
@@ -150,7 +157,11 @@ def run_compacted(run, columns: dict[str, torch.Tensor], need: torch.Tensor, *, 
     call = tensor_call if tensor_call is not None else lambda fn, *args: fn(*args)
     selected = call(_compact_select, tuple(columns[name] for name in names),
                     tuple(axes[name] for name in names), order)
+    if release_inputs:
+        for name in names:
+            del columns[name]
     part = run(dict(zip(names, selected)))
+    del selected
     merged = dict(columns)
     # Keep originals separate from the gathered buffers: a scheme can mutate those buffers.
     replacements = call(_compact_merge, tuple(columns[name] for name in part),

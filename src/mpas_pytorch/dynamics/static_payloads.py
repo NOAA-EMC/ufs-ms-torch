@@ -26,6 +26,7 @@ from mpas_pytorch.dynamics.stencil_ops import (
     _tensor_version_cache_key,
     gather_rows,
 )
+from mpas_pytorch.region_compile import graph_node
 
 _MESH_CONNECTIVITY_REQUIRED_KEYS = (
     "cellsOnEdge",
@@ -58,7 +59,7 @@ def _fill_static_invalid(
     return torch.where(mask, values, fill)
 
 
-@torch.compiler.allow_in_graph
+@graph_node
 def static_pair_gather(
     field: torch.Tensor,
     first: torch.Tensor,

@@ -11,6 +11,8 @@ complete distributed timestep correctness.
 
 from __future__ import annotations
 
+import os
+import socket
 from collections.abc import Sequence
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
@@ -20,9 +22,34 @@ from typing import Any, cast
 import torch
 from mpas_pytorch import _torch_compat as torch_compat
 from mpas_pytorch import devices
+from mpas_pytorch.cuda_graph_timestep import graph_cut as _graph_cut
 import torch.distributed as dist
 
 from .partition import CLONE_LAYER, MeshPartition
+
+
+@dataclass(frozen=True)
+class _Direction:
+    """One direction's messages in one flat buffer, peers in rank order.
+
+    The pack gathers each field's rows for all peers at once into a field-major
+    staging buffer and ``order`` permutes it into the peer-major messages; the
+    unpack gathers the messages back into staging with ``inverse``. Both are
+    None when the two layouts agree: one field, or one peer. The values on the
+    wire are those of a per-peer pack.
+    """
+
+    # peer -> (message elements, ((field position, rows, offset, elements), ...)),
+    # offsets within the peer's message
+    messages: dict[int, tuple[int, tuple[tuple[int, torch.Tensor, int, int], ...]]]
+    # peer -> (start, elements) in the flat buffer
+    slices: dict[int, tuple[int, int]]
+    elements: int
+    # per field: (rows of all peers in rank order, staging offset, elements)
+    fields: tuple[tuple[torch.Tensor | None, int, int], ...]
+    # message element -> staging element, and staging element -> message element
+    order: torch.Tensor | None
+    inverse: torch.Tensor | None
 
 
 @dataclass(frozen=True)
@@ -30,9 +57,8 @@ class _TransferSchedule:
     """Peer order, message sizes and per-field slices for one field signature."""
 
     peers: tuple[int, ...]
-    # peer -> (message elements, ((field position, rows, offset, elements), ...))
-    send: dict[int, tuple[int, tuple[tuple[int, torch.Tensor, int, int], ...]]]
-    recv: dict[int, tuple[int, tuple[tuple[int, torch.Tensor, int, int], ...]]]
+    send: _Direction
+    recv: _Direction
 
 
 @dataclass(frozen=True)
@@ -45,6 +71,8 @@ class HaloPlan:
     index_device: torch.device | None = None
     # The process group of a bound plan's transport (None: the default group).
     group: Any = dataclass_field(default=None, repr=False, compare=False)
+    # The bound transport's same-node peer memory (``HaloTransport(same_node=True)``), or None.
+    node: Any = dataclass_field(default=None, repr=False, compare=False)
     returned_rows: torch.Tensor = dataclass_field(init=False, repr=False, compare=False)
     buffers: dict[object, tuple[dict[int, torch.Tensor], dict[int, torch.Tensor]]] = (
         dataclass_field(default_factory=dict, init=False, repr=False, compare=False)
@@ -240,12 +268,42 @@ def build_local_halo_plans(
     return plans
 
 
+@dataclass(frozen=True)
+class _NodeMemory:
+    """The ranks on this rank's host and their process group, for messages through symmetric memory."""
+
+    group: Any
+    # global rank -> rank in ``group``
+    ranks: dict[int, int]
+
+
+def _node_memory(group) -> _NodeMemory:
+    """Group the world's ranks by host name (collective: every rank of ``group`` calls it once, in the same order)."""
+    world = dist.get_world_size(group)
+    hosts: list[Any] = [None] * world
+    dist.all_gather_object(hosts, socket.gethostname(), group=group)
+    mine = None
+    for host in sorted(set(hosts), key=hosts.index):
+        members = [r for r in range(world) if hosts[r] == host]
+        node_group = dist.new_group(members)  # collective: every rank creates every node's group
+        if host == hosts[dist.get_rank(group)]:
+            mine = _NodeMemory(node_group, {r: i for i, r in enumerate(members)})
+    return mine
+
+
 class HaloTransport:
     """One collectively initialized transport, reused by all numerical phases."""
 
-    def __init__(self, device: torch.device | str = "cpu", *, group=None) -> None:
+    def __init__(self, device: torch.device | str = "cpu", *, group=None, same_node: bool | None = None) -> None:
         """``group``: the full world in rank order that carries the transfers (default: the default group), e.g.
-        the Gloo setup group for a CPU transport of setup beside an NCCL or XCCL run."""
+        the Gloo setup group for a CPU transport of setup beside an NCCL or XCCL run.
+
+        ``same_node``: messages between ranks on one host go through symmetric memory (``torch.distributed.
+        _symmetric_memory``): each rank copies its message into the peer's receive buffer on the device and the
+        host's ranks meet at a device-side barrier, so the host does not wait for the device as in an XCCL call
+        (whose fixed cost also grows with the number of peers). Ranks on other hosts keep the process
+        group. The values are copies, as before. Default: on when ``MPAS_HALO_PEER_MEMORY=1`` and the backend is
+        XCCL; it needs a device with symmetric memory."""
         if not dist.is_initialized():
             raise RuntimeError("initialize the process group before halo transport")
         self.device = torch.device(device)
@@ -267,6 +325,9 @@ class HaloTransport:
         dist.all_reduce(ready, group=group)
         if int(ready) != self.world_size:
             raise RuntimeError("halo transport collective initialization failed")
+        if same_node is None:
+            same_node = backend == "xccl" and os.environ.get("MPAS_HALO_PEER_MEMORY") == "1"
+        self.node = _node_memory(group) if same_node else None
 
     def bind_plan(self, plan: HaloPlan) -> HaloPlan:
         """Copy immutable topology once, including the reverse returned-row union."""
@@ -288,6 +349,7 @@ class HaloTransport:
             },
             index_device=self.device,
             group=self.group,
+            node=self.node,
         )
         self._bound_plans[id(plan)] = (plan, bound)
         self._bound_plans[id(bound)] = (bound, bound)
@@ -369,6 +431,7 @@ def _transfer(
     if schedule is None:
         schedule = _build_schedule(plans, tails, transpose=transpose)
         plan.schedules[transpose, tails] = schedule
+    send, recv = schedule.send, schedule.recv
     stream = (
         devices.current_stream(fields[0].device).stream_id
         if devices.is_accelerator(fields[0].device)
@@ -382,62 +445,97 @@ def _transfer(
     transformed = any(
         torch_compat.is_functorch_wrapped(f) for f in fields
     )
+    recording = devices.capturing(fields[0].device)
     buffers = None if transformed else plan.buffers.get(key)
     if buffers is None:
+        # Buffers allocated while a device graph records belong to that graph's
+        # pool; caching them would keep the pool alive after its release.
+        node = plans[0].node if not transformed else None
+        peers_here = None if node is None else _peers_here(plan, node, send, recv, fields[0], key[:2], recording)
         buffers = (
-            {
-                peer: fields[0].new_empty(size)
-                for peer, (size, _) in schedule.send.items()
-            },
-            {
-                peer: fields[0].new_empty(size)
-                for peer, (size, _) in schedule.recv.items()
-            },
+            fields[0].new_empty(send.elements),
+            fields[0].new_empty(recv.elements),
+            None if send.order is None else fields[0].new_empty(send.elements),
+            None if recv.order is None else fields[0].new_empty(recv.elements),
+            peers_here,
         )
         # Function transforms cannot mutate a tensor captured from an earlier
         # invocation. They use fresh packing storage, with identical wire values.
-        # Buffers allocated while a CUDA graph records belong to that graph's
-        # pool; caching them would keep the pool alive after its release.
-        recording = devices.capturing(fields[0].device)
         if not transformed and not recording:
             plan.buffers[key] = buffers
-    sends, receives = buffers
-    operations = []
+    outgoing, incoming, outgoing_stage, incoming_stage, peers_here = buffers
+
+    def select(source, ids, destination, shape):
+        if inplace:
+            # Inference-owned scratch can receive the gather directly.
+            # AD and function transforms keep their functional gather.
+            torch.index_select(source, 0, ids, out=destination.view(shape))
+        else:
+            destination.copy_(source.index_select(0, ids).reshape(-1))
+
+    # One gather per field for all peers, then one permutation into messages.
+    stage = outgoing if send.order is None else outgoing_stage
+    for position, (ids, offset, size) in enumerate(send.fields):
+        if size:
+            select(fields[position], ids, stage[offset : offset + size],
+                   (ids.numel(),) + tails[position])
+    if send.order is not None:
+        select(outgoing_stage, send.order, outgoing, (send.elements,))
+    messages = []  # (send, buffer, peer)
     for peer in schedule.peers:
-        if peer in sends:
-            for position, ids, offset, size in schedule.send[peer][1]:
-                field = fields[position]
-                destination = sends[peer][offset : offset + size]
-                if inplace:
-                    # Inference-owned scratch can receive the gather directly.
-                    # AD and function transforms keep their functional gather.
-                    torch.index_select(
-                        field,
-                        0,
-                        ids,
-                        out=destination.view((ids.numel(),) + tails[position]),
-                    )
-                else:
-                    destination.copy_(field.index_select(0, ids).reshape(-1))
-            operations.append(dist.P2POp(dist.isend, sends[peer], peer, plans[0].group))
-        if peer in receives:
-            operations.append(dist.P2POp(dist.irecv, receives[peer], peer, plans[0].group))
-    if operations:
-        requests = dist.batch_isend_irecv(operations)
-        for request in requests:
-            request.wait()
+        if peers_here is not None and peer in peers_here.ranks:
+            continue  # through symmetric memory, below
+        if peer in send.slices:
+            start, size = send.slices[peer]
+            messages.append((True, outgoing[start : start + size], peer))
+        if peer in recv.slices:
+            start, size = recv.slices[peer]
+            messages.append((False, incoming[start : start + size], peer))
+    if messages:
+        group = plans[0].group
+
+        def send_receive() -> None:
+            requests = dist.batch_isend_irecv([dist.P2POp(dist.isend if sends else dist.irecv, buffer, peer, group)
+                                               for sends, buffer, peer in messages])
+            for request in requests:
+                request.wait()
+
+        # A segmented recording (XPU, whose captured process-group transfers do not replay) ends its graph here:
+        # each replay runs the transfer eagerly on these buffers between the graphs before and after it.
+        if not recording or not _graph_cut(send_receive):
+            send_receive()
+    if peers_here is not None:
+        # Every peer has read its receive buffer's previous contents (its unpack precedes this barrier on its
+        # stream); then each message is written into its peer's buffer, and the second barrier orders all writes
+        # into this rank's buffer before its unpack. Both barriers run on the device.
+        peers_here.memory.barrier(channel=0)
+        for destination, start, size in peers_here.writes:
+            destination.copy_(outgoing[start : start + size])
+        peers_here.memory.barrier(channel=1)
+        # The process group received into ordinary memory; the same-node messages join them here. (With its
+        # receives in the symmetric allocation, an XCCL exchange holds the host longer.)
+        torch.where(peers_here.mask, peers_here.landing, incoming, out=incoming)
     result = fields if inplace else tuple(field.clone() for field in fields)
-    if transpose:
-        # Incoming forward values overwrite previous halo values. Their VJP
-        # has no identity contribution to the overwritten local input.
-        for field, field_plan in zip(result, plans, strict=True):
-            for indices in field_plan.recv.values():
-                field.index_fill_(0, indices, 0)
-            field.index_fill_(0, field_plan.returned_rows, 0)
+    if not transpose:
+        # Each halo row has one owner, so all peers' rows of a field are written
+        # by one copy.
+        if recv.inverse is not None:
+            select(incoming, recv.inverse, incoming_stage, (recv.elements,))
+        stage = incoming if recv.order is None else incoming_stage
+        for field, (ids, offset, size), tail in zip(result, recv.fields, tails, strict=True):
+            if size:
+                field.index_copy_(0, ids, stage[offset : offset + size].view((ids.numel(),) + tail))
+        return result
+    # Incoming forward values overwrite previous halo values. Their VJP
+    # has no identity contribution to the overwritten local input.
+    for field, field_plan in zip(result, plans, strict=True):
+        for indices in field_plan.recv.values():
+            field.index_fill_(0, indices, 0)
+        field.index_fill_(0, field_plan.returned_rows, 0)
     # Include the owner's direct contribution in global rank order, not always
     # first. The returned rows are unique within a peer, including in backward.
-    peers = set(receives)
-    if transpose and any(p.send for p in plans):
+    peers = set(recv.slices)
+    if any(p.send for p in plans):
         peers.add(plan.rank)
     for peer in sorted(peers):
         if peer == plan.rank:
@@ -452,20 +550,71 @@ def _transfer(
                     + original.index_select(0, returned_rows),
                 )
             continue
-        for position, incoming_rows, offset, size in schedule.recv[peer][1]:
+        start = recv.slices[peer][0]
+        for position, incoming_rows, offset, size in recv.messages[peer][1]:
             field = result[position]
-            values = receives[peer][offset : offset + size].reshape(
+            values = incoming[start + offset : start + offset + size].reshape(
                 (incoming_rows.numel(),) + tails[position]
             )
-            if transpose:
-                # A peer requests unique rows; peer contributions are added in
-                # rank order. No atomics or averaging are needed here.
-                field.index_copy_(
-                    0, incoming_rows, field.index_select(0, incoming_rows) + values
-                )
-            else:
-                field.index_copy_(0, incoming_rows, values)
+            # A peer requests unique rows; peer contributions are added in
+            # rank order. No atomics or averaging are needed here.
+            field.index_copy_(
+                0, incoming_rows, field.index_select(0, incoming_rows) + values
+            )
     return result
+
+
+@dataclass(frozen=True)
+class _PeersHere:
+    """One field signature's symmetric receive buffer: its handle, the on-node peers, and this rank's writes."""
+
+    memory: Any
+    ranks: frozenset[int]
+    # this rank's receive layout in the symmetric allocation, and where the same-node messages lie in it
+    landing: torch.Tensor
+    mask: torch.Tensor
+    # (view of the peer's receive buffer at this rank's message, start, elements in the outgoing buffer)
+    writes: tuple[tuple[torch.Tensor, int, int], ...]
+
+
+def _peers_here(plan, node: _NodeMemory, send: _Direction, recv: _Direction, like: torch.Tensor, signature,
+                recording: bool) -> _PeersHere:
+    """The field signature's same-node buffers, set up once by an ordinary exchange and reused on every stream.
+
+    A graph capture reuses them too: their setup is collective over the host's ranks, which a capture must not
+    record, and the capture stream misses the stream-keyed packing buffers of the ordinary step. The two device
+    barriers of each exchange order its use of the receive buffer after the previous exchange's, replayed or not."""
+    peers = plan.buffers.get(("peers", signature))
+    if peers is None:
+        if recording:
+            raise RuntimeError("same-node halo memory is set up by an ordinary exchange, never while a graph records")
+        peers = plan.buffers[("peers", signature)] = _node_buffers(node, plan.rank, send, recv, like)
+    return peers
+
+
+def _node_buffers(node: _NodeMemory, rank: int, send: _Direction, recv: _Direction, like: torch.Tensor):
+    """This signature's same-node receive buffer in symmetric memory, the views of the peers' buffers this rank
+    writes into, and the mask of the same-node messages (collective over the host's ranks: each calls it at the
+    same exchange)."""
+    from torch.distributed import _symmetric_memory as symm_mem
+
+    # Every buffer of the group has one size; each rank's own messages lie at its slices' starts.
+    size = torch.tensor([recv.elements], dtype=torch.int64, device=like.device)
+    dist.all_reduce(size, op=dist.ReduceOp.MAX, group=node.group)
+    incoming = symm_mem.empty(max(int(size), 1), dtype=like.dtype, device=like.device)
+    memory = symm_mem.rendezvous(incoming, group=node.group)
+    starts: list[Any] = [None] * len(node.ranks)
+    dist.all_gather_object(starts, {peer: start for peer, (start, _) in recv.slices.items()}, group=node.group)
+    writes = []
+    for peer, (start, elements) in send.slices.items():
+        if peer in node.ranks:
+            remote = starts[node.ranks[peer]][rank]
+            writes.append((memory.get_buffer(node.ranks[peer], (elements,), like.dtype, remote), start, elements))
+    mask = torch.zeros(recv.elements, dtype=torch.bool, device=like.device)
+    for peer, (start, elements) in recv.slices.items():
+        if peer in node.ranks:
+            mask[start : start + elements] = True
+    return _PeersHere(memory, frozenset(node.ranks), incoming[: recv.elements], mask, tuple(writes))
 
 
 def _build_schedule(
@@ -475,24 +624,50 @@ def _build_schedule(
     transpose: bool,
 ) -> _TransferSchedule:
     """Field-ordered message layout; rebuilt only for a new field signature."""
+    widths = tuple(prod(tail) for tail in tails)
 
-    def layout(
-        tables: tuple[dict[int, torch.Tensor], ...],
-    ) -> dict[int, tuple[int, tuple[tuple[int, torch.Tensor, int, int], ...]]]:
+    def layout(tables: tuple[dict[int, torch.Tensor], ...]) -> _Direction:
         items: dict[int, list[tuple[int, torch.Tensor, int, int]]] = {}
         sizes: dict[int, int] = {}
-        for position, (table, tail) in enumerate(zip(tables, tails, strict=True)):
-            width = prod(tail)
+        for position, (table, width) in enumerate(zip(tables, widths, strict=True)):
             for peer, rows in table.items():
                 size = rows.numel() * width
                 offset = sizes.get(peer, 0)
                 items.setdefault(peer, []).append((position, rows, offset, size))
                 sizes[peer] = offset + size
-        return {peer: (sizes[peer], tuple(items[peer])) for peer in items}
+        peers = sorted(items)
+        slices, start = {}, 0
+        for peer in peers:
+            slices[peer] = (start, sizes[peer])
+            start += sizes[peer]
+        # Field-major staging: each field's rows for all peers in rank order.
+        merged, stage_starts, offset = [], {}, 0
+        for position, (table, width) in enumerate(zip(tables, widths, strict=True)):
+            ranked = [peer for peer in peers if peer in table]
+            rows = [table[peer] for peer in ranked]
+            size = sum(r.numel() for r in rows) * width
+            for peer in ranked:
+                stage_starts[peer, position] = offset
+                offset += table[peer].numel() * width
+            merged.append((torch.cat(rows) if rows else None, offset - size, size))
+        nonempty = sum(1 for _, _, size in merged if size)
+        order = inverse = None
+        if nonempty > 1 and len(peers) > 1:
+            device = next(rows for rows, _, size in merged if size).device
+            order = torch.cat([
+                torch.arange(stage_starts[peer, position],
+                             stage_starts[peer, position] + size, device=device)
+                for peer in peers
+                for position, _, _, size in items[peer]
+            ])
+            inverse = torch.empty_like(order)
+            inverse[order] = torch.arange(order.numel(), device=device)
+        return _Direction({peer: (sizes[peer], tuple(items[peer])) for peer in peers},
+                          slices, start, tuple(merged), order, inverse)
 
     send = layout(tuple(p.recv if transpose else p.send for p in plans))
     recv = layout(tuple(p.send if transpose else p.recv for p in plans))
-    return _TransferSchedule(tuple(sorted(set(send) | set(recv))), send, recv)
+    return _TransferSchedule(tuple(sorted(set(send.slices) | set(recv.slices))), send, recv)
 
 
 class _HaloExchange(torch.autograd.Function):

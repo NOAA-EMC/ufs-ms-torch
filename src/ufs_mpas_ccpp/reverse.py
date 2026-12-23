@@ -9,8 +9,8 @@ from dataclasses import dataclass, fields, replace
 from enum import Enum
 
 import torch
-from mpas_pytorch import _torch_compat as torch_compat
 from mpas_pytorch.constants import UFS_CONSTANTS, ConstantsProfile
+from mpas_pytorch.precision import DeviceChecks
 from ufs_physics_common.compile_policy import stored
 from ufs_physics_common.thermo import moist_heat_capacity
 
@@ -189,13 +189,13 @@ def commit_thermodynamics(
     dry_mass, entry_mass = _commit_layer_masses(
         rho, mesh.rdzw, area_cell[:n], statein.prsi[:n], constants.G
     )
-    torch_compat.assert_async(
-        (
-            torch.isfinite(dry_mass)
-            & (dry_mass > 0.0)
-            & torch.isfinite(entry_mass)
-            & (entry_mass > 0.0)
-        ).all(),
+    # One device assertion for the commit's checks (DeviceChecks): one reduction per shape.
+    checks = DeviceChecks("invalid native commit")
+    checks.require(
+        torch.isfinite(dry_mass)
+        & (dry_mass > 0.0)
+        & torch.isfinite(entry_mass)
+        & (entry_mass > 0.0),
         "invalid native/CCPP commit layer masses",
     )
     scale = entry_mass / dry_mass
@@ -211,26 +211,24 @@ def commit_thermodynamics(
         # Eight products/divisions connect the pressure producer and mass ratio.
         unrounded_tolerance = (8 * u / (1 - 8 * u)) * expected_scale
         scale_tolerance = unrounded_tolerance + expected_scale * pressure_roundoff / producer_dp
-    torch_compat.assert_async(
-        (torch.abs(scale - expected_scale) <= scale_tolerance).all(),
+    checks.require(
+        torch.abs(scale - expected_scale) <= scale_tolerance,
         "CCPP pressure mass disagrees with native dry-plus-vapor mass",
     )
     vapor_out = stateout.gq0[:n, :, tracers.ccpp_qv_index]
-    torch_compat.assert_async(
-        (torch.isfinite(vapor_out) & (vapor_out < 1.0)).all(),
+    checks.require(
+        torch.isfinite(vapor_out) & (vapor_out < 1.0),
         "invalid provisional CCPP vapor",
     )
     temperature = stateout.gt0[:n]
-    torch_compat.assert_async(
-        (
-            torch.isfinite(temperature) & (temperature > 0.0) & (temperature <= 2000.0)
-        ).all(),
+    checks.require(
+        torch.isfinite(temperature) & (temperature > 0.0) & (temperature <= 2000.0),
         "invalid CCPP temperature",
     )
     for name in ("gu0", "gv0"):
         value = getattr(stateout, name)[:n]
-        torch_compat.assert_async(
-            (torch.isfinite(value) & (torch.abs(value) <= 10000.0)).all(),
+        checks.require(
+            torch.isfinite(value) & (torch.abs(value) <= 10000.0),
             "invalid CCPP wind",
         )
 
@@ -260,14 +258,12 @@ def commit_thermodynamics(
             ccpp_increment.append(torch.zeros_like(old))
             continue
         value = converted[:, :, index]
-        torch_compat.assert_async(
-            (
-                torch.isfinite(value)
-                & (torch.abs(value) <= 1.0e30)
-                & (value >= roundoff_floor(binding.negative_floor, value, source=(
-                    old if update_source is None
-                    else torch.maximum(old.abs(), update_source[:n, :, index].abs()))))
-            ).all(),
+        checks.require(
+            torch.isfinite(value)
+            & (torch.abs(value) <= 1.0e30)
+            & (value >= roundoff_floor(binding.negative_floor, value, source=(
+                old if update_source is None
+                else torch.maximum(old.abs(), update_source[:n, :, index].abs())))),
             "invalid converted CCPP tracer",
         )
         if ledgers:
@@ -311,11 +307,11 @@ def commit_thermodynamics(
     temperature = physics_temperature_to_native(
         statein.tgrs[:n], temperature, vapor_dry, scale,
         liquid_dry=liquid_dry, ice_dry=ice_dry, constants=constants)
-    torch_compat.assert_async((torch.isfinite(temperature) & (temperature > 0.0)
-                         & (temperature <= 2000.0)).all(), "invalid native heating temperature")
+    checks.require(torch.isfinite(temperature) & (temperature > 0.0) & (temperature <= 2000.0),
+                   "invalid native heating temperature")
     pressure = rho * mesh.zz[:n] * constants.RD * temperature * moist_factor
-    torch_compat.assert_async(
-        (torch.isfinite(pressure) & (pressure > 0.0)).all(),
+    checks.require(
+        torch.isfinite(pressure) & (pressure > 0.0),
         "invalid reconstructed pressure",
     )
     # Stored once (compiled): the halo-row cats are pointwise on CUDA, and Inductor evaluated the FP64 power again
@@ -326,19 +322,16 @@ def commit_thermodynamics(
     rp = rho * theta_m - rtheta_base[:n]
     pp = pressure - native.pressure_base[:n]
     residual = torch.abs(theta * exner - temperature)
-    torch_compat.assert_async(
-        (
-            residual
-            <= 128.0
-            * torch.finfo(temperature.dtype).eps
-            * torch.clamp_min(torch.abs(temperature), 1.0)
-        ).all(),
+    checks.require(
+        residual
+        <= 128.0
+        * torch.finfo(temperature.dtype).eps
+        * torch.clamp_min(torch.abs(temperature), 1.0),
         "post-commit temperature inconsistency",
     )
     for value in (exner, theta, theta_m, pp, rp):
-        torch_compat.assert_async(
-            torch.isfinite(value).all(), "nonfinite committed thermodynamics"
-        )
+        checks.require(torch.isfinite(value), "nonfinite committed thermodynamics")
+    checks.finish()
 
     def owned(value: torch.Tensor, old: torch.Tensor) -> torch.Tensor:
         # Unowned rows (halo) keep their previous values; a fully owned domain needs no copy.

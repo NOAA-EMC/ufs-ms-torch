@@ -76,6 +76,7 @@ from mpas_pytorch.dynamics.vector_reconstruction import (
 from mpas_pytorch.exceptions import MpasConfigError, MpasDeviceError
 from mpas_pytorch.initialization import initialize_from_state
 from mpas_pytorch.precision import (
+    all_true,
     assert_async,
     floating_dtype,
     require_uniform_precision,
@@ -139,8 +140,8 @@ def _validate_public_inputs(
 
 
 def _finite_flags_numeric(*fields: torch.Tensor) -> torch.Tensor:
-    """True when every element of every field is finite (one region)."""
-    return torch.stack([torch.isfinite(field).all() for field in fields]).all()
+    """True when every element of every field is finite (one region; one reduction per field shape, ``all_true``)."""
+    return all_true(torch.isfinite(field) for field in fields)
 
 
 def _compiled_finite_check(
@@ -181,9 +182,10 @@ def _require_finite_model_fields(
     """Reject nonfinite model fields, on device (no host read).
 
     Fields whose version stamp shows them unchanged since a passing check are
-    skipped. With ``config`` compiling the dycore, the remaining fields are
-    checked by one compiled reduction and one assertion; if it fails, the
-    per-field checks below name the field (as without compilation).
+    skipped. With ``config`` compiling the dycore, any change sends every
+    selected field through one compiled reduction and one assertion, so a call
+    site asks for one compiled signature whatever its run rewrote; if it fails, the per-field
+    checks below name the field (as without compilation).
     """
     fields = (
         fields
@@ -215,18 +217,23 @@ def _require_finite_model_fields(
         if isinstance(value, torch.Tensor)
         and not (stamps and _finite_stamp_matches(value))
     }
-    fused = _compiled_finite_check(config, list(pending.values()))
+    if not pending:
+        return
+    checked = {
+        name: value for name, value in selected.items() if isinstance(value, torch.Tensor)
+    }
+    fused = _compiled_finite_check(config, list(checked.values()))
     if fused is not None:
-        message = f"{context}: {', '.join(pending)} contain nonfinite values"
+        message = f"{context}: {', '.join(checked)} contain nonfinite values"
         try:
-            assert_async(fused(*pending.values()), message)
+            assert_async(fused(*checked.values()), message)
         except RuntimeError as error:
             if str(error) != message:
                 raise
             # Failed (CPU raises here): the per-field checks name the field.
         else:
             if stamps:
-                for value in pending.values():
+                for value in checked.values():
                     _record_finite_stamp(value)
             return
     for name, value in selected.items():

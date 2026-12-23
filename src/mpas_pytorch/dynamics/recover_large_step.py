@@ -42,6 +42,7 @@ from mpas_pytorch.dynamics.stencil_ops import (
     _stored_when_compiled,
     _tensor_version_cache_key,
     gather_rows,
+    static_index,
 )
 from mpas_pytorch.utils.checks import require_consistent_device
 
@@ -61,10 +62,6 @@ def _large_step_recovery_slot_all_true(
     if metadata is None:
         return tuple(False for _ in range(mask.shape[1]))
     return metadata
-
-
-def _large_step_recovery_long_index(index: torch.Tensor) -> torch.Tensor:
-    return index if index.dtype == torch.int64 else index.to(dtype=torch.int64)
 
 
 def _large_step_recovery_tensor_has_forward_ad(tensor: object) -> bool:
@@ -219,19 +216,23 @@ def _build_large_step_recovery_connectivity_payload(
         & (cell2_1based > 0)
         & (cell2_1based <= nCells)
     )
-    c1 = _large_step_recovery_long_index(
-        torch.where(edge_valid, cell1_1based - 1, torch.zeros_like(cell1_1based))
+    c1 = static_index(
+        torch.where(edge_valid, cell1_1based - 1, torch.zeros_like(cell1_1based)),
+        nCells,
     )
-    c2 = _large_step_recovery_long_index(
-        torch.where(edge_valid, cell2_1based - 1, torch.zeros_like(cell2_1based))
+    c2 = static_index(
+        torch.where(edge_valid, cell2_1based - 1, torch.zeros_like(cell2_1based)),
+        nCells,
     )
     c1_in_cell_patch = (c1 >= cell_start) & (c1 < cell_end)
     c2_in_cell_patch = (c2 >= cell_start) & (c2 < cell_end)
-    c1_local = _large_step_recovery_long_index(
-        (c1 - cell_start).clamp(min=0, max=max(cell_end - cell_start - 1, 0))
+    c1_local = static_index(
+        (c1 - cell_start).clamp(min=0, max=max(cell_end - cell_start - 1, 0)),
+        nCells,
     )
-    c2_local = _large_step_recovery_long_index(
-        (c2 - cell_start).clamp(min=0, max=max(cell_end - cell_start - 1, 0))
+    c2_local = static_index(
+        (c2 - cell_start).clamp(min=0, max=max(cell_end - cell_start - 1, 0)),
+        nCells,
     )
 
     active_mask = bdyMaskCell[cell_slice] <= nRelaxZone
@@ -242,12 +243,14 @@ def _build_large_step_recovery_connectivity_payload(
     slot_valid = edge_slots[None, :] < nEdgesOnCell[cell_slice][:, None]
     edge_valid_2d = (cell_edges0 >= 0) & (cell_edges0 < nEdges)
     valid = slot_valid & edge_valid_2d & active_mask[:, None]
-    safe_edge = _large_step_recovery_long_index(
-        cell_edges0.clamp(min=0, max=max(nEdges - 1, 0))
+    safe_edge = static_index(
+        cell_edges0.clamp(min=0, max=max(nEdges - 1, 0)),
+        nEdges,
     )
     edge_in_edge_patch = (safe_edge >= edge_start) & (safe_edge < edge_end)
-    safe_edge_local = _large_step_recovery_long_index(
-        (safe_edge - edge_start).clamp(min=0, max=max(edge_end - edge_start - 1, 0))
+    safe_edge_local = static_index(
+        (safe_edge - edge_start).clamp(min=0, max=max(edge_end - edge_start - 1, 0)),
+        nEdges,
     )
     edge_valid_all = _large_step_recovery_static_all_true(
         edge_valid, allow_cuda_sync=True

@@ -40,7 +40,7 @@ def regional_compile():
     global _regional
     previous, _regional = _regional, True
     try:
-        with compile_categories({"recurrence_chunks", "trigger"}, recurrence_chunk_size=8):
+        with compile_categories({"recurrence_chunks", "trigger"}, recurrence_chunk_size=32):
             yield
     finally:
         _regional = previous
@@ -94,8 +94,8 @@ def restore_compile_categories(previous: Iterable[str] | str | tuple[frozenset[s
 @contextmanager
 def compile_categories(categories: Iterable[str] | str | None, *, recurrence_chunk_size: int | None = None):
     global _recurrence_chunk_size
-    if recurrence_chunk_size is not None and (type(recurrence_chunk_size) is not int or recurrence_chunk_size not in (4, 8)):
-        raise ValueError("shallow recurrence_chunk_size must be 4 or 8")
+    if recurrence_chunk_size is not None and (type(recurrence_chunk_size) is not int or recurrence_chunk_size not in (4, 8, 16, 32)):
+        raise ValueError("shallow recurrence_chunk_size must be 4, 8, 16 or 32")
     previous = set_compile_categories(categories)
     previous_chunk_size = _recurrence_chunk_size
     if recurrence_chunk_size is not None:

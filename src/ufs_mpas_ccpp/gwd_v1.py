@@ -199,6 +199,12 @@ def prepare_ugwpv1(ugwp_namelist: Mapping[str, Any], *, ak: tuple, bk: tuple, le
     return setup
 
 
+def setup_levels(setup: Mapping[str, Any]) -> int:
+    """The layer count of ``setup`` (its profiles hold levs+1 values per row)."""
+    kvg = setup["kvg"]
+    return (kvg.shape[-1] if isinstance(kvg, torch.Tensor) else len(kvg)) - 1
+
+
 def wave_loop_start(setup: Mapping[str, Any]) -> int:
     """The wave loop's reference start (``kstart``): below the first layer whose reference top interface
     lies above psrc / KSTART_PRESSURE_RATIO (ngw_solv2 launches below the first layer under psrc), at
@@ -210,6 +216,8 @@ def wave_loop_start(setup: Mapping[str, Any]) -> int:
     the edge" reads "kvg(k) >= kvg at the edge". A tie of rounded values (never seen) only lowers the
     start; a start that is too high or too low costs time, not bits (the overflow rerun).
     """
+    if "kstart" in setup:  # ``per_column_setup``
+        return setup["kstart"]
     kvg = setup["kvg"]
     levs = len(kvg) - 1
     edge = _reference_kvg(setup["psrc"] / KSTART_PRESSURE_RATIO)
@@ -219,6 +227,18 @@ def wave_loop_start(setup: Mapping[str, Any]) -> int:
             kfirst = k
             break
     return min(max(kfirst - 1, 3), levs - 2)
+
+
+def per_column_setup(setup: Mapping[str, Any]) -> dict[str, Any]:
+    """``setup`` with its reference profiles ``kvg`` and ``kion`` as ``[1, levs+1]`` rows that every column reads.
+
+    The profiles derive from the reference pressures, which depend on the initial condition
+    (``initialize_reference_geometry``). As tensors they are inputs of a compiled region, not constants it guards,
+    so a forecast from another initial condition compiles nothing new. ``kstart`` is the wave loop start, fixed
+    here because the profiles are no longer host values."""
+    rows = {name: torch.as_tensor(setup[name], dtype=torch.float64).reshape(-1, setup_levels(setup) + 1)[:1].clone()
+            for name in ("kvg", "kion")}
+    return {**setup, **rows, "kstart": wave_loop_start(setup)}
 
 
 def tau_amf_interp(xlat_d: torch.Tensor, forecast_day: torch.Tensor, setup: Mapping[str, Any]) -> torch.Tensor:
@@ -286,12 +306,24 @@ def _clip(value: torch.Tensor, limit: float) -> torch.Tensor:
 
 
 def _aligned_rows(rows: torch.Tensor) -> torch.Tensor:
-    """``rows`` ([n, ncol]) stored in a buffer whose rows start on 16-byte boundaries (ncol padded to a multiple of
-    4; the padding is never read). The wave loop passes single rows to its level region; Inductor copies a row
-    that starts off a 16-byte boundary (an FP32 array whose ncol is not a multiple of 4) at that region's entry.
-    Values are copies. The padding runs on every device, so CPU and GPU run one form."""
-    ncol = rows.shape[1]
-    return torch.nn.functional.pad(rows, (0, -ncol % 4))[:, :ncol]
+    """``rows`` ([n, ncol]) copied into a new row-major buffer [n, ncol padded to a multiple of 4], whose rows start
+    on 16-byte boundaries; the caller reads ``[:, :ncol]`` (the padding is never read). The wave loop passes single
+    rows to its level region, and a row must be contiguous and aligned there, or the region's entry copies it.
+    The buffer is a region output of its own, not a view: returned as ``pad(...)[:, :ncol]``, a transposed input
+    came back as the transposed view itself when ncol is a multiple of 4 (a zero pad is a layout-preserving
+    clone), so each level row was a strided column that compile_policy._canonical_layout copied, and CUDA Inductor
+    returned the view without its padding otherwise (rows off 16-byte boundaries). Values are copies. CPU and GPU run
+    one form."""
+    return torch.nn.functional.pad(rows, (0, -rows.shape[1] % 4)).contiguous()
+
+
+def _aligned_scalars(values: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    """The elements of the vector ``values`` as 0-d tensors that start on 16-byte boundaries (column 0 of
+    ``_aligned_rows`` of one column). The wave loop passes one level index and one ion-drag coefficient per level to
+    its level region; as elements of one vector they lie 8 (int64) or 4 (FP32) bytes apart, and on a GPU Inductor
+    copies each misaligned one at the region's entry when it compiled the region with an aligned one. Values are
+    copies."""
+    return _aligned_rows(values[:, None])[:, 0].unbind(0)
 
 
 def _wave_level(flux, vueff, ksrc, level, umfp, bn2_next, vzmet, fden_next,
@@ -393,7 +425,7 @@ def _eddy_diffusion(uold, vold, told, bdif, bt_dif, adif, cdif, dtdif, inner, ns
 
 
 def _ngw_prepare(fields: Mapping[str, torch.Tensor], tau_ngw: torch.Tensor, *, dtp: torch.Tensor,
-              setup: Mapping[str, Any], nstab_cap: int = NSTAB_MAX, kstart: int = 3) -> dict[str, torch.Tensor]:
+              setup: Mapping[str, Any], nstab_cap: int = NSTAB_MAX) -> dict[str, torch.Tensor]:
     """cires_ugwpv1_ngw_solv2 over a column batch; returns pdudt, pdvdt, pdtdt, dked, zngw.
 
     Arrays carry the source's one-based level numbers: column j of an interface array is
@@ -408,9 +440,8 @@ def _ngw_prepare(fields: Mapping[str, torch.Tensor], tau_ngw: torch.Tensor, *, d
     ncol, levs = atm.shape
     dev, dt = atm.device, atm.dtype
     s = setup
-    if type(nstab_cap) is not int or not 1 <= nstab_cap <= NSTAB_MAX or type(kstart) is not int \
-            or not 3 <= kstart <= levs - 2:
-        raise ValueError("UGWP v1 solver requires 1 <= nstab_cap <= 16 and 3 <= kstart <= levs-2")
+    if type(nstab_cap) is not int or not 1 <= nstab_cap <= NSTAB_MAX:
+        raise ValueError("UGWP v1 solver requires 1 <= nstab_cap <= 16")
     one = atm.new_full((), 1.0)
     pad = lambda x: torch.cat((x[:, :1], x), dim=1)  # noqa: E731  one-based layers 1..levs
     T, U, V, Q, PL, ZM = (pad(x) for x in (atm, aum, avm, aqm, prsl, zmet))
@@ -418,8 +449,9 @@ def _ngw_prepare(fields: Mapping[str, torch.Tensor], tau_ngw: torch.Tensor, *, d
     ZI = pad(zmeti)
     zci = static_tensor(s["zci"], dtype=dt, device=dev)
     cosang, sinang = s["cosang"], s["sinang"]
-    kvg = pad(static_tensor(s["kvg"], dtype=dt, device=dev)[None, :])  # interfaces 1..levs+1
-    kion = pad(static_tensor(s["kion"], dtype=dt, device=dev)[None, :])
+    # Interfaces 1..levs+1: one profile [1, levs+2], or each column's own [ncol, levs+2] (``per_column_setup``).
+    kvg, kion = (pad(s[n] if isinstance(s[n], torch.Tensor) else static_tensor(s[n], dtype=dt, device=dev)[None, :])
+                 for n in ("kvg", "kion"))
     # Rotational cut-off and the critical-level speed per column.
     tx1 = s["omega2"] * fields["sinlat"] * s["rv_kxw"]
     c2f2 = tx1 * tx1
@@ -525,29 +557,33 @@ def ngw_solv2(fields: Mapping[str, torch.Tensor], tau_ngw: torch.Tensor, *, dtp:
     ncol, levs = atm.shape
     dev, s = atm.device, setup
     nazd = s["nazd"]
+    # Checked here: the region does not read kstart, so it does not guard the start an initial condition gives.
+    if type(kstart) is not int or not 3 <= kstart <= levs - 2:
+        raise ValueError("UGWP v1 solver requires 3 <= kstart <= levs-2")
     prepare = compile_policy.compiled(_ngw_prepare) if _regional_compile else _ngw_prepare
     consumed = {name: fields[name] for name in ("t1", "u1", "v1", "q1", "prsl", "prsi", "zmet", "zmeti", "sinlat")}
     (U, V, T, Q, ZM, WRK3, BN2, AKT, DZI, DZM, RHOM, RHOI, ksrc, zngw, taub_src,
      vueff_rows, umfp_l, bn2_l, vzmet_l, wrk3_l, kion, zci, c2f2, ucrit_max, below_sponge, fpu_seed,
      flux1, rstar, rstar2, bvi, rhoi_src, BN) = prepare(
-        consumed, tau_ngw, dtp=dtp, setup=s, nstab_cap=nstab_cap, kstart=kstart)
+        consumed, tau_ngw, dtp=dtp, setup=s, nstab_cap=nstab_cap)
     launch_flux = compile_policy.compiled(_ngw_launch_flux) if _regional_compile else _ngw_launch_flux
     flux, fden_l = launch_flux(flux1, taub_src, rstar, rstar2, bvi, rhoi_src, RHOI, BN, zdci=s["zdci"], nazd=nazd)
     torch_compat.assert_async((ksrc <= levs - 2).all(), "UGWP v1 launch level within two layers of the top")
     torch_compat.assert_async(below_sponge, "UGWP v1 wave sponge above 106.5 km is not ported")
     if kstart > 3:
         note_overflow("gwd.ugwp_v1_kstart", (ksrc < kstart).any())
-    levels = torch.arange(1, levs + 1, device=dev).unbind(0)
+    levels = _aligned_scalars(torch.arange(1, levs + 1, device=dev))
     zdci = s["zdci"]
     zero_az = atm.new_zeros((ncol, nazd))
     # fpu(iaz, jk) for interfaces 1..levs+1 and dfdz(iaz, jk) for layers 1..levs.
-    fpu = [row[:, None].expand(ncol, nazd) for row in fpu_seed.unbind(0)]
+    fpu = [row[:, None].expand(ncol, nazd) for row in fpu_seed[:, :ncol].unbind(0)]
     dfdz = [zero_az] * (levs + 1)
     reflected = [zero_az] * (levs + 1)
-    vueff_k = list(vueff_rows.unbind(0))
-    umfp_k, bn2_k, vzmet_k, fden_k, wrk3_k = (
-        value.unbind(0) for value in (umfp_l, bn2_l, vzmet_l, fden_l, wrk3_l))
-    kion_k = kion[0].unbind(0)
+    # The aligned buffers are [levels, ncol padded]; each level reads its row's first ncol values.
+    vueff_k = list(vueff_rows[:, :ncol].unbind(0))
+    umfp_k = umfp_l.unbind(0)
+    bn2_k, vzmet_k, fden_k, wrk3_k = (value[:, :ncol].unbind(0) for value in (bn2_l, vzmet_l, fden_l, wrk3_l))
+    kion_k = _aligned_scalars(kion[0]) if kion.shape[0] == 1 else _aligned_rows(kion.t())[:, :ncol, None].unbind(0)
     level = compile_policy.compiled(_wave_level) if _regional_compile else _wave_level
     for jk in range(kstart, levs + 1):  # layers below ksrc are no-ops
         flux, fpu[jk + 1], dfdz[jk], vueff_k[jk + 1], reflected[jk] = level(

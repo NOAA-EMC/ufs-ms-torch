@@ -13,10 +13,13 @@ from collections.abc import Iterable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
+import math
 import weakref
 
 import torch
 from mpas_pytorch import _torch_compat as torch_compat
+from mpas_pytorch import devices
+from mpas_pytorch.region_compile import graph_node
 
 
 _STENCIL_SLOT_GATHER_BATCH = 4
@@ -112,6 +115,9 @@ def _compile_active() -> bool:
     return torch.compiler.is_compiling()
 
 
+_ZERO_ELEMENTS: dict[tuple[Any, ...], torch.Tensor] = {}
+
+
 def _read_only_zeros(
     shape: tuple[int, ...], *, dtype: torch.dtype, device: torch.device | str
 ) -> torch.Tensor:
@@ -119,8 +125,19 @@ def _read_only_zeros(
 
     One zero element expanded to ``shape`` (stride 0) reads the same +0.0 as a filled zero field
     without writing it on each call, and a write into it raises instead of filling the field.
+    Outside compiled code the element is made once per rank, dtype, device and inference mode and
+    shared: otherwise each call fills a new one. Not while a device graph
+    records (an element made then belongs to that graph's memory pool), and not for a one-element
+    shape, whose expanded view a write would not refuse.
     """
-    return torch.zeros((1,) * len(shape), dtype=dtype, device=device).expand(shape)
+    rank = len(shape)
+    if torch.compiler.is_compiling() or devices.capturing(device) or math.prod(shape) <= 1:
+        return torch.zeros((1,) * rank, dtype=dtype, device=device).expand(shape)
+    key = (rank, dtype, torch.device(device), torch.is_inference_mode_enabled())
+    zero = _ZERO_ELEMENTS.get(key)
+    if zero is None:
+        zero = _ZERO_ELEMENTS[key] = torch.zeros((1,) * rank, dtype=dtype, device=device)
+    return zero.expand(shape)
 
 
 def _stored_when_compiled(x: torch.Tensor) -> torch.Tensor:
@@ -524,14 +541,38 @@ def _clone_for_grad(base: torch.Tensor) -> torch.Tensor:
     return base.clone() if torch.is_grad_enabled() else base
 
 
-# Eager only (a traced region keeps the guard in its graph, index_proof.py): the checked int64 gather
+# Eager only (a traced region keeps the guard in its graph, index_proof.py): the checked gather
 # indices of each index tensor, by id of its storage owner (the base of a view) and then by view layout.
 # An entry holds the owner weakly, keeps the owner's current version (its views share it) and leaves
 # with the owner, so index tensors that a caller rebuilds every call do not accumulate.
 _GATHER_INDICES: dict[int, tuple[Any, int, dict[tuple[object, ...], torch.Tensor]]] = {}
 # Eager index_select rejects every row outside [0, rows) alike (IndexError on CPU, a device assert on
-# CUDA, zeros on MPS), so one rejected row serves every row count an index tensor gathers from.
+# CUDA, an error on MPS), so one rejected row stands for every row count an index tensor gathers from.
 _REJECTED_ROW = torch.iinfo(torch.int64).max
+# Traced gathers from a field of at most this many elements take int32 indices: every element offset then
+# fits 32 bits, and the generated kernels do their address arithmetic in 32 bits, which is
+# faster on GPUs that emulate 64-bit integer arithmetic.
+# Eager gathers keep int64 (no gain there, and no extra ops).
+_INT32_ELEMENTS = torch.iinfo(torch.int32).max
+
+
+def static_index(index: torch.Tensor, rows: int) -> torch.Tensor:
+    """A prepared table of row numbers below ``rows`` (or an upper bound of it), held as int32 if they fit.
+
+    ``gather_rows`` narrows an int64 table in every compiled kernel, per element; a table built as int32 skips that
+    work and takes half the memory. A value outside the int32 range must stay out of range, so it is clamped, not
+    wrapped, and the gather still rejects it."""
+    if index.dtype == torch.int32:
+        return index
+    if rows >= _INT32_ELEMENTS:
+        return index.to(dtype=torch.int64)
+    return index.clamp(min=-1, max=_INT32_ELEMENTS).to(dtype=torch.int32)
+
+
+def _gather_index_dtype(field: torch.Tensor) -> torch.dtype:
+    """int32 when every element offset of ``field`` fits, else int64 (also for a symbolic size)."""
+    numel = field.numel()
+    return torch.int32 if isinstance(numel, int) and numel <= _INT32_ELEMENTS else torch.int64
 
 
 def _gather_index_entry(row_idx: torch.Tensor) -> dict[tuple[object, ...], torch.Tensor] | None:
@@ -550,20 +591,28 @@ def _gather_index_entry(row_idx: torch.Tensor) -> dict[tuple[object, ...], torch
     return _GATHER_INDICES[id(owner)][2]
 
 
-def _checked_gather_index(row_idx: torch.Tensor, rows: int) -> torch.Tensor:
-    """``row_idx`` as int64 with negative entries mapped to a rejected row (``rows`` when traced)."""
+def _checked_gather_index(row_idx: torch.Tensor, rows: int, traced_dtype: torch.dtype) -> torch.Tensor:
+    """``row_idx`` as int64 (``traced_dtype`` when traced) with negative entries mapped to a rejected row
+    (``rows`` when traced)."""
     eager = not torch.compiler.is_compiling() and not torch_compat.is_fake(row_idx)
+    dtype = torch.int64 if eager else traced_dtype
     checked = _gather_index_entry(row_idx) if eager else None
     # An index made in an inference forecast is an inference tensor, which a later differentiable gather could not
     # save (index_select's backward keeps its index): each mode keeps its own cached index.
     view = (tuple(row_idx.shape), tuple(row_idx.stride()), int(row_idx.storage_offset()),
-            torch.is_inference_mode_enabled() if eager else False)
+            torch.is_inference_mode_enabled() if eager else False, dtype)
     if checked is not None and view in checked:
         return checked[view]
-    index = row_idx if row_idx.dtype == torch.int64 else row_idx.to(dtype=torch.int64)
+    index = row_idx if row_idx.dtype in (dtype, torch.int64) else row_idx.to(dtype=torch.int64)
     # Inductor wraps negative index_select indices, unlike eager PyTorch.
     # Map them to a rejected row so both paths retain checked indexing.
-    index = index.masked_fill(index < 0, _REJECTED_ROW if eager else rows)
+    rejected = index < 0
+    if index.dtype == torch.int64 and dtype == torch.int32:
+        # A value past int32 would wrap into range when narrowed: reject it too.
+        rejected = rejected | (index > _INT32_ELEMENTS)
+    index = index.masked_fill(rejected, _REJECTED_ROW if eager else rows)
+    if index.dtype != dtype:
+        index = index.to(dtype=dtype)
     if checked is not None:
         checked[view] = index
     return index
@@ -571,7 +620,7 @@ def _checked_gather_index(row_idx: torch.Tensor, rows: int) -> torch.Tensor:
 
 def _gather_rows_numeric(field: torch.Tensor, row_idx: torch.Tensor) -> torch.Tensor:
     """Gather dim-0 rows for arbitrary-shaped row indices via ``index_select``."""
-    row_idx = _checked_gather_index(row_idx, field.shape[0])
+    row_idx = _checked_gather_index(row_idx, field.shape[0], _gather_index_dtype(field))
     if row_idx.ndim == 1:
         return field.index_select(0, row_idx)
     flat_idx = row_idx.reshape(-1)
@@ -579,7 +628,7 @@ def _gather_rows_numeric(field: torch.Tensor, row_idx: torch.Tensor) -> torch.Te
     return gathered.reshape(*row_idx.shape, *field.shape[1:])
 
 
-@torch.compiler.allow_in_graph
+@graph_node
 def gather_rows(field: torch.Tensor, row_idx: torch.Tensor) -> torch.Tensor:
     """Gather checked dim-0 rows with the same ordered transpose in both modes."""
     return _gather_rows_numeric(field, row_idx)

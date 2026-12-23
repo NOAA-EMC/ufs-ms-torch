@@ -12,24 +12,29 @@ Fortran sources (ccpp-physics of GFS v17):
   and ``setaer`` -> ``aer_property_gocart`` -> ``aeropt``; ``RRTMGP/rrtmgp_aerosol_optics.F90``
   maps the aerosol SW bands to the RRTMGP band order.
 
-Host preparation (outside the numerics, like the RRTMGP coefficient tables) reads the files: the
-horizontal interpolation of each needed month to the model columns is done once, in the source
-order of operations (``aerinterpol`` forms ``tx1*(corner sum) + tx2*(corner sum)``, so the corner
-sums of each month are exact precomputations). Runtime work (time weights from the date, vertical
-interpolation to the layer pressure, optical properties) is torch tensor operations with masks;
-it is differentiable with respect to the layer pressure, virtual temperature and humidity.
+Host preparation (outside the numerics, like the RRTMGP coefficient tables) reads the files and keeps, of each
+needed month, the source grid points that the columns' bilinear corners read, with each column's corners and
+weights (``setindxaer``); where the columns read as many points as there are columns, it keeps each column's corner
+sums instead (``Merra2Climatology``). The corner sums follow the source order of operations (``aerinterpol`` forms
+``tx1*(corner sum) + tx2*(corner sum)``) in the device's wide dtype. Runtime work (the corner sums of the points
+layout, time weights from the date, vertical interpolation to the layer pressure, optical properties) is torch
+tensor operations with masks; it is differentiable with respect to the layer pressure, virtual temperature and
+humidity. A rank holds the climatology of its own columns.
 """
 
 from __future__ import annotations
 
+import functools
 import math
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Sequence
 
 import numpy as np
 import torch
 from mpas_pytorch import _torch_compat as torch_compat
+from mpas_pytorch.utils.checkpoint_reader import read_at_points
 from ufs_physics_common.precision import wide_dtype
 
 from .aerosol import WVNLW1, WVNLW2, WVNSW1, WVNSW2, _read_float_block, _set_spectrum
@@ -72,17 +77,87 @@ class Merra2Optics:
 
 @dataclass(frozen=True)
 class Merra2Climatology:
-    """Monthly MERRA-2 fields at the model columns.
+    """Monthly MERRA-2 fields for the columns, in the layout that holds fewer values.
 
-    ``fields[slot]`` is ``[NTRCAER + 1, LEVSAER, ncol]``: the 15 mixing ratios and, last, the
-    pressure (Pa), on the aerosol levels from the surface up, each the source bilinear corner sum
-    ``temij*a(i1,j1) + ddxy*a(i2,j2) + temiy*a(i1,j2) + temjx*a(i2,j1)``. ``slot_of_month[m]``
-    (m = 1..12) is the slot of month m, -1 when the month was not prepared.
+    ``source[slot]`` is ``[NTRCAER + 1, LEVSAER, n]``: the 15 mixing ratios and, last, the pressure (Pa), on the
+    aerosol levels from the surface up. Two layouts, chosen at setup by ``_on_points``:
+
+    * points (``weights`` ``[4, ncol]``): ``n`` source grid points that some column's corners read, with the file's
+      float32 values (``read_netfaer``: the pressure is its float32 sum of ``DELP``). ``corners`` ``[4, ncol]`` holds
+      each column's points ``(i1,j1), (i2,j2), (i1,j2), (i2,j1)`` and ``weights`` their ``setindxaer`` weights
+      ``temij, ddxy, temiy, temjx``, in the device's wide dtype in every working dtype (float64 on CPU and CUDA:
+      ``precision.move_tree`` keeps the field's ``wide`` mark). ``month_at_columns`` forms the corner sums at each
+      call: the source's float64 sums, rounded once to the working dtype. For meshes finer than the source grid
+      (about 55 km).
+    * sums (``corners`` and ``weights`` ``[0, ncol]``): ``n = ncol``, each column's corner sums, formed once at setup
+      by ``month_at_columns``. For meshes whose columns touch as many points as there are columns.
+
+    ``slot_of_month[m]`` (m = 1..12) is the slot of month m, -1 when the month was not prepared.
     """
 
-    fields: torch.Tensor
+    source: torch.Tensor
+    corners: torch.Tensor
+    weights: torch.Tensor = field(metadata={"dtype": "wide"})
     slot_of_month: torch.Tensor
     months: tuple[int, ...]
+
+    def __setstate__(self, state: dict) -> None:
+        """Unpickle; a climatology saved before the layouts (``fields`` ``[slots, NTRCAER + 1, LEVSAER, ncol]``, each
+        column's corner sums: stored calls of the checks' cases) is the sums layout of the same values."""
+        if "fields" in state:
+            fields = state.pop("fields")
+            ncol = fields.shape[-1]
+            state = {"source": fields, "corners": torch.empty((0, ncol), dtype=torch.int64, device=fields.device),
+                     "weights": torch.empty((0, ncol), dtype=wide_dtype(fields.device), device=fields.device), **state}
+        for name, value in state.items():
+            object.__setattr__(self, name, value)
+        # A variant's guard state holds Dynamo's stand-in for each tensor its guards do not read (the loader unpickles
+        # it): that copy is never run, so it takes no marks.
+        if isinstance(self.source, torch.Tensor) and isinstance(self.weights, torch.Tensor):
+            _marked(self)
+
+    def select_columns(self, index: torch.Tensor) -> "Merra2Climatology":
+        """The climatology of the columns ``index`` (a partition's owned columns, in owned order; setup): their sums,
+        or their corners and weights and only the source points those read."""
+        index = index.to(self.corners.device)
+        corners, weights = self.corners.index_select(1, index), self.weights.index_select(1, index.to(self.weights.device))
+        if self.weights.shape[0] == 0:
+            return _marked(replace(self, source=self.source.index_select(-1, index.to(self.source.device)),
+                                   corners=corners, weights=weights))
+        return _on_points(self.source, corners, weights, self.slot_of_month, self.months)
+
+
+def _marked(climatology: Merra2Climatology) -> Merra2Climatology:
+    """Mark the source's month-slot axis dynamic (``maybe_mark_dynamic``), and its point axis in the points layout: a
+    run holds the 2 or 3 months its start date needs (``months_needed``) and the points its columns read, and one
+    compiled radiation graph serves every count, so a region stored by one start date or layout serves
+    another. A converted tensor keeps its marks (``precision.move_tree``)."""
+    torch._dynamo.maybe_mark_dynamic(climatology.source, 0)
+    if climatology.weights.shape[0]:
+        torch._dynamo.maybe_mark_dynamic(climatology.source, 3)
+    return climatology
+
+
+def _on_points(source: torch.Tensor, corners: torch.Tensor, weights: torch.Tensor, slot_of_month: torch.Tensor,
+               months: tuple[int, ...]) -> Merra2Climatology:
+    """The climatology of columns with ``corners`` and ``weights`` on the points of ``source`` (setup).
+
+    With fewer points read than columns: the points layout, with only those points, renumbered in source order (fewer
+    points than columns, so the partition and ensemble stacking never take the point axis for a column axis).
+    Otherwise: the sums layout, each column's corner sums in the source's dtype (a float32 source is the file's
+    values; its sums are float64 sums rounded once)."""
+    ncol = corners.shape[1]
+    points, local = torch.unique(corners, sorted=True, return_inverse=True)
+    if points.numel() >= ncol:
+        whole = Merra2Climatology(source, corners, weights, slot_of_month, months)
+        sums = []
+        for slot in range(source.shape[0]):
+            species, pressure = month_at_columns(whole, torch.tensor(slot, device=source.device), source.dtype)
+            sums.append(torch.cat((species, pressure.unsqueeze(0))))
+        empty = corners.new_empty((0, ncol))
+        return _marked(Merra2Climatology(torch.stack(sums), empty, weights.new_empty((0, ncol)), slot_of_month, months))
+    return _marked(Merra2Climatology(source.index_select(-1, points.to(source.device)), local, weights,
+                                     slot_of_month, months))
 
 
 # ---------------------------------------------------------------------------
@@ -127,27 +202,30 @@ def _setindxaer(points: np.ndarray, grid: np.ndarray) -> tuple[np.ndarray, np.nd
     return lower - 1, upper - 1, weight
 
 
-def _month_at_columns(path: Path, corners) -> np.ndarray:
-    """``read_netfaer`` (iflip = 1) and the bilinear corner sum: ``[NTRCAER + 1, LEVSAER, ncol]``."""
-    from netCDF4 import Dataset
-    j1, j2, i1, i2, temij, temiy, temjx, ddxy = corners
-    def corner_sum(data):  # data [LEVSAER, lat, lon] float64
-        return ((temij * data[:, j1, i1] + ddxy * data[:, j2, i2]) + temiy * data[:, j2, i1]) + temjx * data[:, j1, i2]
-    with Dataset(path) as ds:
-        ds.set_auto_maskandscale(False)
-        delp = np.asarray(ds["DELP"][0], dtype=np.float32)  # [lev, lat, lon], top down
-        levsw = delp.shape[0]
-        flip = levsw - 1 - np.arange(LEVSAER)                  # klev = levsw - k + 1
-        pres = np.zeros_like(delp)                          # kind_io4 sum, pres_tmp(:,1) = 0
-        for k in range(1, levsw):
-            pres[k] = pres[k - 1] + delp[k]
-        out = np.empty((NTRCAER + 1, LEVSAER, temij.shape[0]), dtype=np.float64)
-        out[NTRCAER] = corner_sum(pres[flip].astype(np.float64))
-        del delp, pres
-        for s, name in enumerate(SPECIES):
-            values = np.asarray(ds[name][0], dtype=np.float32)[flip].astype(np.float64)
-            values[(values < 0.0) | (values > 1.0)] = 1.0e-15
-            out[s] = corner_sum(values)
+def _month_on_points(path: Path, points: np.ndarray) -> np.ndarray:
+    """``_read_month``, kept for the process's next cases on the same columns: a month is about 1 GB to decompress."""
+    status = path.stat()
+    return _kept_month(path, status.st_size, status.st_mtime_ns, points.dtype.str, points.tobytes())
+
+
+@functools.lru_cache(maxsize=4)
+def _kept_month(path: Path, size: int, mtime_ns: int, dtype: str, points: bytes) -> np.ndarray:
+    out = _read_month(path, np.frombuffer(points, dtype=dtype))
+    out.setflags(write=False)
+    return out
+
+
+def _read_month(path: Path, points: np.ndarray) -> np.ndarray:
+    """``read_netfaer`` (iflip = 1) at the flat source points ``lat * nlon + lon``: ``[NTRCAER + 1, LEVSAER, npoint]``
+    with the file's float32 values (the bounds replacement of the mixing ratios is ``month_at_columns``'s)."""
+    out = np.empty((NTRCAER + 1, LEVSAER, points.shape[0]), dtype=np.float32)
+    for s, values in enumerate(read_at_points(path, (*SPECIES, "DELP"), points)):  # [lev, point], top down
+        levsw = values.shape[0]
+        if s == NTRCAER:                                    # kind_io4 sum, pres_tmp(:,1) = 0
+            delp, values = values, np.zeros_like(values)
+            for k in range(1, levsw):
+                values[k] = values[k - 1] + delp[k]
+        out[s] = values[levsw - 1 - np.arange(LEVSAER)]     # klev = levsw - k + 1
     return out
 
 
@@ -168,14 +246,22 @@ def prepare_merra2_climatology(input_dir: str | Path, xlat_d: torch.Tensor, xlon
     i1, i2, ddx = _setindxaer(lon, aer_lon)
     temj = 1.0 - ddy
     temi = 1.0 - ddx
-    corners = (j1, j2, i1, i2, temi * temj, temi * ddy, temj * ddx, ddx * ddy)
-    fields = np.empty((len(months), NTRCAER + 1, LEVSAER, lat.shape[0]), dtype=np.float64)
-    for slot, month in enumerate(months):
-        fields[slot] = _month_at_columns(input_dir / f"aeroclim.m{month:02d}.nc", corners)
+    nlon = aer_lon.shape[0]
+    # aerinterpol's corner order: temij*a(i1,j1) + ddxy*a(i2,j2) + temiy*a(i1,j2) + temjx*a(i2,j1)
+    flat = np.stack((j1 * nlon + i1, j2 * nlon + i2, j2 * nlon + i1, j1 * nlon + i2))
+    weights = np.stack((temi * temj, ddx * ddy, temi * ddy, temj * ddx))
+    points, local = np.unique(flat, return_inverse=True)
+    # float64 like every prepared case tensor; the values are the file's float32 values, so any working dtype holds them
+    source = np.empty((len(months), NTRCAER + 1, LEVSAER, points.shape[0]), dtype=np.float64)
+    with ThreadPoolExecutor(len(months)) as readers:
+        files = [input_dir / f"aeroclim.m{month:02d}.nc" for month in months]
+        for slot, values in enumerate(readers.map(lambda file: _month_on_points(file, points), files)):
+            source[slot] = values
     slot_of_month = torch.full((13,), -1, dtype=torch.int64)
     for slot, month in enumerate(months):
         slot_of_month[month] = slot
-    return Merra2Climatology(torch.from_numpy(fields), slot_of_month, months)
+    return _on_points(torch.from_numpy(source), torch.from_numpy(local.reshape(flat.shape).astype(np.int64)),
+                      torch.from_numpy(weights), slot_of_month, months)
 
 
 def _gocart_spectral_weights(iendwv: np.ndarray, iw1: int, iw2: int, flux: np.ndarray):
@@ -307,9 +393,12 @@ def round_half_away(x: float) -> int:
 
 
 def merra2_to(value, device):
-    """Move a prepared climatology or optics table to ``device`` (host preparation)."""
+    """Move a prepared climatology or optics table to ``device`` (host preparation). The climatology keeps its
+    dynamic axes (``_marked``); its weights take the device's wide dtype."""
     if isinstance(value, Merra2Climatology):
-        return Merra2Climatology(value.fields.to(device), value.slot_of_month.to(device), value.months)
+        return _marked(replace(value, source=value.source.to(device), corners=value.corners.to(device),
+                               weights=value.weights.to(device=device, dtype=wide_dtype(device)),
+                               slot_of_month=value.slot_of_month.to(device)))
     fields = {f: getattr(value, f) for f in value.__dataclass_fields__}
     return Merra2Optics(**{k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in fields.items()})
 
@@ -348,19 +437,44 @@ def merra2_time_weights(climatology: Merra2Climatology, date: torch.Tensor):
     return slot1, slot2, tx1, tx2
 
 
+def month_at_columns(climatology: Merra2Climatology, slot: torch.Tensor, dtype: torch.dtype,
+                     columns: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+    """``aerinterpol``'s bilinear corner sums of month ``slot`` at the climatology's columns (``columns``: the
+    climatology column of each output column): the mixing ratios ``[NTRCAER, LEVSAER, ncol]`` (file values outside
+    [0, 1] taken as 1e-15, as ``read_netfaer``) and the pressure ``[LEVSAER, ncol]``. In the points layout they are
+    formed in the weights' dtype in the source's order and rounded once to ``dtype``; the sums layout holds them."""
+    month = climatology.source.index_select(0, slot.reshape(1))[0]            # [NTRCAER + 1, LEVSAER, n]
+    corners, weights = climatology.corners, climatology.weights
+    if weights.shape[0] == 0:
+        if columns is not None:
+            month = month.index_select(-1, columns)
+        return month[:NTRCAER].to(dtype), month[NTRCAER].to(dtype)
+    if columns is not None:
+        corners, weights = corners.index_select(1, columns), weights.index_select(1, columns)
+    wide = weights.dtype
+    values = [month.index_select(-1, corners[k]).to(wide) for k in range(4)]
+
+    def corner_sum(a, b, c, d):
+        return ((weights[0] * a + weights[1] * b) + weights[2] * c) + weights[3] * d
+
+    species = corner_sum(*(torch.where((v[:NTRCAER] < 0.0) | (v[:NTRCAER] > 1.0), 1.0e-15, v[:NTRCAER])
+                           for v in values))
+    pressure = corner_sum(*(v[NTRCAER] for v in values))
+    return species.to(dtype), pressure.to(dtype)
+
+
 def merra2_aer_nm(climatology: Merra2Climatology, prsl: torch.Tensor, date: torch.Tensor,
                   columns: torch.Tensor | None = None) -> torch.Tensor:
     """``aerinterpol``: ``aer_nm`` ``[NTRCAER, nlay, ncol]`` at layer pressure ``prsl`` ``[nlay, ncol]`` (Pa).
 
     ``columns``: the climatology column of each ``prsl`` column (the host's aligned columns, which repeat the
-    last column); the time interpolation is elementwise, so selecting its columns gives each column its values."""
+    last column); the corner sums and the time interpolation are elementwise, so selecting its corners and weights
+    gives each column its values."""
     slot1, slot2, tx1, tx2 = merra2_time_weights(climatology, date)
-    fields = climatology.fields
-    aerpm = tx1 * fields.index_select(0, slot1.reshape(1))[0] + tx2 * fields.index_select(0, slot2.reshape(1))[0]
-    if columns is not None:
-        aerpm = aerpm.index_select(-1, columns)
-    aerpres = aerpm[NTRCAER]                                   # [LEVSAER, ncol]
-    aerpm = aerpm[:NTRCAER]
+    species1, pressure1 = month_at_columns(climatology, slot1, prsl.dtype, columns)
+    species2, pressure2 = month_at_columns(climatology, slot2, prsl.dtype, columns)
+    aerpres = tx1 * pressure1 + tx2 * pressure2                 # [LEVSAER, ncol]
+    aerpm = tx1 * species1 + tx2 * species2
     p = prsl.unsqueeze(0)                                       # [1, nlay, ncol]
     upper, lower = aerpres[:-1].unsqueeze(1), aerpres[1:].unsqueeze(1)
     inside = (p <= upper) & (p > lower)                         # [LEVSAER-1, nlay, ncol]
@@ -427,7 +541,10 @@ def _rh_table(table: torch.Tensor, ih1, ih2, rdrh, band_axis=0):
 
 
 def _band_view(table, bands):
-    """Select static contiguous band runs without a device index buffer."""
+    """Select static contiguous band runs without a device index buffer; ``bands`` an index tensor: those bands
+    (one compiled graph serves every band)."""
+    if isinstance(bands, torch.Tensor):
+        return table.index_select(-1, bands.to(table.device))
     if not bands:
         return table[..., :0]
     if any(band < 0 or band >= table.shape[-1] for band in bands):
@@ -445,7 +562,8 @@ def _band_view(table, bands):
 
 def merra2_band_optics(optics: Merra2Optics, aer_nm, p_lev, p_lay, tv_lay, relhum, bands: Sequence[int],
                       *, preparation=None, tau_only=False, band_axis=0):
-    """``aeropt`` for the listed aerosol bands (0-based, 0-13 SW, 14-29 LW): tau, ssa, g ``[nband, nlay, ncol]``
+    """``aeropt`` for the listed aerosol bands (0-based, 0-13 SW, 14-29 LW; a sequence, or a 1-D index tensor):
+    tau, ssa, g ``[nband, nlay, ncol]``
     (``band_axis`` 1: ``[nlay, nband, ncol]``, the same elements, for a compiled consumer that stores them
     level-major: computed in that order, each layer's species planes are read once for all bands).
 
@@ -537,10 +655,10 @@ def merra2_aod550(optics: Merra2Optics, aer_nm, p_lev, p_lay, tv_lay, relhum, *,
         total = total + ext1
     columns = [total] + spcodp
     aerodp = []
-    for field in columns:
+    for column in columns:
         acc = torch.zeros_like(p_lay[0])
         for k in range(p_lay.shape[0]):
-            acc = acc + field[k]
+            acc = acc + column[k]
         aerodp.append(acc)
     return torch.stack(aerodp), total
 

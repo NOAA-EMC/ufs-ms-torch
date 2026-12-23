@@ -38,7 +38,8 @@ resolution table of the UFS global workflow.
 
 With release 0.3.0, one RTX PRO 6000 ran the 60 km case at 3.28 s per forecast hour (0.33 s per step) in float32
 after the first compile, which took about 75 minutes, or about 8 minutes from a warm compile cache. The physics
-added since then has not been timed. `cases/README.md` shows how to keep the compile cache and shorten the compile.
+added since then has not been timed. `--compile-store DIR` keeps the compiled model for later forecasts (see
+[Run many forecasts](#run-many-forecasts)).
 For a forecast of a few hours, run without `--compile`.
 
 ## Ocean: MOM6
@@ -133,18 +134,31 @@ The forecast writes `history.<time>.nc` with the prognostic fields and
 and edges in MPAS mesh order. Options: `--device cuda` or `--device xpu`,
 `--dtype f32`, `--compile` and `--threads N`.
 
+## Run many forecasts
+
+Compiling the model takes much longer than a short forecast. Give a folder to keep the result:
+
+```bash
+python -m ufs_mpas_ccpp.forecast RUN_DIR OUT_DIR --hours 24 --device cuda --dtype f32 \
+    --compile --compile-store STORE
+```
+
+The first forecast compiles and fills `STORE`. Later forecasts load from it, also from other initial
+conditions and start dates, if the mesh, the namelists, the precision, the hardware and the PyTorch version
+are the same. After a change to the source, only the regions that run the changed code compile again.
+`OUT_DIR/regions.json` counts the regions that were loaded and compiled. The store works with one process.
+
 ## Several processes
 
 Start one process per GPU or CPU rank with `torchrun`, or with `mpiexec`: the
 ranks of Cray PALS (PMI or PMIx), MPICH (PMI) and Open MPI are taken from their
 environment when `MASTER_ADDR` and `MASTER_PORT` name the first host and a free
-port (under PALS with PMIx, also set `WORLD_SIZE` to the rank count). On CUDA,
-add `--no-step-graphs`. By default the mesh is split by spatial bisection. To use
+port (under PALS with PMIx, also set `WORLD_SIZE` to the rank count). By default the mesh is split by spatial bisection. To use
 a METIS partition, give the MPAS `graph.info.part.N` file for N ranks:
 
 ```bash
 torchrun --nproc_per_node 4 -m ufs_mpas_ccpp.forecast RUN_DIR OUT_DIR --hours 6 \
-    --no-step-graphs --partition MESH.graph.info.part.4
+    --partition MESH.graph.info.part.4
 ```
 
 Each rank reads only its own part of the run folder. Each rank writes its own

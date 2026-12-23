@@ -804,8 +804,9 @@ def samf_water_reconciliation(
         column_qv_mass = column_qv_mass + vapour_mass[:, k]
     # The relative bounds below count float64 rounding steps (5e-13 = 2252 ulp); in float32 the
     # same count is scaled by the epsilon ratio (``relative`` is 5e-13 exactly in float64).
-    # MPS forward AD in 2.8 cannot create this constant through a dual tensor's new_tensor.
-    relative = torch.tensor(5.0e-13 * (torch.finfo(gq0.dtype).eps / 2.0 ** -52), dtype=gq0.dtype, device=gq0.device)
+    # MPS forward AD in 2.8 cannot create this constant through a dual tensor's new_tensor. A fill, not
+    # torch.tensor: a tensor from host data is a host-to-device copy, which CUDA/ROCm graph capture refuses.
+    relative = torch.full((), 5.0e-13 * (torch.finfo(gq0.dtype).eps / 2.0 ** -52), dtype=gq0.dtype, device=gq0.device)
     # A closed column's storage rounding is bounded below by the producer-conditioned storage_roundoff term (after
     # the reconciliation), not by a blanket multiple of the column vapour.
     column_tol = torch.clamp_min(relative * (torch.abs(column_delta) + requested), 1.0)
@@ -886,7 +887,7 @@ def samf_water_reconciliation(
     # mesh failed by rounding alone (x1.162 FP32, two columns at 0.03-0.05 steps, above the change-scaled bound).
     reconciled_vapour = torch.where(fraction != 0.0, column_qv_mass, 0.0).sum()
     # A tensor constant, as ``relative``: MPS forward AD makes a Python float times a 0-d dual tensor float64.
-    vapour_steps = torch.tensor(8.0 * torch.finfo(gq0.dtype).eps, dtype=gq0.dtype, device=gq0.device)
+    vapour_steps = torch.full((), 8.0 * torch.finfo(gq0.dtype).eps, dtype=gq0.dtype, device=gq0.device)
     # The storage rounding of the reconciled columns only: a column without a water change stores its water unchanged.
     water_tol = torch.maximum(
         torch.clamp_min(relative * water_scale + vapour_steps * reconciled_vapour, 1.0),

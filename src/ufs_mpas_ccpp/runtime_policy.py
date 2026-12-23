@@ -29,7 +29,8 @@ as one batch without changing other entries' memory limits; its peak memory is t
 Checkpoint recomputation keeps the forward selection.
 Forward steps are decided by ``set_column_chunk(None)`` alone: every entry then runs full batch.
 ``FULL_BATCH_SCHEMES`` names the entries that a differentiable caller keeps full batch under a column
-limit, and ``RADIATION_REVERSE_COLUMNS`` bounds radiation's chunk under grad (``plan_memory``).
+limit, and ``set_radiation_reverse_columns`` (default ``RADIATION_REVERSE_COLUMNS``) bounds radiation's chunk
+under grad (``plan_memory``).
 
 The TEMPO compaction (``TEMPO_SEDIMENTATION_COMPACTION`` to start, raised by ``raise_compaction``): the
 substep compaction tiers of the coupled TEMPO call (``tempo_torch.torch_native``) and, under
@@ -68,10 +69,13 @@ A column that needs more substeps, or launches below ``kstart``, sets its overfl
 ``UGWP_V1_NSTAB_MAX``) or starts the loop at layer 3 and retries the affected group.
 AD and graph replay retain whole-cycle/window recovery, as for the TEMPO tiers.
 
-Dycore checkpointing: a differentiable coupled step runs the dycore with its
-nested RK checkpointing (``gradient_checkpointing``): backward recomputes each RK stage from its
-inputs instead of keeping the whole RK tape. Exact by recomputation; forward-only steps are not
-affected. The key stays out of the dycore's continuation identity.
+``set_dycore_checkpoint`` (default on): a differentiable coupled step runs the dycore with its
+nested checkpoints (``gradient_checkpointing``: RK stages, acoustic step, scalar transport): backward
+recomputes each region from its inputs instead of keeping the step's whole tape, also while a
+checkpointed cycle recomputes. The gradient is the same (bitwise on CPU and, with deterministic
+algorithms, on CUDA; otherwise to CUDA's repeat noise), so it is a choice of memory against time:
+``plan_memory`` turns it off where the step fits without it. Forward-only steps are not affected.
+The key stays out of the dycore's continuation identity.
 
 Cycle checkpointing: a differentiable ``run_coupled_interval`` keeps operation inputs;
 backward recomputes them through ``cycle._checkpointed_cycle``. Global multicycle intervals retain
@@ -81,8 +85,8 @@ bitwise; native/carried VJP accumulation can round differently and is checked by
 Reverse-mode memory is about one operation's graph plus the carried states.
 Each recompute uses the compaction rungs its forward used and
 checks on the device that its output state equals the forward's bit for bit (on CUDA both run with
-deterministic algorithms). Inside a checkpointed cycle the dycore RK checkpointing and the saved-tensor
-offload are suspended (nested selective checkpoints and saved-tensor hooks cannot nest in it).
+deterministic algorithms). Inside a checkpointed cycle the saved-tensor offload is suspended (its
+hooks cannot nest in the checkpoint); the dycore's checkpoints nest.
 
 ``set_step_graphs`` (default off): the step-number checks of the cycle compare the device clock
 with the carried device step counter (``completed_dycore_steps + 1``) and with the step's static
@@ -114,7 +118,7 @@ from dataclasses import dataclass
 from typing import TypeVar
 
 import torch
-from ufs_physics_common.compaction import rung_up
+from ufs_physics_common.compaction import region_bit, rung_up
 from ufs_physics_common.compile_policy import compiled, install_exact_numerics
 
 from .column_chunks import run_column_chunks, run_full_batch, warm_due
@@ -125,6 +129,7 @@ _scheme_compile: bool | frozenset[str] = False
 _cycle_observers = True
 _step_graphs = False
 _saved_tensor_offload = False
+_dycore_checkpoint = True
 _column_chunk: int | None = None
 # {kind: ((first substep, column fraction), ...)}. Rain and graupel sediment in one loop (kind
 # rain_graupel) that compacts from substep 0 (only columns holding either species sediment); snow
@@ -144,6 +149,11 @@ _column_chunk: int | None = None
 # needs more sets region tempo.bound.<kind>; the driver retries with the next ceiling of
 # TEMPO_FALL_SPEED_LADDER, up to the worst case.
 TEMPO_FALL_SPEED_LADDER = (5.0, 12.0, 20.0)
+# A kind whose worst case is below the ladder's top. Cloud droplets: their slope follows from the prescribed droplet
+# number (NT_C_O 5e7 m-3, NT_C_L 1e8), so 5 m/s (rhof 1) needs 1.1 kg of cloud water per m3. At 20 m/s the cloud loop
+# alone unrolled 131 substeps where dt 300 s and dz_min 46.4 m need 3, most of the top rung's TEMPO graph. 5 m/s gives
+# 34.
+TEMPO_FALL_SPEED_TOP = {"cloud": 5.0}
 # "window": the source cells one semi-Lagrangian destination may span (kt - kb + 1; the static loop of its
 # inner-cell sums). Over 5 cycles of the x1.10242 coupled run a destination
 # spans at most 3 (1 inner cell, 296 of 35 M destinations in cycle 5); 4 is one cell above. A wider
@@ -183,6 +193,18 @@ _deep_convection_fraction = DEEP_CONVECTION_FRACTION
 # scheme dense. A larger share overflows and the driver retries at 1.0.
 SHALLOW_CONVECTION_FRACTION = 0.5
 _shallow_convection_fraction = SHALLOW_CONVECTION_FRACTION
+# Every compacted region of raise_compaction, registered at import in this order. A region that first registers its
+# overflow bit (compaction.region_bit) inside a trace leaves the compiled graph a guard that the name is absent, so the
+# graph is traced again at its next call. Registered first, every trace finds the same bits.
+COMPACTION_REGIONS = (
+    "radiation.sw_day", "convection.deep", "convection.shallow", "gwd.ugwp_v1_nstab", "gwd.ugwp_v1_kstart",
+    "tempo.window",
+    *(f"tempo.bound.{kind}" for kind, _ in TEMPO_SEDIMENTATION_COMPACTION["bound"]),
+    *(f"tempo.lanes.{group}" for group, _ in TEMPO_SEDIMENTATION_COMPACTION["lanes"]),
+    *(f"tempo.{kind}.{first}" for kind in ("rain_graupel", "snow") for first, _ in TEMPO_SEDIMENTATION_COMPACTION[kind]),
+)
+for _region in COMPACTION_REGIONS:
+    region_bit(_region)
 # UGWP v1 eddy-diffusion substeps: every column of the x1.10242 coupled run needs 1 over 25 cycles;
 # 2 is the margin, 16 the ported maximum.
 UGWP_V1_NSTAB_CAP = 2
@@ -226,10 +248,14 @@ def set_cycle_observers(enabled: bool) -> bool:
 _INSIDE_CYCLE_CHECKPOINT: contextvars.ContextVar[bool] = contextvars.ContextVar("inside_cycle_checkpoint", default=False)
 
 
+def set_dycore_checkpoint(enabled: bool) -> bool:
+    """Set whether differentiable steps checkpoint the dycore; return the previous value."""
+    return _set("_dycore_checkpoint", enabled)
+
+
 def dycore_checkpoint_enabled() -> bool:
-    """Whether a differentiable step checkpoints the dycore's RK stages: always, except inside a
-    checkpointed cycle (nested selective checkpoints cannot nest in it)."""
-    return not _INSIDE_CYCLE_CHECKPOINT.get()
+    """Whether a differentiable step checkpoints the dycore (inside a checkpointed cycle too)."""
+    return _dycore_checkpoint
 
 
 def set_saved_tensor_offload(enabled: bool) -> bool:
@@ -310,16 +336,28 @@ def tempo_sedimentation_compaction() -> dict:
     return _tempo_sedimentation_compaction
 
 
-def prime_tempo_forecast(*, n_cells: int, n_levels: int, dt: float, device: str, compiled: bool) -> None:
-    """Larger starting TEMPO sedimentation buffers for a compiled MPS run of the 240 km mesh (x1.10242, 55 levels,
-    1200 s step), whose float32 forecast otherwise grows them in retries at startup; overflow growth stays.
+def prime_tempo_forecast(*, ranks: int, device: str, compiled: bool, stored: bool = False,
+                         dt: float | None = None) -> None:
+    """Start a compiled GPU forecast at the buffer sizes that forecasts reach: growing a buffer later repeats steps
+    and compiles its scheme again.
 
-    Other configurations keep their policy. This is a starting capacity, not an admissibility bound.
+    A forecast with a compile store starts there on the CPU too (``stored``). These are starting sizes, not limits:
+    compaction is exact at every size, and an overflow still grows the buffer. The TEMPO tiers count sedimentation
+    substeps, which grow with the time step, so a step ``dt`` of 600 s or less starts lower. On 8 or more ranks a
+    rank's share of its own columns varies more, so some buffers start higher.
     """
-    global _tempo_sedimentation_compaction
-    if not compiled or device != "mps" or (n_cells, n_levels, dt) != (10242, 55, 1200.):
+    global _tempo_sedimentation_compaction, _shallow_convection_fraction, _ugwp_v1_nstab_cap
+    if not compiled or (device == "cpu" and not stored):
         return
-    floors = {"rain_graupel": {2: .5, 4: .5}, "snow": {2: 1., 4: 1., 8: .25}}
+    _ugwp_v1_nstab_cap = max(_ugwp_v1_nstab_cap, 4)
+    if ranks >= 8:
+        _shallow_convection_fraction = max(_shallow_convection_fraction, 1.0)
+    if dt is not None and dt <= 600:
+        floors = {"rain_graupel": {0: 1., 2: .5, 4: .125}, "snow": {2: .5, 8: .0625}}
+        if ranks >= 8:
+            floors["snow"][4] = .25
+    else:
+        floors = {"rain_graupel": {0: 1., 2: .5, 4: .5}, "snow": {2: 1., 4: 1., 8: .25}}
     policy = _tempo_sedimentation_compaction
     updates = {
         kind: tuple((first, max(fraction, floors[kind].get(first, fraction)))
@@ -330,7 +368,8 @@ def prime_tempo_forecast(*, n_cells: int, n_levels: int, dt: float, device: str,
         updates["bound"] = tuple((kind, max(speed, 12.) if kind == "snow" else speed)
                                  for kind, speed in policy["bound"])
     if "lanes" in policy:
-        updates["lanes"] = tuple((kind, max(fraction, .125) if kind == "melt" else fraction)
+        lane_floors = {"melt": .125, "rain": .375}
+        updates["lanes"] = tuple((kind, max(fraction, lane_floors[kind]) if kind in lane_floors else fraction)
                                  for kind, fraction in policy["lanes"])
     _tempo_sedimentation_compaction = {**policy, **updates}
 
@@ -380,6 +419,11 @@ def restore_compaction_state(state: tuple) -> tuple:
     return previous
 
 
+def tempo_fall_speed_top(kind: str) -> float:
+    """The highest fall-speed ceiling of TEMPO substep bound ``kind`` (m/s)."""
+    return TEMPO_FALL_SPEED_TOP[kind] if kind in TEMPO_FALL_SPEED_TOP else TEMPO_FALL_SPEED_LADDER[-1]
+
+
 def raise_compaction(region: str) -> str:
     """Move an overflowed compacted region one capacity-ladder rung up; return a log line.
 
@@ -391,6 +435,7 @@ def raise_compaction(region: str) -> str:
     ``radiation.sw_day`` for the shortwave daylit columns, ``convection.deep`` for the deep cloud model,
     ``convection.shallow`` for the shallow scheme past its trigger, ``gwd.ugwp_v1_nstab`` and
     ``gwd.ugwp_v1_kstart`` for the UGWP v1 substep cap and wave-loop start.
+
     """
     global _tempo_sedimentation_compaction, _sw_daylit_fraction, _deep_convection_fraction
     global _shallow_convection_fraction, _ugwp_v1_nstab_cap, _ugwp_v1_full_wave_loop
@@ -431,8 +476,9 @@ def raise_compaction(region: str) -> str:
     if len(parts) == 3 and parts[0] == "tempo" and parts[1] == "bound":
         kind = parts[2]
         ceilings = dict(_tempo_sedimentation_compaction["bound"]) if "bound" in _tempo_sedimentation_compaction else {}
-        old = ceilings[kind] if kind in ceilings else TEMPO_FALL_SPEED_LADDER[-1]
-        higher = [speed for speed in TEMPO_FALL_SPEED_LADDER if speed > old]
+        top = tempo_fall_speed_top(kind)
+        old = ceilings[kind] if kind in ceilings else top
+        higher = [speed for speed in TEMPO_FALL_SPEED_LADDER if old < speed <= top]
         if not higher:
             raise RuntimeError(f"{region}: a column needs more TEMPO substeps than the worst-case "
                                f"fall-speed ceiling {old} m/s allows")
@@ -492,6 +538,8 @@ DYCORE_COMPILE_TARGETS = (
     "acoustic_step_horizontal_momentum_pack_region",
     "monotonic_scalar_transport_source_tendency_region",
     "coupled_diagnostics_region",
+    "dynamics_tendency_physics_energy_region",
+    "dynamics_tendency_momentum_mixing_heat_region",
     "vector_reconstruction_region",
     "monotonic_scalar_transport_density_update_region",
 )
@@ -554,6 +602,24 @@ FULL_BATCH_SCHEMES = frozenset({"run_pbl_sequence", "apply_convection", "apply_u
 # The most columns one radiation chunk holds under grad: it bounds the reverse graph of the RRTMGP
 # [g-point, layer, column] work arrays that one chunk keeps for backward, whatever larger limit is set.
 RADIATION_REVERSE_COLUMNS = 1024
+_radiation_reverse_columns: int | None = None
+
+
+def set_radiation_reverse_columns(columns: int | None) -> int | None:
+    """The most columns of one radiation chunk under grad (None: ``RADIATION_REVERSE_COLUMNS``); return the
+    previous value. It acts under a column chunk (``set_column_chunk``), which stays the upper limit. A larger value
+    makes fewer, larger chunks: less time, more memory, the same values. Checkpoint recomputation keeps the
+    forward's value."""
+    global _radiation_reverse_columns
+    # The bound of set_column_chunk: above every non-column extent.
+    if columns is not None and (type(columns) is not int or columns <= 512):
+        raise ValueError("radiation reverse columns must be an int above 512 or None")
+    previous, _radiation_reverse_columns = _radiation_reverse_columns, columns
+    return previous
+
+
+def radiation_reverse_columns() -> int:
+    return RADIATION_REVERSE_COLUMNS if _radiation_reverse_columns is None else _radiation_reverse_columns
 
 
 def set_unchunked_schemes(names: Iterable[str]) -> frozenset[str]:
@@ -579,7 +645,7 @@ def scheme_column_chunk(name: str) -> int | None:
     """The column limit for this entry; full-batch selection preserves other limits."""
     chunk = None if name in _unchunked_schemes else _column_chunk
     if chunk is not None and name == "run_native_radiation" and torch.is_grad_enabled():
-        chunk = min(chunk, RADIATION_REVERSE_COLUMNS)
+        chunk = min(chunk, radiation_reverse_columns())
     return chunk
 
 
@@ -661,15 +727,27 @@ _UNTILED_FLOOR_BYTES_PER_COLUMN = 56.07 * _GIB / 163843
 SCALAR_TRANSPORT_TILE = 2  # tracers per dycore scalar-transport tile when the plan needs the lower floor
 _RETAINED_PHYSICS_BYTES_PER_COLUMN = 1.35 * _GIB / 10243
 _RETAINED_DYCORE_BYTES_PER_COLUMN = 3.36 * _GIB / 10243
+# The physics tape, from backward peaks of one coupled x1.10242 FP32 step on an A100 less the terms above.
+# Without chunks every scheme's tape is live at once: 34.28 - 10.60 GiB. With chunks backward recomputes one chunk of
+# one scheme at a time: 16.81 - 7.66 GiB at chunk 5122 and 12.31 - 6.08 at 2561 (18.41 measured without the dycore's
+# checkpoints, less their 6.10) give a whole-mesh share and a share per chunk column. In FP64 bytes. Other meshes and
+# FP64 are scaled, not measured.
+_UNCHUNKED_TAPE_BYTES_PER_COLUMN = 2 * (34.28 - 10.60) * _GIB / 10242
+_CHUNKED_TAPE_BYTES_PER_CHUNK_COLUMN = 2 * (9.15 - 6.23) * _GIB / (5122 - 2561)
+_CHUNKED_TAPE_BYTES_PER_COLUMN = (2 * 9.15 * _GIB - 5122 * _CHUNKED_TAPE_BYTES_PER_CHUNK_COLUMN) / 10242
+# What the dycore's checkpoints save: the backward peak of a coupled x1.10242 FP32 step at column chunk 5122 without
+# them minus with them, 22.91 - 16.81 GiB on an A100. In FP64 bytes.
+_DYCORE_CHECKPOINT_BYTES_PER_COLUMN = 2 * (22.91 - 16.81) * _GIB / 10242
+_UNCHECKPOINTED_BUDGET_SHARE = 0.85  # the plan keeps the dycore's whole tape only where the step then leaves 15 % free
 # Resident before the step: the cold-start coupled state (cold boundary under the stamps guard) with the
 # case's mesh and cycle arguments, the case's initial fields freed: 16.84 GiB at x1.163842 (107.8 KiB per
 # column). The census counts only tensors made during its cycle, so this term is separate (without it, the
 # 60 km forward ran out of an 80 GB device with the case and state held). Callers that keep the case on the
 # device pass resident_bytes.
 _RESIDENT_STATE_BYTES_PER_COLUMN = 16.84 * _GIB / 163843
-# Reverse: retained activations from the x1.10242 reverse measurements; the backward excess is fitted so
-# that the plan reproduces the x1.163842 reverse cycle at chunk 73728 (CPU, 16 threads, peak RSS 233.9
-# GiB, measured before later forward memory reductions), so it is conservative for the current code.
+# Reverse: retained activations from the x1.10242 reverse measurements, and a backward excess that made these terms
+# reproduce one CPU cycle of x1.163842 (chunk 73728, 16 threads, peak RSS 233.9 GiB); the physics tape
+# is a term of its own.
 _BACKWARD_EXCESS_BYTES_PER_COLUMN = (233.9 * _GIB - 163842 * (
     _RESIDENT_STATE_BYTES_PER_COLUMN + _WHOLE_BYTES_PER_COLUMN + _RETAINED_PHYSICS_BYTES_PER_COLUMN
     + _RETAINED_DYCORE_BYTES_PER_COLUMN) - 73728 * _CHUNK_BYTES_PER_COLUMN) / 163842
@@ -685,6 +763,7 @@ class MemoryPlan:
     budget_bytes: int
     feasible: bool
     scalar_chunk: int | None = None  # dycore tracer tile (config_scalar_transport_chunk_size); None: untiled
+    dycore_checkpoint: bool = True  # recompute the dycore's regions in backward (set_dycore_checkpoint)
 
 
 def _bytes_scale(nlev: int, dtype: torch.dtype) -> float:
@@ -704,11 +783,12 @@ def plan_memory(*, ncol: int, nlev: int, budget_bytes: int, dtype: torch.dtype =
     """The largest column chunk (or none) and the saved-tensor offload choice for which one differentiable
     coupled step fits ``budget_bytes``.
 
-    The model is linear in columns, per-column constants measured on CPU in FP64 at 55 levels and scaled
-    linearly in levels and in the working dtype's element size (``dtype``): a whole-mesh share, a share per
-    chunk column, the activations a step retains for backward and the backward's excess over the forward
-    peak. It does not hold the allocator's caching or fixed tables; check a plan against the device before a
-    long run. Forward steps need no plan: they run every scheme full batch (``set_column_chunk(None)``).
+    The model is linear in columns; per-column constants, measured at 55 levels (forward and retained terms on CPU
+    in FP64, the physics tape on an A100 in FP32), are scaled linearly in levels and in the working dtype's element
+    size (``dtype``): a whole-mesh share, a share per chunk column, the activations a step retains for backward, the
+    backward's excess over the forward peak and the physics tape. It does not hold the allocator's caching or fixed
+    tables; check a plan against the device before a long run. Forward steps need no plan: they run every scheme full
+    batch (``set_column_chunk(None)``).
 
     ``resident_bytes`` is the device memory held before the step (state, case, tables); by default the
     planned coupled state alone (``resident_state_bytes``). A caller that keeps the loaded case on the
@@ -718,36 +798,44 @@ def plan_memory(*, ncol: int, nlev: int, budget_bytes: int, dtype: torch.dtype =
     step does not fit without it. Dycore tracer tiles (``scalar_chunk``, bitwise the untiled update) lower
     the whole-mesh floor; they are chosen only when the untiled floor does not fit. ``feasible`` is false
     when even ``min_chunk`` columns do not fit: the mesh then needs more device memory or a split over
-    devices. ``planned_config`` applies the tile to the dycore configuration. Under the chunk, a caller
+    devices. The dycore's checkpoints cost time only (``dycore_checkpoint``), so they are left out where the
+    step without chunk, offload and tile fits in 85 % of the budget with the dycore's whole tape.
+    ``planned_config`` applies the tile to the dycore configuration. Under the chunk, a caller
     keeps ``FULL_BATCH_SCHEMES`` full batch with ``set_unchunked_schemes``; radiation's chunk under grad is
-    at most ``RADIATION_REVERSE_COLUMNS``.
+    at most ``radiation_reverse_columns()``.
     """
     if ncol <= 0 or nlev <= 0 or budget_bytes <= 0:
         raise ValueError("memory plan needs positive ncol, nlev and budget")
     scale = _bytes_scale(nlev, dtype)
     whole = _WHOLE_BYTES_PER_COLUMN * ncol * scale
     floor = _UNTILED_FLOOR_BYTES_PER_COLUMN * ncol * scale
-    per_chunk_column = _CHUNK_BYTES_PER_COLUMN * scale
     retained = _RETAINED_PHYSICS_BYTES_PER_COLUMN * ncol * scale + _RETAINED_DYCORE_BYTES_PER_COLUMN * ncol * scale
     backward = _BACKWARD_EXCESS_BYTES_PER_COLUMN * ncol * scale
     held = resident_state_bytes(ncol=ncol, nlev=nlev, dtype=dtype) if resident_bytes is None else resident_bytes
+    per_chunk_column = (_CHUNK_BYTES_PER_COLUMN + _CHUNKED_TAPE_BYTES_PER_CHUNK_COLUMN) * scale
+    chunked_retained = retained + _CHUNKED_TAPE_BYTES_PER_COLUMN * ncol * scale  # what offload moves to the host
+    whole_batch = whole + (_CHUNK_BYTES_PER_COLUMN + _UNCHUNKED_TAPE_BYTES_PER_COLUMN) * ncol * scale
+    largest = (ncol + 1) // 2  # a chunk of the whole mesh is the unchunked step
+    smallest = min(min_chunk, largest)
 
-    def forward_peak(columns: int) -> float:
-        return held + max(whole + per_chunk_column * columns, floor)
-
-    offload = forward_peak(min(min_chunk, ncol)) + retained + backward > budget_bytes
-    extra = backward + (0.0 if offload else retained)
     scalar_chunk = None
-    if held + floor + extra > budget_bytes:
-        scalar_chunk, floor = SCALAR_TRANSPORT_TILE, _FLOOR_BYTES_PER_COLUMN * ncol * scale
-    room = budget_bytes - extra - held - whole
-    if room >= per_chunk_column * ncol:
-        chunk, used = None, ncol
+    if held + max(whole_batch, floor) + retained + backward <= budget_bytes:
+        chunk, offload, feasible = None, False, True
+        predicted = held + max(whole_batch, floor) + retained + backward
     else:
-        chunk = max(int(room // per_chunk_column) // granule * granule, 0)
-        used = chunk
-    feasible = (chunk is None or chunk >= min(min_chunk, ncol)) and held + floor + extra <= budget_bytes
-    return MemoryPlan(chunk, offload, int(forward_peak(used) + extra), int(budget_bytes), feasible, scalar_chunk)
+        offload = held + max(whole + per_chunk_column * smallest, floor) + chunked_retained + backward > budget_bytes
+        extra = held + backward + (0.0 if offload else chunked_retained)
+        if floor + extra > budget_bytes:
+            scalar_chunk, floor = SCALAR_TRANSPORT_TILE, _FLOOR_BYTES_PER_COLUMN * ncol * scale
+        fitting = max(int((budget_bytes - extra - whole) // per_chunk_column), 0)
+        chunk = largest if fitting >= largest else max(fitting // granule * granule, min(fitting, smallest))
+        feasible = chunk >= smallest and floor + extra <= budget_bytes
+        predicted = extra + max(whole + per_chunk_column * chunk, floor)
+    tape = _DYCORE_CHECKPOINT_BYTES_PER_COLUMN * ncol * scale
+    checkpoint = not (chunk is None and not offload and scalar_chunk is None
+                      and predicted + tape <= _UNCHECKPOINTED_BUDGET_SHARE * budget_bytes)
+    return MemoryPlan(chunk, offload, int(predicted + (0.0 if checkpoint else tape)), int(budget_bytes), feasible,
+                      scalar_chunk, checkpoint)
 
 
 def planned_config(config: dict, plan: MemoryPlan) -> dict:
@@ -770,10 +858,12 @@ def use_expandable_segments(device) -> None:
 
 
 def apply_memory_plan(plan: MemoryPlan) -> dict:
-    """Set the column chunk, saved-tensor offload and observers (off) of ``plan``; return the previous values."""
+    """Set the column chunk, saved-tensor offload, dycore checkpoints and observers (off) of ``plan``; return the
+    previous values."""
     if not plan.feasible:
         raise ValueError(f"no single-device memory plan fits {plan.budget_bytes / _GIB:.1f} GiB "
                          f"(the whole-mesh share alone needs {plan.predicted_bytes / _GIB:.1f} GiB)")
     return {"column_chunk": set_column_chunk(plan.column_chunk),
             "offload": set_saved_tensor_offload(plan.offload),
+            "dycore_checkpoint": set_dycore_checkpoint(plan.dycore_checkpoint),
             "cycle_observers": set_cycle_observers(False)}

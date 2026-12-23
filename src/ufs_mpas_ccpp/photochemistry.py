@@ -17,8 +17,8 @@ from .precision import WORKING_DTYPES
 def photochemistry_2015(fields, *, log_pressure, forcing, dtp, ntoz, h2o=None):
     """GFS_photochemistry_run for ozone2015 (oz_phys_2006 off).
 
-    With ``h2o`` (mapping with ``log_pressure``, ``forcing`` = h2opl and the static ``ntqv``) the
-    h2o_phys block also runs on the initial specific humidity; otherwise it is off.
+    With ``h2o`` (mapping with ``log_pressure``, ``forcing`` = h2opl, ``level_minimum`` (``h2o_level_minimum``) and
+    the static ``ntqv``) the h2o_phys block also runs on the initial specific humidity; otherwise it is off.
     """
     q, temperature = fields["gq0"], fields["gt0"]
     if q.ndim != 3 or q.shape[:2] != temperature.shape or type(ntoz) is not int:
@@ -41,7 +41,7 @@ def photochemistry_2015(fields, *, log_pressure, forcing, dtp, ntoz, h2o=None):
         if type(ntqv) is not int or not 1 <= ntqv <= q.shape[2] or ntqv == ntoz:
             raise ValueError("invalid h2o photochemistry static tracer index")
         water = h2o_photochemistry(fields["prsl"], q[:, :, ntqv - 1],
-            log_pressure=h2o["log_pressure"], forcing=h2o["forcing"], dtp=dtp)
+            log_pressure=h2o["log_pressure"], forcing=h2o["forcing"], dtp=dtp, level_minimum=h2o["level_minimum"])
         ten_q = torch.where(tracers == ntqv - 1, ((water["h2o"] - q[:, :, ntqv - 1]) / dtp)[..., None], ten_q)
         out.update(dqv_dt_prd=water["dqv_dt_prd"], dqv_dt_qvmx=water["dqv_dt_qvmx"])
     return {**out, "ten_q": ten_q, "ten_u": zero, "ten_v": zero, "ten_t": zero}
@@ -78,19 +78,22 @@ def photochemistry_post(fields, *, dtp, mode):
 
 
 def apply_photochemistry(statein, grid, prefix, *, log_pressure, forcing, dtp, control,
-                         h2o_log_pressure=None, h2o_forcing=None):
+                         h2o_log_pressure=None, h2o_forcing=None, h2o_level_minimum=None):
     """Bind the active ozone2015 (and, with h2o_phys, h2o) cap and post without altering other carries."""
     for name in ("oz_phys_2015", "oz_phys", "h2o_phys", "ldiag3d"):
         if type(control[name]) is not bool:
             raise TypeError("photochemistry switches must be static booleans")
     if not control["oz_phys_2015"] or control["oz_phys"]:
         raise NotImplementedError("this cap binding selects ozone2015 (and optionally h2o_phys) only")
-    if control["h2o_phys"] != (h2o_forcing is not None) or (h2o_forcing is None) != (h2o_log_pressure is None):
-        raise ValueError("h2o_phys requires the h2o forcing (h2opl) and its log-pressure levels, and only then")
+    if control["h2o_phys"] != (h2o_forcing is not None) or not (
+            (h2o_forcing is None) == (h2o_log_pressure is None) == (h2o_level_minimum is None)):
+        raise ValueError("h2o_phys requires the h2o forcing (h2opl), its log-pressure levels and the per-level "
+                         "minimum log pressure, and only then")
     work, diagnostics = prefix.interstitial, prefix.carry.intdiag
     fields = {**work, "area": grid.area, "prsl": statein.prsl, "dp": work["del"],
         **{n: getattr(prefix.stateout, n) for n in ("gt0", "gu0", "gv0", "gq0")}}
-    h2o = (dict(log_pressure=h2o_log_pressure, forcing=h2o_forcing, ntqv=control["ntqv"])
+    h2o = (dict(log_pressure=h2o_log_pressure, forcing=h2o_forcing, ntqv=control["ntqv"],
+                level_minimum=h2o_level_minimum)
            if control["h2o_phys"] else None)
     tendencies = photochemistry_2015(fields, log_pressure=log_pressure, forcing=forcing,
         dtp=dtp, ntoz=control["ntoz"], h2o=h2o)

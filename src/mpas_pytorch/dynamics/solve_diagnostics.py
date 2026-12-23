@@ -39,6 +39,7 @@ from mpas_pytorch.dynamics.stencil_ops import (
     _static_slot_all_true,
     _tensor_version_cache_key,
     gather_rows,
+    static_index,
 )
 from mpas_pytorch.utils.checks import require_consistent_device
 
@@ -376,11 +377,15 @@ def _build_diagnostic_solve_connectivity_payload(
 
     coe_valid = (cells_on_edge > 0) & (cells_on_edge <= nCells)
     valid_h_edges = edge_active & coe_valid[:, 0] & coe_valid[:, 1]
-    coe_idx = torch.clamp(cells_on_edge - 1, min=0, max=max(0, nCells - 1))
+    coe_idx = static_index(
+        torch.clamp(cells_on_edge - 1, min=0, max=max(0, nCells - 1)), nCells
+    )
     efac = dcEdge[:nEdges] * dvEdge[:nEdges]
 
     eov_valid = (edges_on_vertex > 0) & (edges_on_vertex <= nEdges)
-    eov_idx = torch.clamp(edges_on_vertex - 1, min=0, max=max(0, nEdges - 1))
+    eov_idx = static_index(
+        torch.clamp(edges_on_vertex - 1, min=0, max=max(0, nEdges - 1)), nEdges
+    )
     eov_valid_all_by_slot = _diagnostic_solve_slot_all_true(
         eov_valid, allow_cuda_sync=True
     )
@@ -390,7 +395,9 @@ def _build_diagnostic_solve_connectivity_payload(
     eoc_pos = torch.arange(max_edges, device=device)[None, :] < n_edges_on_cell[:, None]
     eoc_valid = (edges_on_cell > 0) & (edges_on_cell <= nEdges)
     eoc_mask = eoc_pos & eoc_valid
-    eoc_idx = torch.clamp(edges_on_cell - 1, min=0, max=max(0, nEdges - 1))
+    eoc_idx = static_index(
+        torch.clamp(edges_on_cell - 1, min=0, max=max(0, nEdges - 1)), nEdges
+    )
     eoc_valid_all_by_slot = _diagnostic_solve_slot_all_true(
         eoc_mask, allow_cuda_sync=True
     )
@@ -405,7 +412,9 @@ def _build_diagnostic_solve_connectivity_payload(
     voc_valid = (vertices_on_cell > 0) & (vertices_on_cell <= nVertices)
     kite_valid = (kite_for_cell > 0) & (kite_for_cell <= kiteAreasOnVertex.shape[1])
     vok_mask = eoc_pos & voc_valid & kite_valid
-    voc_idx = torch.clamp(vertices_on_cell - 1, min=0, max=max(0, nVertices - 1))
+    voc_idx = static_index(
+        torch.clamp(vertices_on_cell - 1, min=0, max=max(0, nVertices - 1)), nVertices
+    )
     kite_idx = torch.clamp(
         kite_for_cell - 1, min=0, max=max(0, kiteAreasOnVertex.shape[1] - 1)
     )
@@ -417,7 +426,9 @@ def _build_diagnostic_solve_connectivity_payload(
 
     voe_valid = (vertices_on_edge > 0) & (vertices_on_edge <= nVertices)
     valid_pv_edges = edge_active & voe_valid[:, 0] & voe_valid[:, 1]
-    voe_idx = torch.clamp(vertices_on_edge - 1, min=0, max=max(0, nVertices - 1))
+    voe_idx = static_index(
+        torch.clamp(vertices_on_edge - 1, min=0, max=max(0, nVertices - 1)), nVertices
+    )
     apvm_edge_valid = valid_pv_edges & coe_valid[:, 0] & coe_valid[:, 1]
 
     max_edges2 = full_max_edges2
@@ -427,7 +438,9 @@ def _build_diagnostic_solve_connectivity_payload(
     edges_on_edge_trimmed = edges_on_edge[:, :max_edges2]
     eoe_valid = (edges_on_edge_trimmed > 0) & (edges_on_edge_trimmed <= nEdges)
     eoe_mask = eoe_pos & eoe_valid
-    eoe_idx = torch.clamp(edges_on_edge_trimmed - 1, min=0, max=max(0, nEdges - 1))
+    eoe_idx = static_index(
+        torch.clamp(edges_on_edge_trimmed - 1, min=0, max=max(0, nEdges - 1)), nEdges
+    )
     weights_on_edge = weightsOnEdge[:nEdges, :max_edges2]
     eoe_valid_all_by_slot = _diagnostic_solve_slot_all_true(
         eoe_mask, allow_cuda_sync=True

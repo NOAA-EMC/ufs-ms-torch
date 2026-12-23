@@ -301,6 +301,29 @@ def _prepared_column_tensor(
     return torch.as_tensor(value, device=device, dtype=dtype)
 
 
+_ACTIVE_COLUMN_FIELDS = {"prslki": "prslki", "prslk1": "prslk1", "prsik1": "prsik1",
+                         "temperature_leaf": "tvxy", "temperature_ground": "tgxy",
+                         "temperature_canopy_air": "tahxy", "vapor_pres_canopy_air": "eahxy",
+                         "snow_age": "taussxy", "snow_water_equiv_old": "sneqvoxy",
+                         "aquifer_water": "waxy", "aquifer_temperature_offset": "taqxy",
+                         "depth_water_table": "zwtxy", "saturated_water": "wtxy",
+                         "friction_velocity": "ustar1"}
+
+
+def _active_column_fields(case_data: Mapping[str, Any], indices, cover_all, *, device: torch.device) -> dict:
+    """The case's optional per-column fields on the active land columns, by state name.
+
+    A loop, not a comprehension: Dynamo (torch 2.15) checks an inlined comprehension's closure by converting it to
+    Python constants, which guards each per-column host record of case_data (one compiled variant per initial
+    condition)."""
+    fields = {}
+    for field, arg in _ACTIVE_COLUMN_FIELDS.items():
+        if _has_column(case_data, arg):
+            fields[field] = _select_active_columns(_column_tensor(case_data, arg, device=device), indices,
+                                                   indices_cover_all=cover_all)
+    return fields
+
+
 def _column_tensor(case_data: Mapping[str, Any], name: str, *, device: torch.device) -> torch.Tensor:
     real = _case_real(case_data, device)
     override = _smooth_override_tensor(case_data, name, device=device, dtype=real)
@@ -893,15 +916,7 @@ def state_from_case_after_g(
             "prescribed_biomass_heat": _select_active_columns(case_data["_canopy_calendar_heat"], indices,
                 indices_cover_all=active_land_indices_cover_all),
         } if "_canopy_buried_layer" in case_data else {}),
-        **{field: _select_active_columns(_column_tensor(case_data, arg, device=dev), indices, indices_cover_all=active_land_indices_cover_all)
-           for field, arg in {"prslki": "prslki", "prslk1": "prslk1", "prsik1": "prsik1",
-                              "temperature_leaf": "tvxy", "temperature_ground": "tgxy",
-                              "temperature_canopy_air": "tahxy", "vapor_pres_canopy_air": "eahxy",
-                              "snow_age": "taussxy", "snow_water_equiv_old": "sneqvoxy",
-                              "aquifer_water": "waxy", "aquifer_temperature_offset": "taqxy",
-                              "depth_water_table": "zwtxy", "saturated_water": "wtxy",
-                              "friction_velocity": "ustar1"}.items()
-           if _has_column(case_data, arg)},
+        **_active_column_fields(case_data, indices, active_land_indices_cover_all, device=dev),
         column_indices=indices,
         vegtype=active_vegtype,
         soiltyp=active_soiltyp,
@@ -1178,7 +1193,7 @@ def _surface_flux_flat_impl(
         ghb = ghb + cgh * dtg
         tgb = tgb + dtg
     fire = dlwflx + irb
-    trad = torch.pow(torch.clamp((fire - (1.0 - emg) * dlwflx) / (emg * NOAHMP_SB), min=1.0e-12), 0.25)
+    trad = working_power(torch.clamp((fire - (1.0 - emg) * dlwflx) / (emg * NOAHMP_SB), min=1.0e-12), 0.25)
     estg_nonnegative = torch.clamp(estg, min=0.0)
     qsfc = CON_EPS * estg_nonnegative / (prsl1 + CON_EPSM1 * estg_nonnegative)
     ehb2 = fv * NOAHMP_VKC / torch.clamp(fh2, min=1.0e-6)
@@ -2452,7 +2467,7 @@ def _bare_flux_merge_flat_impl(
 ) -> tuple[torch.Tensor, ...]:
     bare_fire = dlwflx + bare_irb
     bare_trad_base = (bare_fire - (1.0 - geometry_emg) * dlwflx) / torch.clamp(geometry_emg * LAND_ENERGY_SB, min=1.0e-30)
-    bare_trad = torch.pow(torch.clamp(bare_trad_base, min=1.0e-30), 0.25)
+    bare_trad = working_power(torch.clamp(bare_trad_base, min=1.0e-30), 0.25)
     return (
         torch.where(bare_only, bare_irb, fira),
         torch.where(bare_only, bare_shb, fsh),
@@ -2544,7 +2559,7 @@ def _canopy_flux_merge_flat_impl(
     reyn_composite = composite_ustarx * z0m_composite / 1.5e-5
     kb_sigma_f0_composite = torch.where(
         reyn_composite > 2.0,
-        2.46 * torch.pow(torch.where(reyn_composite > 2.0, reyn_composite, 4.0), 0.25) - torch.log(torch.full_like(reyn_composite, 7.4)),
+        2.46 * working_power(torch.where(reyn_composite > 2.0, reyn_composite, 4.0), 0.25) - torch.log(torch.full_like(reyn_composite, 7.4)),
         -torch.log(torch.full_like(reyn_composite, 0.397)),
     )
     z0h_vegetated = geometry_z0m * torch.exp(-czil_composite * 0.4 * 258.2 * torch.sqrt(composite_ustarx * geometry_z0m))

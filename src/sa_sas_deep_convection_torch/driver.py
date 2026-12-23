@@ -54,8 +54,6 @@ def validate_supported_config(config: dict[str, Any], *, through: str = "U") -> 
         )
 
 
-
-
 _SEGMENT_RUNNERS = {
     "A": segment_a.run, "B": segment_b.run, "C": segment_c.run, "D": segment_d.run, "E": segment_e.run,
     "F": segment_f.run, "G": segment_g.run, "H": segment_h.run, "I": segment_i.run, "J": segment_j.run,
@@ -149,10 +147,15 @@ def run_sa_sas_deep_convection_compacted(
     kept = [name for name in outputs if name in slots]
     columns.update({f"at_h.{name}": fields[name] for name in kept})
     batch = {}
+    need = fields["cnvflg"] != 0.0
+    at_h_config = at_h.config
+    # The cloud model reads the buffer's copies and the non-column values only: the full-size fields at H are
+    # released once gathered (run_compacted release_inputs), not live beside the buffer through I onwards.
+    del at_h, fields
 
     def cloud_model(part: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         size = next(iter(part.values())).shape[0]
-        config = at_h.config
+        config = at_h_config
         if "im" in config:  # the declared column count is the buffer's
             config = {**config, "im": size}
         named = {name: part[slots[name]] for name in slots}
@@ -166,9 +169,9 @@ def run_sa_sas_deep_convection_compacted(
     def tensor_call(fn, *args):
         return run_compile_island("g_ordered_chunks", fn.__name__, fn, *args)
 
-    merged = run_compacted(cloud_model, columns, fields["cnvflg"] != 0.0, region=region,
-                           fraction=fraction, tensor_call=tensor_call, inputs=gathered)
+    merged = run_compacted(cloud_model, columns, need, region=region, fraction=fraction, tensor_call=tensor_call,
+                           inputs=gathered, release_inputs=True)
     return SaSasDeepConvectionState({name: batch[name] if name in batch else merged[f"at_h.{name}"]
-                                     for name in outputs}, at_h.config)
+                                     for name in outputs}, at_h_config)
 
 

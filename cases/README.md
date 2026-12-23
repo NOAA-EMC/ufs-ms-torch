@@ -86,18 +86,19 @@ A host that stores each file under its SHA256 can serve a whole case instead: `-
 
 ## 4. Run
 
-Compiled, in float32, on one GPU (CUDA step graphs are on by default with one process):
+Compiled, in float32, on one GPU (CUDA step graphs are on by default):
+
+```bash
+ENV/bin/python -m ufs_mpas_ccpp.forecast RUN OUT --hours 24 --output-hours 1 --device cuda --dtype f32 \
+    --compile --compile-store $HOME/ufs-store
+```
+
+On several GPUs, one process per GPU:
 
 ```bash
 export TORCHINDUCTOR_CACHE_DIR=$HOME/inductor-cache   # keep it: a later start of the same code compiles faster
-ENV/bin/python -m ufs_mpas_ccpp.forecast RUN OUT --hours 24 --output-hours 1 --device cuda --dtype f32 --compile
-```
-
-On several GPUs, one process per GPU (step graphs are not available across processes):
-
-```bash
 ENV/bin/torchrun --nproc_per_node 4 -m ufs_mpas_ccpp.forecast RUN OUT --hours 24 --output-hours 1 \
-    --device cuda --dtype f32 --compile --no-step-graphs --distributed-timeout 3600
+    --device cuda --dtype f32 --compile --distributed-timeout 3600
 ```
 
 Rank 0 reads and partitions the whole case before the other ranks get their parts. At 24 km this takes about
@@ -107,16 +108,17 @@ cold compile times also differ between ranks. Keep the longer timeout for meshes
 On macOS, give torchrun a static rendezvous on the loopback address (`--rdzv_backend static --master_addr
 127.0.0.1 --master_port PORT`); the default rendezvous can stall on the host name.
 
-The first start compiles the model for the GPU, mesh and precision; the persistent cache shortens later starts of
-the same code. Rank 0 prints one line per output time with the wall time since the start.
+The first start compiles the model for the GPU, mesh and precision. On one GPU the compile store keeps the
+result: a later forecast of the same configuration, also from another initial condition, loads it. Rank 0 prints
+one line per output time with the wall time since the start.
 
-The compile cache is valid for the same code, PyTorch build, GPU model, mesh and precision. Put
-`TORCHINDUCTOR_CACHE_DIR` on a file system that outlives the job: the default, `torchinductor_$USER` in the
-temporary directory, is often cleared on batch nodes, and every job then compiles from the beginning. Most of a
-cold compile is the tuning of GPU kernel launch shapes. `TORCHINDUCTOR_COORDINATE_DESCENT_TUNING=0` turns that
-tuning off. The results stay the same, the first compile is much shorter, and later steps take about 4 % longer:
-ten steps of the 60 km case in float32 took 4.69 s instead of 4.53 s. For a forecast of a few hours, run without
-`--compile`.
+Several processes cannot use the store yet; they use the compile cache, which is valid for the same code,
+PyTorch build, GPU model, mesh and precision. Put `TORCHINDUCTOR_CACHE_DIR` on a file system that outlives the
+job: the default, `torchinductor_$USER` in the temporary directory, is often cleared on batch nodes, and every
+job then compiles from the beginning. Most of a cold compile is the tuning of GPU kernel launch shapes.
+`TORCHINDUCTOR_COORDINATE_DESCENT_TUNING=0` turns that tuning off. The results stay the same, the first compile
+is much shorter, and later steps take about 4 % longer: ten steps of the 60 km case in float32 took 4.69 s
+instead of 4.53 s. For a forecast of a few hours, run without `--compile`.
 
 On a CPU, the 60 km case needs about 90 GB of host memory (peak 84 GiB on an Apple M3 Ultra); use a GPU for
 anything longer than a check.
@@ -130,9 +132,9 @@ anything longer than a check.
 
 ## Measured: 60 km on one RTX PRO 6000
 
-FP32, compiled, CUDA step graphs, torch 2.15.0+cu132, the 24 h command above (`run-*.json` of the runs). Install,
-fetch and memory are from runs of 2026-11-21; compile and step times are from a later run with the present compile
-cache:
+FP32, compiled, CUDA step graphs, torch 2.15.0+cu132, the 24 h command above with a compile cache in place of
+the store (`run-*.json` of the runs). Install, fetch and memory are from runs of 2026-11-21; compile and step
+times are from a later run with the present compile cache:
 
 | | Cold compile cache | Warm compile cache |
 |---|---|---|

@@ -15,6 +15,7 @@ from mpas_pytorch.dynamics.stencil_ops import (
     _static_connectivity_cache_allowed,
     _sum_weighted_stencil_components,
     _tensor_version_cache_key,
+    static_index,
 )
 
 _CELL_PADDING_OFFSET_CACHE: dict[tuple[object, ...], int] = {}
@@ -178,7 +179,7 @@ def _build_vector_reconstruction_payload(
 
     return {
         "cell_padding_offset": cell_padding_offset,
-        "edge_rows_u": edge_rows_u.to(dtype=torch.int64),
+        "edge_rows_u": static_index(edge_rows_u, u_rows),
         "valid": valid,
         "coeff_xyz": coeff_xyz,
         "row_start": cell_padding_offset,

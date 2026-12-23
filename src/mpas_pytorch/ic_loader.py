@@ -1218,9 +1218,9 @@ def _reorder_edge_tensor(
     return tensor
 
 
-def _read_fields(path, dtype, rows=None) -> dict[str, Any]:
+def _read_fields(path, dtype, rows=None, names=None) -> dict[str, Any]:
     fields = load_checkpoint(
-        str(path), dtype=dtype, validated_fields=_VALIDATED_RAW_FIELDS, rows=rows
+        str(path), dtype=dtype, validated_fields=_VALIDATED_RAW_FIELDS, rows=rows, names=names
     )
     if rows is not None:
         localize_rows(fields, rows)
@@ -1230,14 +1230,17 @@ def _read_fields(path, dtype, rows=None) -> dict[str, Any]:
 def _copy_missing_fields(
     target: dict[str, Any], source_paths: list[Path], rows=None
 ) -> None:
+    """Copy each supplemental field that ``target`` lacks from the first source that holds it. Only those fields are
+    read again: the caller has read and validated every source whole, and an initial-condition file can exceed 1 TB."""
+    missing = [key for key in _SUPPLEMENTAL_FIELDS if key not in target]
+    if not missing:
+        return
     sources = [
-        _read_fields(path, floating_dtype(target), rows)
+        _read_fields(path, floating_dtype(target), rows, names=missing)
         for path in source_paths
         if path.exists()
     ]
-    for key in _SUPPLEMENTAL_FIELDS:
-        if key in target:
-            continue
+    for key in missing:
         for source in sources:
             if key in source:
                 target[key] = _strip_time_dim(key, source[key])

@@ -61,6 +61,7 @@ from mpas_pytorch.dynamics.stencil_ops import (
     _tensor_version_cache_key,
     cell_divergence_gather,
     gather_rows,
+    static_index,
 )
 from mpas_pytorch.dynamics.stencil_ops import (
     sum_fortran_order as _sum_fortran_order,
@@ -127,6 +128,7 @@ _DYNAMICS_TENDENCY_REGION_COMPILE_TARGETS = frozenset(
     {
         _DYNAMICS_TENDENCY_WHOLE_STAGE_COMPILE_TARGET,
         "dynamics_tendency_density_tendency_density_section",
+        "dynamics_tendency_momentum_mixing_heat_region",
         "dynamics_tendency_mixing_initialization_section",
         "dynamics_tendency_normal_velocity_tendency_normal_velocity_section",
         "dynamics_tendency_normal_velocity_mixing_u_mixing_section",
@@ -295,10 +297,6 @@ def _dynamics_tendency_slot_gather_batch(
 ) -> int:
     # One slot per gather on every device; see stencil_ops._slot_gather_batch.
     return 1
-
-
-def _dynamics_tendency_long_index(index: torch.Tensor) -> torch.Tensor:
-    return index if index.dtype == torch.int64 else index.to(dtype=torch.int64)
 
 
 def _dynamics_tendency_gather_slot_batch(
@@ -983,9 +981,6 @@ def _density_tendency_density_section_region(
     safe_cell_edges = _dynamics_tendency_slot_field(cell_edge_relation, 0, "indices")
     cell_edge_valid = _dynamics_tendency_slot_field(cell_edge_relation, 1, "valid")
     cell_edge_sign = _dynamics_tendency_slot_field(cell_edge_relation, 2, "sign")
-    valid_all_by_slot = _dynamics_tendency_slot_field(
-        cell_edge_relation, 6, "valid_all_by_slot"
-    )
     if not all(
         isinstance(value, torch.Tensor)
         for value in (safe_cell_edges, cell_edge_valid, cell_edge_sign)
@@ -1001,7 +996,8 @@ def _density_tendency_density_section_region(
         cell_edges_sign=cell_edge_sign,
         cell_edges_valid=cell_edge_valid,
         inv_area_cell=inv_area_cell,
-        cell_edges_valid_all_by_slot=valid_all_by_slot,
+        # The relation's sign is zero at invalid slots.
+        cell_edges_valid_all_by_slot=(True,) * safe_cell_edges.shape[1],
     )
     if not include_density_update:
         return h_divergence, None, None
@@ -4737,11 +4733,13 @@ def _dynamics_tendency_pair_local_metadata(
     row_span = max(row_end - row_start - 1, 0)
     first_valid = (first >= row_start) & (first < row_end)
     second_valid = (second >= row_start) & (second < row_end)
-    first_local = _dynamics_tendency_long_index(
-        (first - row_start).clamp(min=0, max=row_span)
+    first_local = static_index(
+        (first - row_start).clamp(min=0, max=row_span),
+        row_end,
     )
-    second_local = _dynamics_tendency_long_index(
-        (second - row_start).clamp(min=0, max=row_span)
+    second_local = static_index(
+        (second - row_start).clamp(min=0, max=row_span),
+        row_end,
     )
     first_all = _dynamics_tendency_static_all_true(first_valid, allow_cuda_sync=True)
     second_all = _dynamics_tendency_static_all_true(second_valid, allow_cuda_sync=True)
@@ -4761,8 +4759,9 @@ def _dynamics_tendency_slot_local_metadata(
     row_end = int(row_end)
     row_span = max(row_end - row_start - 1, 0)
     local_valid = (indices >= row_start) & (indices < row_end)
-    local_indices = _dynamics_tendency_long_index(
-        (indices - row_start).clamp(min=0, max=row_span)
+    local_indices = static_index(
+        (indices - row_start).clamp(min=0, max=row_span),
+        row_end,
     )
     local_all = _dynamics_tendency_static_all_true(local_valid, allow_cuda_sync=True)
     return local_indices, local_valid, local_all
@@ -4831,12 +4830,18 @@ def _build_dynamics_tendency_connectivity_payload(
         & (cell_edges_1based >= 1)
         & (cell_edges_1based <= nEdges)
     )
-    safe_cell_edges = _dynamics_tendency_long_index(
+    safe_cell_edges = static_index(
         torch.where(
             cell_edge_valid, cell_edges_1based - 1, torch.zeros_like(cell_edges_1based)
-        )
+        ),
+        nEdges,
     )
-    cell_edge_sign = edgesOnCell_sign[cell_idx, :common_cell_slot_count]
+    # Signs, metric weights and coefficients are zero at invalid slots, by a differentiable product: a reduction that
+    # multiplies by one of them needs no mask, on any rank. Reductions with other weights (the deformation, the ordered
+    # del4 updates) keep theirs.
+    cell_edge_sign = edgesOnCell_sign[
+        cell_idx, :common_cell_slot_count
+    ] * cell_edge_valid.to(dtype=compute_dtype)
 
     solve_edges_1based = edgesOnCell[solve_cells, :common_cell_slot_count]
     solve_edge_valid = (
@@ -4844,14 +4849,17 @@ def _build_dynamics_tendency_connectivity_payload(
         & (solve_edges_1based >= 1)
         & (solve_edges_1based <= nEdges)
     )
-    solve_safe_edges = _dynamics_tendency_long_index(
+    solve_safe_edges = static_index(
         torch.where(
             solve_edge_valid,
             solve_edges_1based - 1,
             torch.zeros_like(solve_edges_1based),
-        )
+        ),
+        nEdges,
     )
-    solve_edge_sign = edgesOnCell_sign[solve_cells, :common_cell_slot_count]
+    solve_edge_sign = edgesOnCell_sign[
+        solve_cells, :common_cell_slot_count
+    ] * solve_edge_valid.to(dtype=compute_dtype)
     solve_edge_cells = gather_rows(cellsOnEdge, solve_safe_edges)
     solve_cell1_1based = solve_edge_cells[:, :, 0]
     solve_cell2_1based = solve_edge_cells[:, :, 1]
@@ -4861,19 +4869,21 @@ def _build_dynamics_tendency_connectivity_payload(
         & (solve_cell2_1based >= 1)
         & (solve_cell2_1based <= nCells)
     )
-    solve_cell1 = _dynamics_tendency_long_index(
+    solve_cell1 = static_index(
         torch.where(
             solve_flux_valid,
             solve_cell1_1based - 1,
             torch.zeros_like(solve_cell1_1based),
-        )
+        ),
+        nCells,
     )
-    solve_cell2 = _dynamics_tendency_long_index(
+    solve_cell2 = static_index(
         torch.where(
             solve_flux_valid,
             solve_cell2_1based - 1,
             torch.zeros_like(solve_cell2_1based),
-        )
+        ),
+        nCells,
     )
 
     flux_start = edge_solve_start
@@ -4888,12 +4898,13 @@ def _build_dynamics_tendency_connectivity_payload(
     edge_adv_cells = advCellsForEdge[advection_slice, :adv_slot_count]
     adv_valid = adv_slots[None, :] < edge_num_adv_cells[:, None]
     adv_valid_weight = adv_valid.to(dtype=compute_dtype)
-    edge_safe_adv_cells = _dynamics_tendency_long_index(
+    edge_safe_adv_cells = static_index(
         torch.where(
             adv_valid,
             edge_adv_cells - 1,
             torch.zeros_like(edge_adv_cells),
-        )
+        ),
+        nCells,
     )
     edge_adv_coef = adv_coefs[advection_slice, :adv_slot_count] * adv_valid_weight
     edge_adv_coef_3rd = (
@@ -4912,12 +4923,13 @@ def _build_dynamics_tendency_connectivity_payload(
         & (edge_neighbors_1based >= 1)
         & (edge_neighbors_1based <= nEdges)
     )
-    edge_eoe_safe = _dynamics_tendency_long_index(
+    edge_eoe_safe = static_index(
         torch.where(
             edge_eoe_valid,
             edge_neighbors_1based - 1,
             torch.zeros_like(edge_neighbors_1based),
-        )
+        ),
+        nEdges,
     )
     edge_eoe_weights = weightsOnEdge[solve_edge_slice, :neighbor_slot_count]
     edge_eoe_weights = edge_eoe_weights * edge_eoe_valid.to(
@@ -4929,12 +4941,13 @@ def _build_dynamics_tendency_connectivity_payload(
         & (solve_safe_edges >= flux_start)
         & (solve_safe_edges < flux_end)
     )
-    solve_local_edges = _dynamics_tendency_long_index(
+    solve_local_edges = static_index(
         torch.where(
             solve_edge_local_valid,
             solve_safe_edges - flux_start,
             torch.zeros_like(solve_safe_edges),
-        )
+        ),
+        nEdges,
     )
 
     cell_flux_cells = gather_rows(cellsOnEdge, safe_cell_edges)
@@ -4946,15 +4959,17 @@ def _build_dynamics_tendency_connectivity_payload(
         & (cell_flux2_1based >= 1)
         & (cell_flux2_1based <= nCells)
     )
-    cell_flux1 = _dynamics_tendency_long_index(
+    cell_flux1 = static_index(
         torch.where(
             cell_flux_valid, cell_flux1_1based - 1, torch.zeros_like(cell_flux1_1based)
-        )
+        ),
+        nCells,
     )
-    cell_flux2 = _dynamics_tendency_long_index(
+    cell_flux2 = static_index(
         torch.where(
             cell_flux_valid, cell_flux2_1based - 1, torch.zeros_like(cell_flux2_1based)
-        )
+        ),
+        nCells,
     )
 
     edge_cell1_1based = cellsOnEdge[solve_edge_slice, 0]
@@ -4965,25 +4980,30 @@ def _build_dynamics_tendency_connectivity_payload(
         & (edge_cell2_1based >= 1)
         & (edge_cell2_1based <= nCells)
     )
-    edge_c1 = _dynamics_tendency_long_index(
+    edge_c1 = static_index(
         torch.where(
             solve_edge_pair_valid,
             edge_cell1_1based - 1,
             torch.zeros_like(edge_cell1_1based),
-        )
+        ),
+        nCells,
     )
-    edge_c2 = _dynamics_tendency_long_index(
+    edge_c2 = static_index(
         torch.where(
             solve_edge_pair_valid,
             edge_cell2_1based - 1,
             torch.zeros_like(edge_cell2_1based),
-        )
+        ),
+        nCells,
     )
-    solve_edge_vertex1 = _dynamics_tendency_long_index(
-        verticesOnEdge[solve_edge_slice, 0] - 1
+    # A Voronoi mesh has fewer vertices than edges: nEdges bounds the vertex numbers.
+    solve_edge_vertex1 = static_index(
+        verticesOnEdge[solve_edge_slice, 0] - 1,
+        nEdges,
     )
-    solve_edge_vertex2 = _dynamics_tendency_long_index(
-        verticesOnEdge[solve_edge_slice, 1] - 1
+    solve_edge_vertex2 = static_index(
+        verticesOnEdge[solve_edge_slice, 1] - 1,
+        nEdges,
     )
     solve_edge_mask = solve_edge_pair_valid.unsqueeze(1).to(dtype=compute_dtype)
     solve_edge_mask_all = _dynamics_tendency_static_all_true(
@@ -4994,7 +5014,12 @@ def _build_dynamics_tendency_connectivity_payload(
 
     if dvEdge is not None:
         cell_signed_dv = cell_edge_sign * dvEdge[safe_cell_edges]
-        solve_signed_dv = solve_edge_sign * dvEdge[solve_safe_edges]
+        # Read by the perturbation flux only, which needs both cells of an edge.
+        solve_signed_dv = (
+            solve_edge_sign
+            * dvEdge[solve_safe_edges]
+            * solve_flux_valid.to(dtype=compute_dtype)
+        )
     else:
         cell_signed_dv = None
         solve_signed_dv = None
@@ -5064,25 +5089,29 @@ def _build_dynamics_tendency_connectivity_payload(
         & (edge_all_cell2_1based >= 1)
         & (edge_all_cell2_1based <= nCells)
     )
-    edge_all_c1 = _dynamics_tendency_long_index(
+    edge_all_c1 = static_index(
         torch.where(
             edge_all_pair_valid,
             edge_all_cell1_1based - 1,
             torch.zeros_like(edge_all_cell1_1based),
-        )
+        ),
+        nCells,
     )
-    edge_all_c2 = _dynamics_tendency_long_index(
+    edge_all_c2 = static_index(
         torch.where(
             edge_all_pair_valid,
             edge_all_cell2_1based - 1,
             torch.zeros_like(edge_all_cell2_1based),
-        )
+        ),
+        nCells,
     )
-    edge_all_vertex1 = _dynamics_tendency_long_index(
-        verticesOnEdge[edge_idx_all, 0] - 1
+    edge_all_vertex1 = static_index(
+        verticesOnEdge[edge_idx_all, 0] - 1,
+        nEdges,
     )
-    edge_all_vertex2 = _dynamics_tendency_long_index(
-        verticesOnEdge[edge_idx_all, 1] - 1
+    edge_all_vertex2 = static_index(
+        verticesOnEdge[edge_idx_all, 1] - 1,
+        nEdges,
     )
 
     if (
@@ -5094,8 +5123,9 @@ def _build_dynamics_tendency_connectivity_payload(
         vort_vertices = torch.arange(
             int(vertex_start), int(vertex_end), device=device, dtype=torch.int64
         )
-        vertex_edges = _dynamics_tendency_long_index(
-            edgesOnVertex[vort_vertices, : int(vertexDegree)] - 1
+        vertex_edges = static_index(
+            edgesOnVertex[vort_vertices, : int(vertexDegree)] - 1,
+            nEdges,
         )
         if (
             edgesOnVertex_sign is not None
@@ -5118,30 +5148,15 @@ def _build_dynamics_tendency_connectivity_payload(
         cell_edge_valid,
         allow_cuda_sync=True,
     )
-    solve_edge_valid_all_by_slot = _dynamics_tendency_slot_all_true(
-        solve_edge_valid,
-        allow_cuda_sync=True,
-    )
+    solve_edge_valid_all_by_slot = (True,) * solve_edge_valid.shape[1]
     solve_flux_valid_all_by_slot = _dynamics_tendency_slot_all_true(
         solve_flux_valid,
         allow_cuda_sync=True,
     )
-    edge_eoe_valid_all_by_slot = _dynamics_tendency_slot_all_true(
-        edge_eoe_valid,
-        allow_cuda_sync=True,
-    )
-    edge_adv_valid_all_by_slot = _dynamics_tendency_slot_all_true(
-        adv_valid,
-        allow_cuda_sync=True,
-    )
-    solve_edge_local_valid_all_by_slot = _dynamics_tendency_slot_all_true(
-        solve_edge_local_valid,
-        allow_cuda_sync=True,
-    )
-    cell_flux_valid_all_by_slot = _dynamics_tendency_slot_all_true(
-        cell_flux_valid,
-        allow_cuda_sync=True,
-    )
+    edge_eoe_valid_all_by_slot = (True,) * edge_eoe_valid.shape[1]
+    edge_adv_valid_all_by_slot = (True,) * adv_valid.shape[1]
+    solve_edge_local_valid_all_by_slot = (True,) * solve_edge_local_valid.shape[1]
+    cell_flux_valid_all_by_slot = (True,) * cell_flux_valid.shape[1]
     solve_flux_valid_all = _dynamics_tendency_static_all_true(
         solve_flux_valid,
         allow_cuda_sync=True,
@@ -5282,7 +5297,7 @@ def _build_dynamics_tendency_connectivity_payload(
         "dynamics_tendency.cell_flux_edges",
         indices=safe_cell_edges,
         valid=cell_flux_valid,
-        sign=cell_edge_sign,
+        sign=cell_edge_sign * cell_flux_valid.to(dtype=compute_dtype),
         valid_all_by_slot=cell_flux_valid_all_by_slot,
         local_indices=cell_edge_local,
         local_valid=cell_edge_local_valid,
@@ -5303,7 +5318,7 @@ def _build_dynamics_tendency_connectivity_payload(
         "dynamics_tendency.solve_local_edges",
         indices=solve_local_edges,
         valid=solve_edge_local_valid,
-        sign=solve_edge_sign,
+        sign=solve_edge_sign * solve_edge_valid_weight,
         valid_all_by_slot=solve_edge_local_valid_all_by_slot,
         valid_weight=solve_edge_valid_weight,
     )
@@ -5545,6 +5560,9 @@ class DynamicsTendencySectionOps:
     theta_horizontal_advection_theta_finalization_theta_tendency: (
         Callable[..., Any] | None
     ) = None
+    # RK1 momentum-mixing heat added to the theta tendencies (``_momentum_mixing_heat_into``), compiled when
+    # requested; None: the composition calls it eagerly.
+    momentum_mixing_heat: Callable[..., Any] | None = None
     # Compiled "<section> + public padding" variants of the final producing
     # sections (keyed by section field name), built only for compiled sections
     # without observers or profiling. Absent: the composition pads eagerly.
@@ -5810,6 +5828,7 @@ _CANONICAL_DYNAMICS_TENDENCY_SECTION_OPS = DynamicsTendencySectionOps(
 _DYNAMICS_TENDENCY_NORMAL_VELOCITY_MIXING_NORMAL_VELOCITY_FINALIZATION_COMPILE_NAME = "dynamics_tendency_normal_velocity_mixing_normal_velocity_finalization_u_tendency_region"
 _DYNAMICS_TENDENCY_VERTICAL_VELOCITY_HORIZONTAL_MIXING_VERTICAL_VELOCITY_VERTICAL_TRANSPORT_COMPILE_NAME = "dynamics_tendency_vertical_velocity_horizontal_mixing_vertical_velocity_vertical_transport_w_tendency_region"
 _DYNAMICS_TENDENCY_THETA_HORIZONTAL_ADVECTION_THETA_FINALIZATION_COMPILE_NAME = "dynamics_tendency_theta_horizontal_advection_theta_finalization_theta_tendency_region"
+_DYNAMICS_TENDENCY_MOMENTUM_MIXING_HEAT_COMPILE_NAME = "dynamics_tendency_momentum_mixing_heat_region"
 
 _DYNAMICS_TENDENCY_SECTION_COMPILE_NAMES = MappingProxyType(
     {
@@ -5877,6 +5896,7 @@ def build_dynamics_tendency_section_ops(
         _DYNAMICS_TENDENCY_NORMAL_VELOCITY_MIXING_NORMAL_VELOCITY_FINALIZATION_COMPILE_NAME,
         _DYNAMICS_TENDENCY_VERTICAL_VELOCITY_HORIZONTAL_MIXING_VERTICAL_VELOCITY_VERTICAL_TRANSPORT_COMPILE_NAME,
         _DYNAMICS_TENDENCY_THETA_HORIZONTAL_ADVECTION_THETA_FINALIZATION_COMPILE_NAME,
+        _DYNAMICS_TENDENCY_MOMENTUM_MIXING_HEAT_COMPILE_NAME,
     }
     unknown = sorted(requested - allowed)
     if unknown:
@@ -6117,6 +6137,23 @@ def build_dynamics_tendency_section_ops(
                 "mpas.dynamics_tendency.theta_advection_finalization",
             )
         )
+    momentum_mixing_heat = None
+    if _DYNAMICS_TENDENCY_MOMENTUM_MIXING_HEAT_COMPILE_NAME in requested:
+        momentum_mixing_heat = maybe_compile_kernel(
+            _DYNAMICS_TENDENCY_MOMENTUM_MIXING_HEAT_COMPILE_NAME,
+            _momentum_mixing_heat_into,
+            enabled=True,
+            mode=compile_mode,
+            backend=compile_backend,
+            allow_reverse_autodiff=(
+                _DYNAMICS_TENDENCY_MOMENTUM_MIXING_HEAT_COMPILE_NAME in reverse_ad_requested
+            ),
+            specialization_key=(
+                "dynamics_tendency_section_plan",
+                stage_key,
+                "momentum_mixing_heat",
+            ),
+        )
     padded: dict[str, Callable[..., Any]] = {}
     # Forward-only plans only: section plans admitted for compiled reverse AD
     # keep calling their admitted regions and pad eagerly.
@@ -6173,6 +6210,7 @@ def build_dynamics_tendency_section_ops(
         normal_velocity_mixing_normal_velocity_finalization_u_tendency=normal_velocity_mixing_normal_velocity_finalization_u_tendency,
         vertical_velocity_horizontal_mixing_vertical_velocity_vertical_transport_w_tendency=vertical_velocity_horizontal_mixing_vertical_velocity_vertical_transport_w_tendency,
         theta_horizontal_advection_theta_finalization_theta_tendency=theta_horizontal_advection_theta_finalization_theta_tendency,
+        momentum_mixing_heat=momentum_mixing_heat,
         padded=MappingProxyType(padded),
     )
 
@@ -6314,6 +6352,19 @@ def _momentum_mixing_heat(
     return -(
         ((work * inv_area_cell_solve[:, None]) * rho_zz[cells]) * (1.0 + qtot[cells])
     ) / (cp * exner[cells])
+
+
+def _momentum_mixing_heat_into(tend_theta, tend_theta_euler, **mixing):
+    """``tend_theta`` and ``tend_theta_euler`` with the RK1 momentum-mixing heat (``_momentum_mixing_heat``, keyword
+    arguments ``mixing``) added on the solve cells. One region (``dynamics_tendency_momentum_mixing_heat_region``):
+    eagerly it is about 40 full-field kernels a call."""
+    mixing_heat = _momentum_mixing_heat(**mixing)
+    start, end = mixing["cell_solve_start"], mixing["cell_solve_end"]
+
+    def heated(tendency):
+        return torch.cat((tendency[:start], tendency[start:end] + mixing_heat, tendency[end:]))
+
+    return heated(tend_theta), heated(tend_theta_euler)
 
 
 def _dynamics_tendency_canonical_composition(
@@ -6712,8 +6763,12 @@ def _dynamics_tendency_canonical_composition(
         cell_flux_valid = (
             relation_valid if relation_valid is not None else cell_flux_valid
         )
+        cell_flux_edge_sign = _dynamics_tendency_slot_field(
+            cell_flux_edge_relation, 2, "sign"
+        )
     else:
         cell_flux_edge_relation = cell_edge_relation
+        cell_flux_edge_sign = cell_edge_sign
 
     if solve_cell_edge_relation is not None:
         solve_safe_edges = _dynamics_tendency_slot_field(
@@ -6739,14 +6794,8 @@ def _dynamics_tendency_canonical_composition(
         )
 
     if solve_local_edge_relation is not None:
-        relation_sign = _dynamics_tendency_slot_field(
-            solve_local_edge_relation, 2, "sign"
-        )
         relation_valid_weight = _dynamics_tendency_slot_field(
             solve_local_edge_relation, 7, "valid_weight"
-        )
-        solve_edge_sign = (
-            relation_sign if relation_sign is not None else solve_edge_sign
         )
         solve_edge_valid_weight = (
             relation_valid_weight
@@ -7477,12 +7526,12 @@ def _dynamics_tendency_canonical_composition(
         cell_mesh_del2_slots = None
         edge_sign = _dynamics_tendency_static_product(
             "w_mix_edge_sign",
-            (invAreaCell, cell_edge_sign, dvEdge, safe_edges, invDcEdge),
+            (invAreaCell, cell_flux_edge_sign, dvEdge, safe_edges, invDcEdge),
             (cell_start, cell_end),
             lambda: (
                 0.5
                 * invAreaCell[cell_start:cell_end].unsqueeze(1)
-                * cell_edge_sign
+                * cell_flux_edge_sign
                 * dvEdge[safe_edges]
                 * invDcEdge[safe_edges]
             ),
@@ -7713,11 +7762,11 @@ def _dynamics_tendency_canonical_composition(
         if rk_step == 1:
             theta_edge_sign = _dynamics_tendency_static_product(
                 "theta_mix_edge_sign",
-                (invAreaCell, cell_edge_sign, dvEdge, safe_cell_edges, invDcEdge),
+                (invAreaCell, cell_flux_edge_sign, dvEdge, safe_cell_edges, invDcEdge),
                 (cell_start, cell_end),
                 lambda: (
                     invAreaCell[cell_start:cell_end].unsqueeze(1)
-                    * cell_edge_sign
+                    * cell_flux_edge_sign
                     * dvEdge[safe_cell_edges]
                     * invDcEdge[safe_cell_edges]
                 ),
@@ -7860,7 +7909,7 @@ def _dynamics_tendency_canonical_composition(
     ):
         edge_sign = (
             invAreaCell[cell_start:cell_end].unsqueeze(1)
-            * cell_edge_sign
+            * cell_flux_edge_sign
             * dvEdge[safe_cell_edges]
             * invDcEdge[safe_cell_edges]
         )
@@ -8032,7 +8081,9 @@ def _dynamics_tendency_canonical_composition(
             raise RuntimeError(
                 "dynamics-tendency momentum-mixing heat requires the solve-cell edge slots and dc*dv"
             )
-        mixing_heat = _momentum_mixing_heat(
+        tend_theta_out, tend_theta_euler_out = (section_ops.momentum_mixing_heat or _momentum_mixing_heat_into)(
+            tend_theta_out,
+            tend_theta_euler_out,
             u=u,
             tend_u_pgf_solve=tend_u_pgf_solve,
             tend_u_euler_solve=tend_u_euler_out[edge_solve_start:edge_solve_end, :],
@@ -8050,18 +8101,6 @@ def _dynamics_tendency_canonical_composition(
             cell_solve_end=cell_solve_end,
             cp=cp,
         )
-
-        def heated(tendency):
-            return torch.cat(
-                (
-                    tendency[:cell_solve_start],
-                    tendency[cell_solve_start:cell_solve_end] + mixing_heat,
-                    tendency[cell_solve_end:],
-                )
-            )
-
-        tend_theta_out = heated(tend_theta_out)
-        tend_theta_euler_out = heated(tend_theta_euler_out)
     return (
         _public_output("tend_u", tend_u_solve_patch, edge_solve_start, nEdges + 1),
         _public_output(

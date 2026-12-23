@@ -45,6 +45,7 @@ from mpas_pytorch.dynamics.stencil_ops import (
     _tensor_version_or_none,
     _zero_row_slice,
     gather_rows,
+    static_index,
 )
 from mpas_pytorch.utils.checks import require_consistent_device
 
@@ -273,10 +274,6 @@ def _acoustic_step_slot_all_true(
     return metadata
 
 
-def _acoustic_step_long_index(index: torch.Tensor) -> torch.Tensor:
-    return index if index.dtype == torch.int64 else index.to(dtype=torch.int64)
-
-
 def _build_acoustic_step_connectivity_payload(
     *,
     device: torch.device,
@@ -316,8 +313,8 @@ def _build_acoustic_step_connectivity_payload(
     edge_c2 = cell2_1based - 1
     edge_c1 = edge_c1.masked_fill(~edge_valid_cells, 0)
     edge_c2 = edge_c2.masked_fill(~edge_valid_cells, 0)
-    edge_c1 = _acoustic_step_long_index(edge_c1)
-    edge_c2 = _acoustic_step_long_index(edge_c2)
+    edge_c1 = static_index(edge_c1, nCells)
+    edge_c2 = static_index(edge_c2, nCells)
     cell_solve_idx = torch.arange(
         cell_solve_start, cell_solve_end, device=device, dtype=torch.int64
     )
@@ -344,8 +341,9 @@ def _build_acoustic_step_connectivity_payload(
     active_slot_valid = edge_slots[None, :] < nEdgesOnCell[active_cells][:, None]
     active_edge_idx_valid = active_edge0 >= 0
     active_connected = active_slot_valid & active_edge_idx_valid
-    active_safe_edge_idx = _acoustic_step_long_index(
-        torch.where(active_connected, active_edge0, torch.zeros_like(active_edge0))
+    active_safe_edge_idx = static_index(
+        torch.where(active_connected, active_edge0, torch.zeros_like(active_edge0)),
+        nEdges,
     )
 
     edge_cells = gather_rows(cellsOnEdge, active_safe_edge_idx)
@@ -364,8 +362,8 @@ def _build_acoustic_step_connectivity_payload(
     active_c2 = edge_cell2 - 1
     active_c1 = active_c1.masked_fill(~edge_neighbors_valid, 0)
     active_c2 = active_c2.masked_fill(~edge_neighbors_valid, 0)
-    active_c1 = _acoustic_step_long_index(active_c1)
-    active_c2 = _acoustic_step_long_index(active_c2)
+    active_c1 = static_index(active_c1, nCells)
+    active_c2 = static_index(active_c2, nCells)
     edge_valid_all = _acoustic_step_static_all_true(edge_valid, allow_cuda_sync=True)
     edge_spec_zone_all_zero = specZoneMaskEdgeKnownAllZero or _acoustic_step_static_all_true(
         specZoneMaskEdge[edge_idx] == 0.0,

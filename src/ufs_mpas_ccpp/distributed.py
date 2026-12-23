@@ -29,6 +29,8 @@ from typing import Any, Mapping
 import torch
 import torch.distributed as dist
 from mpas_pytorch import devices
+from mpas_pytorch.cuda_graph_timestep import graph_cut, release_graphs
+from mpas_pytorch.distributed.halo import HaloPlan
 
 _SCOPE: ContextVar[Any] = ContextVar("coupled_partition_exchanger", default=None)
 
@@ -68,19 +70,18 @@ class _Layout:
     group: Any = None  # the transport's process group (None: the default group)
 
 
-_LAYOUTS: dict[int, tuple[Any, _Layout]] = {}
-
-
+# The values derived from an exchanger are kept on it, not in a table keyed by id(exchanger): a compiled region that
+# read such a table would hold this process's id as a constant and fail in another process.
 def _layout(exchanger) -> _Layout:
-    hit = _LAYOUTS.get(id(exchanger))
-    if hit is not None and hit[0] is exchanger:
-        return hit[1]
+    hit = getattr(exchanger, "_ufs_layout", None)
+    if hit is not None:
+        return hit
     device = exchanger.transport.device
     owned = tuple(ids.to(device) for ids in exchanger.owned_cell_ids)
     layout = _Layout(exchanger.transport.rank, len(owned), owned,
                      exchanger.partition.cells.global_count, max(int(ids.numel()) for ids in owned),
                      getattr(exchanger.transport, "group", None))
-    _LAYOUTS[id(exchanger)] = (exchanger, layout)
+    exchanger._ufs_layout = layout
     return layout
 
 
@@ -89,7 +90,13 @@ def _all_gather_rows(local: torch.Tensor, layout: _Layout) -> list[torch.Tensor]
     count = local.shape[0]
     padded = torch.cat((local, local.new_zeros((layout.max_owned - count, *local.shape[1:])))).contiguous()
     parts = [torch.empty_like(padded) for _ in range(layout.world_size)]
-    dist.all_gather(parts, padded, group=layout.group)
+
+    def gather() -> None:
+        dist.all_gather(parts, padded, group=layout.group)
+
+    # A recording XPU graph cuts out the transfer: each replay runs it eagerly between the graphs around it.
+    if torch.compiler.is_compiling() or not (devices.capturing(padded.device) and graph_cut(gather)):
+        gather()
     return parts
 
 
@@ -146,16 +153,99 @@ def global_rows(local: torch.Tensor, exchanger=None) -> torch.Tensor:
     return _GlobalRows.apply(local, layout)
 
 
+def _chain_plans(exchanger, layout: _Layout) -> tuple[HaloPlan, HaloPlan | None, HaloPlan | None, torch.Tensor, torch.Tensor]:
+    """The plans of ``chain_total``: the redistribution of every rank's owned rows to the ranks that hold their blocks
+    of global IDs (rank r holds IDs [r*B, (r+1)*B), B = ceil(n/world)), the one-row receive from rank r-1 and send to
+    rank r+1, and this rank's own rows of its block (source rows, block rows)."""
+    hit = getattr(exchanger, "_ufs_chain_plans", None)
+    if hit is not None:
+        return hit
+    device = exchanger.transport.device
+    rank, world, n = layout.rank, layout.world_size, layout.n_global
+    width = -(-n // world)
+    start, end = min(rank * width, n), min((rank + 1) * width, n)
+    owned = layout.owned_ids[rank].to(device=device, dtype=torch.int64)
+    solve = owned.numel()
+    order = torch.argsort(owned)  # this rank's owned rows in ascending global ID
+    block_of = owned[order] // width
+    send = {}
+    for peer in range(world):
+        rows = order[block_of == peer]
+        if peer != rank and rows.numel():
+            send[peer] = rows
+    mine = order[block_of == rank]
+    recv = {}
+    for peer in range(world):
+        if peer == rank:
+            continue
+        ids = layout.owned_ids[peer].to(device=device, dtype=torch.int64)
+        ids = torch.sort(ids[(ids >= start) & (ids < end)]).values
+        if ids.numel():
+            recv[peer] = solve + (ids - start)
+    plan = HaloPlan(rank, world, solve + (end - start), send=send, recv=recv, index_device=device)
+    first = torch.zeros(1, dtype=torch.int64, device=device)
+    # Rank r receives into row 0 of [initial, first row of its field]: a buffer made of the inputs, so that the
+    # exchange is recorded (and its reverse runs) whenever the rows or ``initial`` are differentiated, on every rank.
+    receive = HaloPlan(rank, world, 2, send={}, recv={rank - 1: first}, index_device=device) if rank else None
+    hand_on = HaloPlan(rank, world, 1, send={rank + 1: first}, recv={}, index_device=device) if rank < world - 1 else None
+    hit = exchanger._ufs_chain_plans = (plan, receive, hand_on, mine, solve + (owned[mine] - start))
+    return hit
+
+
+def chain_total(rows: torch.Tensor, initial: torch.Tensor, total, exchanger=None) -> torch.Tensor:
+    """``total(every cell's rows in global-ID order, initial)`` on every rank, from each rank's owned ``rows`` [owned
+    cells, k] (as ``global_rows``), for a ``total(rows, carry)`` that adds the rows in order after ``carry``
+    (``total(a + b, c) == total(b, total(a, c))`` bit for bit, as a sequential scan).
+
+    The rows move once: one halo exchange sends each owned row to the rank that holds its block of global IDs. Rank 0
+    totals its block after ``initial``; each next rank receives the running total from the rank before it (a one-row
+    exchange), continues through its block and hands it on; ``rank_values`` gives every rank the last rank's total.
+    ``global_rows`` would replicate every cell on every rank. The exchanges carry the derivatives (their rules),
+    everything else is native; the derivative of the replicated ``initial`` goes to rank 0's copy."""
+    exchanger = current() if exchanger is None else exchanger
+    if exchanger is None:
+        return total(rows, initial)
+    layout = _layout(exchanger)
+    owned = layout.owned_ids[layout.rank].numel()
+    if rows.ndim != 2 or rows.shape[0] != owned:
+        raise ValueError(f"chain totals require the owned cell rows as [rows, columns]: "
+                         f"{tuple(rows.shape)}, {owned} owned cells")
+    plan, receive, hand_on, mine, places = _chain_plans(exchanger, layout)
+    transport = exchanger.transport
+    field = torch.cat((rows, rows.new_zeros((plan.local_count - rows.shape[0], rows.shape[1]))))
+    field = field.index_copy(0, places, rows.index_select(0, mine))
+    if layout.world_size > 1:
+        (field,) = transport.exchange(plan, field)
+    block = field[owned:]
+    carry = initial if receive is None else transport.exchange(
+        receive, torch.cat((initial[None].to(field.dtype), field[:1])))[0][0]
+    running = total(block, carry)
+    if hand_on is not None:
+        running = transport.exchange(hand_on, running[None])[0][0]
+    return rank_values(running, exchanger)[layout.world_size - 1]
+
+
 def rank_values(local: torch.Tensor, exchanger=None) -> torch.Tensor:
     """Each rank's ``local`` stacked in rank order ([world, ...], replicated; [1, ...] on one rank)."""
     exchanger = current() if exchanger is None else exchanger
     if exchanger is None:
         return local[None]
+    return _GlobalRows.apply(local[None], _rank_layout(exchanger, local.device))
+
+
+def _rank_layout(exchanger, device: torch.device) -> _Layout:
+    """The exchanger's layout with one row per rank (rank r's row is row r), built once per device: a step replayed
+    as a CUDA graph may not copy host values to the device, so its index tensors exist before any capture."""
+    layouts = getattr(exchanger, "_ufs_rank_layouts", None)
+    if layouts is None:
+        layouts = exchanger._ufs_rank_layouts = {}
+    hit = layouts.get(str(device))
+    if hit is not None:
+        return hit
     layout = _layout(exchanger)
-    ranks = dataclasses.replace(layout, owned_ids=tuple(
-        torch.tensor([r], device=local.device) for r in range(layout.world_size)),
-        n_global=layout.world_size, max_owned=1)
-    return _GlobalRows.apply(local[None], ranks)
+    ranks = layouts[str(device)] = dataclasses.replace(layout, owned_ids=tuple(
+        torch.tensor([r], device=device) for r in range(layout.world_size)), n_global=layout.world_size, max_owned=1)
+    return ranks
 
 
 def all_ranks(flag: bool, exchanger) -> bool:
@@ -165,6 +255,20 @@ def all_ranks(flag: bool, exchanger) -> bool:
     gathered: list[Any] = [None] * exchanger.transport.world_size
     dist.all_gather_object(gathered, bool(flag), group=getattr(exchanger, "setup_group", None))
     return all(gathered)
+
+
+def window_flags(overflow: torch.Tensor, finite: torch.Tensor, exchanger) -> tuple[bool, bool]:
+    """(some rank's overflow flag is set, the boundary is finite on every rank): one sum over the ranks on the
+    transport's group and device, then one host read. Both flags travel in one integer, the
+    overflowing ranks counted below ``world + 1`` and the nonfinite ranks above (exact sums)."""
+    world = 1 if exchanger is None else exchanger.transport.world_size
+    device = overflow.device if exchanger is None else exchanger.transport.device
+    packed = (overflow.ne(0).to(torch.int64) + (world + 1) * finite.to(overflow.device).logical_not().to(torch.int64))
+    packed = packed.reshape(1).to(device)  # a one-element buffer for every backend
+    if exchanger is not None:
+        dist.all_reduce(packed, op=dist.ReduceOp.SUM, group=exchanger.transport.group)
+    value = int(packed)
+    return value % (world + 1) > 0, value // (world + 1) == 0
 
 
 def consensus_regions(regions: tuple[str, ...], exchanger) -> tuple[str, ...]:
@@ -192,6 +296,8 @@ def _owned_columns(value, *, index: torch.Tensor, n_global: int, owned: int, pat
         if (axis != 0 and len(axes) > 1) or value.shape[axis] != n_global:
             raise ValueError(f"unclassified or padded physics column axis at {path}: {tuple(value.shape)}")
         return value.index_select(axis, index.to(value.device))
+    if callable(getattr(type(value), "select_columns", None)):  # an object that lays out its own column data
+        return value.select_columns(index)                    # (MERRA-2: corners, and the source points they read)
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         changes = {}
         for field in dataclasses.fields(value):
@@ -308,8 +414,17 @@ def attach_exchanger(local_case: dict[str, Any], exchanger, *, setup_group=None)
                 or dist.get_world_size(setup_group) != dist.get_world_size()):
             raise ValueError("setup/control group must be the complete Gloo world in rank order")
     exchanger.setup_group = setup_group
+    derive_partition_values(exchanger)
     local_case["config"]["_halo_exchanger"] = exchanger
     local_case["arguments"]["config"] = local_case["config"]
+
+
+def derive_partition_values(exchanger) -> None:
+    """Make the values the numerics derive from ``exchanger`` (its layout, per-rank rows)
+    when the run binds it: a compiled region reads them as the exchanger's attributes, which then exist in every
+    process that serves the region, including one that has not run it eagerly first."""
+    _layout(exchanger)
+    _rank_layout(exchanger, exchanger.transport.device)
 
 
 # (size, rank, local rank) variables of the MPI launchers whose ranks ``launch_world`` adopts: MPICH Hydra and Cray
@@ -347,6 +462,61 @@ def launch_world(environ=None) -> int:
     return 1
 
 
+def own_triton_cache(environ=None) -> str:
+    """Give this rank its own Triton cache folder (``TRITON_CACHE_DIR``/rank<RANK>), before its first compile:
+    ranks that write one folder can read each other's half-written files."""
+    environ = os.environ if environ is None else environ
+    base = environ.get("TRITON_CACHE_DIR") or os.path.join(os.path.expanduser("~"), ".triton", "cache")
+    if os.path.basename(base.rstrip("/")) != f"rank{environ['RANK']}":
+        environ["TRITON_CACHE_DIR"] = os.path.join(base, f"rank{environ['RANK']}")
+    return environ["TRITON_CACHE_DIR"]
+
+
+def nccl_graph_register_off(environ=os.environ) -> None:
+    """Turn off NCCL's registration of buffers captured in a CUDA graph (``NCCL_GRAPH_REGISTER=0``), before this
+    process makes its first NCCL communicator (NCCL reads the variable once).
+
+    With registration, a captured transfer between GPUs of one node reads the sender's buffer directly. The halo
+    buffers of a step graph are graph-pool memory that later kernels of the graph reuse, so replays delivered wrong
+    bytes. Another value is replaced, and the replacement is printed."""
+    previous = environ.get("NCCL_GRAPH_REGISTER")
+    if previous != "0":
+        environ["NCCL_GRAPH_REGISTER"] = "0"
+        if previous is not None:
+            print(f"NCCL_GRAPH_REGISTER={previous} replaced by 0 (registered graph transfers corrupt step-graph "
+                  f"replays)", flush=True)
+
+
+# The variable that narrows a process to one device; the device runtime reads it once, when it starts.
+_VISIBLE_DEVICES = {"cuda": "CUDA_VISIBLE_DEVICES", "xpu": "ZE_AFFINITY_MASK"}
+
+
+def own_device(local: int, kind: str, environ=os.environ) -> int:
+    """Make this rank's GPU (CUDA) or tile (XPU) the only visible one, so the rank runs on device 0; return the
+    index to use (0, or ``local`` where the narrowing cannot apply).
+
+    PyTorch's compile cache keys hold each tensor's device index, so ranks on devices 0, 1, ... share no compiled
+    graph even with equal shapes. Narrowed, they do. It applies only before the device runtime starts."""
+    variable = _VISIBLE_DEVICES[kind]
+    runtime = getattr(torch, kind)
+    previous = environ.get(variable)
+    entries = previous.split(",") if previous else None
+    if entries is not None and len(entries) == 1:
+        return 0  # the launcher gave this rank its device
+    if entries is not None and local >= len(entries):
+        raise ValueError(f"local rank {local} has no device in {variable}={previous}")
+    if runtime.is_initialized():
+        return local
+    environ[variable] = entries[local] if entries is not None else str(local)
+    if runtime.device_count() == 1:
+        return 0
+    if previous is None:
+        del environ[variable]
+    else:
+        environ[variable] = previous
+    return local
+
+
 @contextlib.contextmanager
 def forecast_processes(device: str, *, timeout_seconds: int = 300):
     """Bind the launch's ranks (``launch_world``) to exclusive GPUs, with Gloo for setup and control.
@@ -366,17 +536,23 @@ def forecast_processes(device: str, *, timeout_seconds: int = 300):
         return
     if dist.is_initialized():
         raise ValueError("the CLI must own its process groups; use run_forecast for caller-owned groups")
+    own_triton_cache()
     if target.type not in ("cpu", "cuda", "xpu"):
         raise ValueError("distributed forecasts require CPU/Gloo, CUDA/NCCL or XPU/XCCL")
     backend = devices.distributed_backend(target)
     if devices.is_accelerator(target):
         local = int(os.environ["LOCAL_RANK"])
+        if local < 0 or target.index not in (None, local):
+            raise ValueError(f"each rank must use its LOCAL_RANK {target.type.upper()} device")
+        index = own_device(local, target.type)
         if not devices.available(target) or not dist.is_backend_available(backend):
             raise RuntimeError(f"{target.type.upper()} distributed forecasts require {target.type.upper()} and "
                                f"{backend.upper()}")
-        if local < 0 or local >= devices.module(target).device_count() or target.index not in (None, local):
+        if index >= devices.module(target).device_count():
             raise ValueError(f"each rank must use its LOCAL_RANK {target.type.upper()} device")
-        target = devices.set_device(torch.device(target.type, local))
+        target = devices.set_device(torch.device(target.type, index))
+    if backend == "nccl":
+        nccl_graph_register_off()
     timeout = timedelta(seconds=timeout_seconds)
     setup_group = None
     try:
@@ -392,6 +568,8 @@ def forecast_processes(device: str, *, timeout_seconds: int = 300):
         sys.stderr.flush()
         os._exit(1)
     finally:
+        if dist.is_initialized():
+            release_graphs()  # a graph that holds NCCL transfers would hold up the group's destroy
         if setup_group is not None:
             dist.destroy_process_group(setup_group)
         if dist.is_initialized():

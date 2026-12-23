@@ -23,6 +23,7 @@ from rrtmgp_radiation_torch.radiation_group import (
     CZLIMT_DAY,
     RadiationConfig,
     _longwave_absorption_v17,
+    _longwave_block_absorption,
     _longwave_sources_tensor,
     _lw_band_transport,
     _lw_down_levels,
@@ -39,6 +40,7 @@ from rrtmgp_radiation_torch.radiation_group import (
     _mcica_layer_maxrand,
     _sw_adding_levels,
     _sw_band_layer_levels,
+    _sw_block_gas_optics,
     _sw_daylit_optics,
     _sw_edge_sums,
     _sw_flux_levels,
@@ -60,7 +62,8 @@ from ufs_physics_common.compile_policy import compiled
 from ufs_physics_common import compile_policy
 from ufs_physics_common.precision import wide_dtype
 
-from .column_chunks import rows_view, run_column_chunks, run_full_batch, take, warm_due
+from . import column_chunks
+from .column_chunks import rows_view, run_column_chunks, run_full_batch, take, warm_due, warm_slice
 from .runtime_policy import (scheme_column_chunk, cycle_observers_enabled, scheme_compile_selected, step_graphs_enabled,
     sw_daylit_fraction)
 from .surface_containers import Sfcprop
@@ -89,7 +92,10 @@ compile_policy._compiled[_sw_daylit_columns] = _sw_column_regions
 # sweep blocks and the SW band layer chunks read layer slices and band rows of whole-column or whole-spectrum arrays:
 # normalization copied 9,155 of them per 60 km radiation step (85 ms of GPU kernels). The LW band transport reads
 # each band's g-point rows of the level-major inference gas optics (strided views, which normalization would copy).
-_BORROWED_INPUTS = (_longwave_absorption_v17, _longwave_sources_tensor, _sw_daylit_optics, _mcica_layer_maxrand,
+# The SW spectral blocks' gas optics read the gas columns and coordinates, as the LW absorption does.
+_BORROWED_INPUTS = (_longwave_absorption_v17, _longwave_block_absorption, _longwave_sources_tensor, _sw_daylit_optics,
+                    _sw_block_gas_optics,
+                    _mcica_layer_maxrand,
                     _mcica_layer_dcorr, _lw_down_levels, _lw_up_levels, _lw_scatter_up_levels, _lw_scatter_down_levels,
                     _lw_reflect_up_levels, _lw_response_reflectivity_levels, _lw_response_up_levels,
                     _lw_response_down_levels, _lw_finish_levels, _lw_surface_emitted_power,
@@ -307,17 +313,22 @@ class RadiationCarry:
         for name in ("upd_mf", "dwn_mf", "det_mf"):
             intdiag[name] = zeros(ncol, nlev)
         # Each field is replaced before its first read. Stable keys avoid cold-step dict guards.
+        # The diag_phys_zero reset (reset_physics_diagnostics) takes these first ones at step 1, so they are
+        # allocated: an expanded (stride 0) input there would give its compiled region a second variant at the next
+        # reset step.
+        for name in ("dlwsfci", "ulwsfci", "dswsfci", "dswsfcci", "nswsfci", "uswsfci", "psurf", "zlvl"):
+            intdiag[name] = zeros(ncol)
         zero = zeros()
-        for name in ("dlwsfci", "ulwsfci", "dswsfci", "dswsfcci", "nswsfci", "uswsfci", "psurf", "zlvl",
-                     "du_ogwcol", "dv_ogwcol", "du_oblcol", "dv_oblcol", "du_osscol", "dv_osscol",
+        for name in ("du_ogwcol", "dv_ogwcol", "du_oblcol", "dv_oblcol", "du_osscol", "dv_osscol",
                      "du_ofdcol", "dv_ofdcol"):
             intdiag[name] = zero.expand(ncol)
         # GFS_typedefs allocates these even when v1 time-averaging is disabled.
         for tag in ("ogw", "obl", "oss", "ofd"):
             for component in ("u", "v"):
                 intdiag[f"d{component}3_{tag}col"] = zero.expand(ncol)
-        for name in ("dkt", "dku", "dvdt_ogw", "dudt_obl", "dvdt_obl", "dudt_oss", "dvdt_oss",
-                     "dudt_ofd", "dvdt_ofd"):
+        for name in ("dkt", "dku"):  # also reset at step 1
+            intdiag[name] = zeros(ncol, nlev)
+        for name in ("dvdt_ogw", "dudt_obl", "dvdt_obl", "dudt_oss", "dvdt_oss", "dudt_ofd", "dvdt_ofd"):
             intdiag[name] = zero.expand(ncol, nlev)
         return cls(radtend, coupling, intdiag, zeros(ncol, nlev), zeros(ncol, nlev, 4))
 
@@ -352,10 +363,19 @@ def physics_reset_step(step_index: int, *, nszero: int) -> bool:
 
 
 def _diagnostic_reset_values(values, defaults, clear):
+    """The reset values of ``values``, and the values themselves where the device decision ``clear`` is false.
+
+    A host decision (``clear`` None) resets every column through the same ``where`` with a true mask: each result
+    then requires grad when the value it replaces does, with a zero derivative to it, as with a device decision.
+    A new tensor in its place required no grad, so under grad every region that reads a reset field compiled once
+    more for its first call after each reset (Noah-MP: ``evbs``, ``dswsfci``, ``dlwsfci``).
+    """
+    if clear is None and values:
+        clear = torch.ones((), dtype=torch.bool, device=values[0].device)
     output = []
     for value, default in zip(values, defaults):
         reset_value = torch.zeros_like(value) if default == 0.0 else torch.full_like(value, default)
-        output.append(reset_value if clear is None else torch.where(clear, reset_value, value))
+        output.append(torch.where(clear, reset_value, value))
     return tuple(output)
 
 
@@ -561,8 +581,14 @@ def radiation_group_inputs(
     copies = (compiled(_level_major_copies)
               if scheme_compile_selected("run_native_radiation") and not torch.is_grad_enabled()
               else _level_major_copies)
-    prsi, prsl, prslk, gt0, gq0, cnvw = copies(statein.prsi, statein.prsl, statein.prslk, stateout.gt0,
-                                               stateout.gq0, carry.cnvw, columns)
+    fields = (statein.prsi, statein.prsl, statein.prslk, stateout.gt0, stateout.gq0, carry.cnvw)
+    if copies is not _level_major_copies and warm_due(copies, {}) and not compile_policy.eager_regions_active():
+        # Once per radiation step: the eager first call on a slice, so the first radiation step traces the copies
+        # (_whole_mesh_region). The slice's aligned columns are its own first ones.
+        count = min(ncol, column_chunks.WARM_COLUMNS)
+        warm_slice(lambda part: copies.warm(*part, None if columns is None else columns[:count]), fields,
+                   count=count, axis=0, ncol=ncol, views=True)
+    prsi, prsl, prslk, gt0, gq0, cnvw = copies(*fields, columns)
     state.update(prsi=prsi, prsl=prsl, prslk=prslk)
     state.update(gt0=gt0, gu0=stateout.gu0.T, gv0=stateout.gv0.T)
     state.update(
@@ -640,6 +666,40 @@ def _aligned_index(ncol: int, device: torch.device) -> torch.Tensor:
     return torch.cat((torch.arange(ncol, device=device), torch.full((pad,), ncol - 1, device=device)))
 
 
+_WHOLE_MESH: dict = {}
+
+
+def _whole_mesh_region(fn):
+    """``compiled(fn)`` for a whole-mesh part of the radiation group (``_group_head``, ``_group_tail``), whose first
+    argument is the level-major state on the group's columns.
+
+    These parts run once per radiation step, so the compiled region's eager first call
+    (``compile_policy.compiled``) would take the whole first radiation step and its trace wait for the second. As the
+    column blocks do (``run_full_batch``), the eager first call runs on the first ``WARM_COLUMNS`` columns (all of
+    them on a smaller mesh; ``column_chunks.warm_slice``), so the first full call traces. The configuration and the
+    tables pass whole. The warm call's outputs are dropped: values are unchanged. One wrapper per compiled region."""
+    call = compiled(fn)
+    found = _WHOLE_MESH.get(call)
+    if found is None:
+        def run(*args):
+            if warm_due(call, {}) and not compile_policy.eager_regions_active():
+                ncol = args[0]["prsl"].shape[-1]
+                count = min(ncol, column_chunks.WARM_COLUMNS)
+                columnar = [i for i, a in enumerate(args) if not isinstance(a, (RadiationConfig,
+                                                                                 RrtmgpTableBundle))]
+
+                def warm(part):
+                    merged = list(args)
+                    for i, value in zip(columnar, part):
+                        merged[i] = value
+                    call.warm(*merged)
+                warm_slice(warm, tuple(args[i] for i in columnar), count=count, axis=-1, ncol=ncol, views=True)
+            return call(*args)
+        run.__name__ = run.__qualname__ = fn.__name__
+        found = _WHOLE_MESH[call] = run
+    return found
+
+
 def _radiation_group(inputs, config, tables, scales=None, columns=None):
     """The radiation group; with column chunks (runtime_policy.set_column_chunk) its two mains run
     their column work over chunks of that size. ``columns``: ``inputs`` are on these columns (``_aligned_index``).
@@ -669,8 +729,13 @@ def _radiation_group(inputs, config, tables, scales=None, columns=None):
 
     return run_radiation_group(inputs, config, tables=tables, sw_day_fraction=fraction, blocks=blocks,
                                       **({} if scales is None else {"parameter_scales": scales}),
-                                      region=compiled if compile_blocks and not torch.is_grad_enabled() else None,
+                                      region=_whole_mesh_region if compile_blocks and not torch.is_grad_enabled()
+                                      else None,
                                       columns=columns, day_multiple=1 if columns is None else COLUMN_ALIGNMENT)
+
+
+# The shortwave daylit capacity is a multiple of this column fraction (sw_daylit_bound).
+SW_DAYLIT_STEP = 1.0 / 16.0
 
 
 def sw_daylit_bound(previous, *, duration_seconds: int, grid: Grid, initial_date: torch.Tensor,
@@ -681,9 +746,15 @@ def sw_daylit_bound(previous, *, duration_seconds: int, grid: Grid, initial_date
     Run setup (host work, outside the numerics): for every shortwave step of the interval that
     starts at ``previous`` (the arguments of ``run_coupled_interval``), count the columns with
     ``coszen >= 0.0001`` from the same solar formulas the radiation group uses. Returns the
-    largest count plus 1 % and 512 columns, as a fraction of the columns, at most 1.0. A
-    variable-resolution mesh with a dense region in daylight gets a share above one half; the
-    bound follows it. Set it with ``runtime_policy.set_sw_daylit_fraction``.
+    largest count plus 1 % and 512 columns, as a fraction of the columns, rounded up to a multiple
+    of ``SW_DAYLIT_STEP`` (at most 1.0). A variable-resolution mesh with a dense region in daylight
+    gets a share above one half; the bound follows it. Set it with
+    ``runtime_policy.set_sw_daylit_fraction``.
+
+    The rounding makes the capacity one of 16 values whatever the start date and the rank's
+    columns, so a compile store can hold every shortwave variant a run reaches; the exact
+    count varies with both.
+    A capacity changes buffer sizes, not results.
     """
     if type(duration_seconds) is not int or duration_seconds <= 0:
         raise ValueError("daylit bound requires a positive static duration_seconds")
@@ -706,7 +777,8 @@ def sw_daylit_bound(previous, *, duration_seconds: int, grid: Grid, initial_date
             solhr=torch.fmod(phour + clock_control["initial_hour"], 24.0), sollag=sollag,
             sindec=sindec, cosdec=cosdec, deltsw=radiation_config.fhswr, deltim=radiation_config.dtf)
         most = max(most, int((coszen >= CZLIMT_DAY).sum()))
-    return min(1.0, (math.ceil(most * 1.01) + 512) / ncol)
+    share = (math.ceil(most * 1.01) + 512) / ncol
+    return min(1.0, math.ceil(share / SW_DAYLIT_STEP) * SW_DAYLIT_STEP)
 
 
 @dataclass(frozen=True)
@@ -804,39 +876,43 @@ def run_native_radiation(
     rad = dict(carry.radtend)
     for name in (*_SFC_FLUXES, "tsflw"):
         rad[name] = post[name]
+    # The carry and every tensor this call hands on keep one contiguous layout (columns, levels), as on a step
+    # without radiation: a layout that alternates would trace each region downstream twice, and a CUDA step graph
+    # needs the same layout at every step. The copy runs only where the transpose is not already contiguous.
     for name in ("htrlw", "htrsw", "lwhc", "swhc"):
-        rad[name] = post[name].T
+        rad[name] = post[name].T.contiguous()
     for name in ("semis", "sfalb"):
         rad[name] = surface[name]
     for name in ("coszen", "coszdg"):
         rad[name] = pre[name]
     if "ext550" in post:  # rrtmgp_aerosol_optics (iaerflg /= 0); zero otherwise
-        rad["ext550"] = post["ext550"].T
+        rad["ext550"] = post["ext550"].T.contiguous()
     coupling = dict(carry.coupling)
     for name in _COUPLING_SURFACE:
         if name not in ("sfcdswc", "tsfc_radtime"):
             coupling[name] = post[name]
     coupling["tsfc_radtime"] = pre["tsfc_radtime"]
-    coupling["htrlw"] = post["htrlwu"].T
+    coupling["htrlw"] = post["htrlwu"].T.contiguous()
     coupling["radiation_dp"] = statein.prsi[:, :-1] - statein.prsi[:, 1:]
     for name in ("fluxlwUP_radtime", "fluxlwDOWN_radtime", "fluxlwUP_response", "fluxlwDOWN_response"):
-        coupling[name] = lw[name].T
+        coupling[name] = lw[name].T.contiguous()
     coupling["lw_emission_radtime"] = lw["lw_emission_radtime"]
     diag = dict(carry.intdiag)
     for name in (*_TOP_FLUXES, "total_albedo"):
         diag[name] = post[name]
     for name in _CLOUD_DIAGNOSTICS:
         diag[name] = cloud[name]
-    diag["fluxr"] = post["fluxr"].T
+    diag["fluxr"] = post["fluxr"].T.contiguous()
     updated = replace(
         carry,
         radtend=rad,
         coupling=coupling,
         intdiag=diag,
-        phy_f3d=cloud["phy_f3d"].permute(2, 1, 0),
+        phy_f3d=cloud["phy_f3d"].permute(2, 1, 0).contiguous(),
     )
     stateout = Stateout(
-        post["gu0"].T, post["gv0"].T, post["gt0"].T, post["gq0"].permute(2, 1, 0)
+        post["gu0"].T.contiguous(), post["gv0"].T.contiguous(), post["gt0"].T.contiguous(),
+        post["gq0"].permute(2, 1, 0).contiguous(),
     )
     sfcprop = replace(
         sfcprop,

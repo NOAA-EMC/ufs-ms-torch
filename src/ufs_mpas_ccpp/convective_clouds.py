@@ -8,6 +8,7 @@ from math import pi
 
 import torch
 from mpas_pytorch import _torch_compat as torch_compat
+from mpas_pytorch.precision import DeviceChecks
 from ufs_physics_common.precision import wide_dtype
 
 from .containers import static_tensor
@@ -70,6 +71,7 @@ def interstitial_4(fields, *, control):
     flags = fields["otsptflag"]
     if flags.shape != (10,) or flags.dtype != torch.bool:
         raise ValueError("invalid interstitial4 transport flags")
+    checks = DeviceChecks("invalid interstitial4")  # one device assertion, one reduction per shape
     for name,value in fields.items():
         if value.device != q.device:
             raise ValueError(f"interstitial4 {name} is on a different device")
@@ -77,14 +79,14 @@ def interstitial_4(fields, *, control):
             if not working_like(value, q):
                 raise TypeError(f"interstitial4 {name} requires the working dtype {q.dtype}")
             if name != "dtend":  # pass-through diagnostic array: not re-read for finiteness
-                torch_compat.assert_async(torch.isfinite(value).all(),f"nonfinite interstitial4 {name}")
+                checks.require(torch.isfinite(value),f"nonfinite interstitial4 {name}")
     for name in ("prsl","save_tcp","spechum","save_qi"):
         if fields[name].shape != q.shape[:2]:
             raise ValueError(f"invalid interstitial4 {name} dimensions")
     for name in ("con_rd","con_eps","con_pi"):
         if fields[name].shape != ():
             raise ValueError(f"interstitial4 {name} requires a scalar tensor")
-        torch_compat.assert_async(fields[name] > 0.,f"interstitial4 {name} must be positive")
+        checks.require(fields[name] > 0.,f"interstitial4 {name} must be positive")
     processes = []
     for name in ("conv_trans","dcnv","scnv"):
         index = control["index_of_process_"+name]
@@ -96,8 +98,8 @@ def interstitial_4(fields, *, control):
     def accumulate(current, variable, source_process, enabled=True):
         target,source = indices[100+variable-1,transport],indices[100+variable-1,source_process]
         active = enabled & (target > 0) & (source > 0)
-        torch_compat.assert_async(~active | ((target <= ledger.shape[2]) & (source <= ledger.shape[2])),
-                            "interstitial4 diagnostic slot exceeds allocation")
+        checks.require(~active | ((target <= ledger.shape[2]) & (source <= ledger.shape[2])),
+                       "interstitial4 diagnostic slot exceeds allocation")
         # In place on the owned ledger: read the source and target slots, write the target only.
         address = source.to(torch.int64).clamp(1,ledger.shape[2]).reshape(1)-1
         destination = target.to(torch.int64).clamp(1,ledger.shape[2]).reshape(1)-1
@@ -124,8 +126,8 @@ def interstitial_4(fields, *, control):
 
     humidity = fields["spechum"]
     temperature = fields["save_tcp"]
-    torch_compat.assert_async(((humidity >= 0.) & (humidity < 1.) & (temperature > 0.) & (fields["prsl"] > 0.)).all(),
-                        "invalid interstitial4 humidity/temperature/pressure")
+    checks.require((humidity >= 0.) & (humidity < 1.) & (temperature > 0.) & (fields["prsl"] > 0.),
+                   "invalid interstitial4 humidity/temperature/pressure")
     old_number = q[:,:,6]
     mass = q[:,:,3]-fields["save_qi"]
     if control["convert_dry_rho"]:
@@ -141,11 +143,12 @@ def interstitial_4(fields, *, control):
         new_number = torch.clamp_min(old_number+make_ice_number(mass*density,temperature,fields["con_pi"])*inverse,0.)
     if control["ldiag3d"] and control["qdiag3d"]:
         target = indices[100+control["ntinc"]-1,transport]
-        torch_compat.assert_async(target <= ledger.shape[2],"interstitial4 ice diagnostic exceeds allocation")
+        checks.require(target <= ledger.shape[2],"interstitial4 ice diagnostic exceeds allocation")
         # Preserve the source's left-associated ledger+new-old cancellation.
         destination = target.to(torch.int64).clamp(1,ledger.shape[2]).reshape(1)-1
         held = ledger.index_select(2,destination)
         ledger.index_copy_(2,destination,torch.where(target > 0,(held+new_number[...,None])-old_number[...,None],held))
+    checks.finish()
     return dict(gq0=torch.cat((q[:,:,:6],new_number[...,None],q[:,:,7:]),dim=2),dtend=ledger)
 
 
@@ -186,12 +189,13 @@ def cnvc90(history, *, clstp, rainc, kbot, ktop, prsi):
     ncol,ninterface = prsi.shape
     if ninterface < 2 or clstp.shape != () or min(ncol,ninterface) < 1:
         raise ValueError("invalid cnvc90 dimensions")
+    checks = DeviceChecks("invalid cnvc90")  # one device assertion, one reduction per shape
     for name,value in (("clstp",clstp),("prsi",prsi),("rainc",rainc),
                        *((n,getattr(history,n)) for n in history.__dataclass_fields__)):
         shape = () if name == "clstp" else prsi.shape if name == "prsi" else (ncol,)
         if value.shape != shape or not working_like(value, prsi) or value.device != prsi.device:
             raise ValueError(f"invalid cnvc90 {name}")
-        torch_compat.assert_async(torch.isfinite(value).all(),f"nonfinite cnvc90 {name}")
+        checks.require(torch.isfinite(value),f"nonfinite cnvc90 {name}")
     for value in (kbot,ktop):
         if value.shape != (ncol,) or value.dtype not in (torch.int32,torch.int64) or value.device != prsi.device:
             raise ValueError("invalid cnvc90 integer cloud bounds")
@@ -209,8 +213,9 @@ def cnvc90(history, *, clstp, rainc, kbot, ktop, prsi):
     positive = convert & (acv > 0.)
     bottom = _nint_nonnegative(torch.where(positive,acvb,0.))
     top = _nint_nonnegative(torch.where(positive,acvt,0.))
-    torch_compat.assert_async((~positive | ((bottom >= 1) & (bottom <= ninterface) & (top >= 0) & (top < ninterface))).all(),
-                        "cnvc90 history exceeds interface bounds")
+    checks.require(~positive | ((bottom >= 1) & (bottom <= ninterface) & (top >= 0) & (top < ninterface)),
+                   "cnvc90 history exceeds interface bounds")
+    checks.finish()
     b_index = torch.where(positive,bottom-1,0).clamp(0,ninterface-1)
     t_index = torch.where(positive,top,0).clamp(0,ninterface-1)
     cloud_bottom = torch.gather(prsi,1,b_index[:,None])[:,0]

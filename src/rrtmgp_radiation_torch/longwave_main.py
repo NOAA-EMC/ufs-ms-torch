@@ -81,14 +81,20 @@ def compute_longwave_cloud_optics_byband(
     tables: RrtmgpTableBundle,
     ice_roughness_index: int | None = None,
     band_axis: int = 0,
+    band: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Compute `lw_cloud_props%cloud_optics` by band for liquid plus ice (``band_axis``: ``_interp_cloud_table``)."""
+    """Compute `lw_cloud_props%cloud_optics` by band for liquid plus ice (``band_axis``: ``_interp_cloud_table``).
+
+    ``band`` (a one-element index tensor): that band only, ``[1, nlay, ncol]``; the tables' band column is selected
+    (every element of a band reads only its own band's column, so the values are those of the all-band call)."""
 
     lwp = _to_real(cld_lwp, name="cld_lwp")
     prepared = _longwave_cloud_table_inputs(
         tables.files["lw_cloud"],
         ice_roughness_index=ice_roughness_index,
     )
+    if band is not None:
+        prepared = (*(t.index_select(1, band.to(t.device)) for t in prepared[:6]), *prepared[6:])
     liquid = _interp_cloud_table(
         lwp,
         cld_reliq,

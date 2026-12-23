@@ -28,6 +28,7 @@ from typing import Any
 
 import torch
 from mpas_pytorch import _torch_compat as torch_compat
+from mpas_pytorch.dynamics.index_proof import GPU_DEVICES
 from torch.utils import _pytree
 from torch.utils.checkpoint import _StopRecomputationError
 
@@ -190,7 +191,9 @@ _COMPILED_AD_EVIDENCE_DTYPES = ("float64", "float32")
 # Inductor options of compiles for MPS: Metal kernels take at most 31 buffer arguments, and the
 # default fusion builds kernels with more (the shader then fails to compile).
 _MPS_INDUCTOR_OPTIONS: dict[str, object] = {"max_fusion_size": 4}
-# The ordered 55-level column solves read more buffers per kernel: smaller fused groups.
+# index_proof.GPU_DEVICES: devices whose Inductor kernels are Triton (as compile_policy._GPU_TRITON). The GPU region
+# policy below (proven-index kernels without bounds asserts, the column-recurrence options) applies to each. The
+# ordered 55-level column solves read more buffers per kernel: smaller fused groups.
 _MPS_REGION_INDUCTOR_OPTIONS: dict[str, dict[str, object]] = {
     name: {"max_fusion_size": 2}
     for name in ("acoustic_step_acoustic_flux_solve_region", "acoustic_step_acoustic_flux_solve_pack_region")
@@ -1158,6 +1161,30 @@ _COMPILE_KERNEL_SPECS: tuple[CompileKernelSpec, ...] = (
         expected_callsite=(
             "atmosphere_model._init_coupled_diagnostics:coupled diagnostics and "
             "their padded embedding (between steps in prune mode); payload stays outside"
+        ),
+        stage="combined_hot",
+        cpu_evidence=(),
+        gpu_evidence=(),
+    ),
+    _candidate_helper_spec(
+        "dynamics_tendency_momentum_mixing_heat_region",
+        callable="mpas_pytorch.dynamics.dyn_tend._momentum_mixing_heat_into",
+        owning_module="dyn_tend",
+        expected_callsite=(
+            "dyn_tend._dynamics_tendency_canonical_composition:RK1 momentum-mixing heat "
+            "added to the theta tendencies (section_ops.momentum_mixing_heat)"
+        ),
+        stage="combined_hot",
+        cpu_evidence=(),
+        gpu_evidence=(),
+    ),
+    _candidate_helper_spec(
+        "dynamics_tendency_physics_energy_region",
+        callable="mpas_pytorch.dynamics.time_integration._physics_energy_rtheta_tendency_numeric",
+        owning_module="time_integration",
+        expected_callsite=(
+            "time_integration.execute_rk_step:native thermal power to the RK theta forcing "
+            "(physics_energy_to_rtheta) and its zero rows; shape checks stay outside"
         ),
         stage="combined_hot",
         cpu_evidence=(),
@@ -2384,6 +2411,14 @@ def _install_config_ad_evidence(config: Mapping[str, Any] | None) -> None:
             _INSTALLED_AD_EVIDENCE_FILES[str(path)] = (stat.st_size, stat.st_mtime_ns)
 
 
+def _code_sha256(code: types.CodeType) -> str:
+    """Digest of a code object without its file path (nested code included), so a store keys alike in every checkout."""
+    def located(value: types.CodeType) -> types.CodeType:
+        return value.replace(co_filename="", co_consts=tuple(
+            located(item) if isinstance(item, types.CodeType) else item for item in value.co_consts))
+    return hashlib.sha256(marshal.dumps(located(code))).hexdigest()
+
+
 def _qualified_callable_path(fn: CompiledFn) -> str:
     return (
         f"{getattr(fn, '__module__', type(fn).__module__)}."
@@ -2491,7 +2526,7 @@ def _static_plan_binder_identity(
         static_facts = (
             owner,
             has_varargs,
-            hashlib.sha256(marshal.dumps(fn.__code__)).hexdigest(),
+            _code_sha256(fn.__code__),
             hashlib.sha256(inspect.getsource(fn).encode("utf-8")).hexdigest(),
         )
         _COMPILE_BINDER_STATIC_CACHE[static_key] = static_facts
@@ -2635,7 +2670,7 @@ def compile_callable_identity(fn_name: str, fn: CompiledFn) -> dict[str, Any]:
         generated_kernel = spec.name
         generated_origin = spec.callable
         generated_body = body_path
-        generated_digest = hashlib.sha256(marshal.dumps(fn.__code__)).hexdigest()
+        generated_digest = _code_sha256(fn.__code__)
     if generated:
         if generated_kernel != fn_name or generated_origin != spec.callable:
             raise ValueError(
@@ -3485,13 +3520,22 @@ def _deterministic_reverse_lowering() -> Iterator[None]:
 
 
 def _deterministic_backward(result: object) -> None:
-    """Deterministic algorithms on while the compiled region's own backward node runs, restored after it."""
+    """Deterministic algorithms on while the compiled region's own backward node runs, restored after it.
+
+    Each node gets one pair of hooks. The walk from a later call's result can reach an earlier region's node, and
+    a node's hooks run in the order they were registered, so a second pair restored the first pair's setting:
+    deterministic algorithms then stayed on after the backward node, and a checkpointed cycle recomputed on CPU
+    with them on while its forward ran with them off, so every region in the recompute compiled again.
+    """
     nodes, frontier = {}, [t.grad_fn for t in _pytree.tree_leaves(result) if isinstance(t, torch.Tensor)]
     for _ in range(3):  # outputs may reach the region's node through view nodes
         frontier = [node for node in frontier if node is not None]
         nodes.update((id(node), node) for node in frontier if "CompiledFunction" in node.name())
         frontier = [parent for node in frontier for parent, _ in node.next_functions]
     for node in nodes.values():
+        if node.metadata.setdefault("deterministic_backward", False):
+            continue
+        node.metadata["deterministic_backward"] = True
         previous: list[tuple[bool, bool]] = []
 
         def before(grad_outputs: object, previous: list[tuple[bool, bool]] = previous) -> None:
@@ -3533,14 +3577,22 @@ def _compile_code_binding(value: object) -> object:
 
     Wrapper/evidence keys retain the complete binding identity. Only the code
     object is shared: Dynamo still guards and reads each new function's closure.
+    A callable's source file enters by its hash, not its absolute path, so a
+    stored region loads from any checkout or install of the same source.
+    A tensor's version counter (its in-place write history) is left out as its
+    address is: a resumed run writes static tensors that a cold run does not.
     """
     if isinstance(value, dict):
         omitted = ({"data_ptr", "version"} if value.get("kind") == "tensor" else
-                   {"identity"} if value.get("kind") == "object" else set())
+                   {"identity"} if value.get("kind") == "object" else
+                   {"source_path"} if "source_sha256" in value else set())
         return {key: _compile_code_binding(item) for key, item in value.items() if key not in omitted}
     if isinstance(value, (tuple, list)):
         if len(value) == 2 and isinstance(value[0], str) and value[0] == "pinned_tensor":
             return ("pinned_tensor",)
+        if (len(value) == 7 and isinstance(value[0], (tuple, list)) and len(value[0]) == 2
+                and value[0][0] == "pinned_tensor"):
+            value = value[:6]  # stencil_ops._tensor_version_cache_key without its version
         return tuple(_compile_code_binding(item) for item in value)
     return value
 
@@ -3666,11 +3718,11 @@ def maybe_compile_kernel(
                     default_options.update(_DIFFERENTIABLE_INDUCTOR_OPTIONS.get(fn_name, {}))
                 else:
                     default_options.update(_FORWARD_INDUCTOR_OPTIONS.get(fn_name, {}))
-                cuda_options = dict(default_options)
+                gpu_options = dict(default_options)
                 # Raw topology checks do not prove derived payload indices:
-                # CUDA bounds checks stay on except for calls whose consumed
+                # GPU bounds checks stay on except for calls whose consumed
                 # indices have a complete proof (ProvenIndexCompiled).
-                cuda_options["assert_indirect_indexing"] = True
+                gpu_options["assert_indirect_indexing"] = True
                 if fn_name in (
                     "column_ordered_factor",
                     "acoustic_step_acoustic_flux_solve_region",
@@ -3681,44 +3733,51 @@ def maybe_compile_kernel(
                     # size. Keep final packing in the region, allowing stores
                     # into output views instead of escaping per-level
                     # temporaries. Scoped to the column-recurrence regions.
-                    cuda_options["max_fusion_size"] = 2048
+                    gpu_options["max_fusion_size"] = 2048
                     # One recurrence per column: the default 1D block of 1024
                     # columns leaves too few threads in flight (60 km A100:
                     # 20,608 threads for 163,842 columns). Coordinate-descent
                     # tuning searches block/warp launch shapes; it changes how
                     # columns map to threads, never the per-column arithmetic.
-                    cuda_options["coordinate_descent_tuning"] = True
-                compiled_default = torch.compile(
-                    regional_fn, backend=backend, options=default_options
+                    gpu_options["coordinate_descent_tuning"] = True
+                from mpas_pytorch import region_compile
+
+                # A compile store holds each variant by a key that is the same in every process.
+                region_name = f"{fn_name}:{token}"
+                compiled_default = region_compile.compile_region(
+                    regional_fn, key=region_compile.region_key(f"{region_name}:default", regional_fn),
+                    backend=backend, options=default_options
                 )
-                # The CUDA and MPS variants are created on their first call, so a
+                # The GPU and MPS variants are created on their first call, so a
                 # run on one device creates exactly one compiled callable.
-                cuda_variant: list[Callable[..., object]] = []
+                gpu_variant: list[Callable[..., object]] = []
                 mps_variant: list[Callable[..., object]] = []
 
                 def compiled(*call_args: object, **call_kwargs: object) -> object:
                     call_device = _call_device_type(call_args, call_kwargs)
                     if call_device == "mps":
                         if not mps_variant:
-                            mps_variant.append(torch.compile(
-                                regional_fn, backend=backend,
+                            mps_variant.append(region_compile.compile_region(
+                                regional_fn, key=region_compile.region_key(f"{region_name}:mps", regional_fn), backend=backend,
                                 options={**default_options, **_MPS_INDUCTOR_OPTIONS,
                                          **_MPS_REGION_INDUCTOR_OPTIONS.get(fn_name, {})},
                             ))
                         return mps_variant[0](*call_args, **call_kwargs)
-                    if call_device != "cuda":
+                    if call_device not in GPU_DEVICES:
                         return compiled_default(*call_args, **call_kwargs)
-                    if not cuda_variant:
+                    if not gpu_variant:
                         from mpas_pytorch.dynamics.index_proof import (
                             ProvenIndexCompiled,
                         )
 
                         # Bounds asserts stay on unless this call's consumed
                         # indices have a complete proof (index_proof).
-                        cuda_variant.append(
-                            ProvenIndexCompiled(regional_fn, cuda_options, torch.compile)
+                        gpu_variant.append(
+                            ProvenIndexCompiled(regional_fn, gpu_options, functools.partial(
+                                region_compile.compile_region,
+                                key=region_compile.region_key(f"{region_name}:{call_device}", regional_fn)))
                         )
-                    return cuda_variant[0](*call_args, **call_kwargs)
+                    return gpu_variant[0](*call_args, **call_kwargs)
 
             else:
                 compiled = torch.compile(regional_fn, mode=mode, backend=backend)
@@ -3811,8 +3870,16 @@ def maybe_compile_kernel(
                 options["assert_indirect_indexing"] = True
             # Compile the transform in the caller's existing dual level. A
             # nested torch.func.jvp would open an unsupported second dual level.
-            jvp_variants[variant_key] = torch.compile(
-                transformed, backend=backend, options=options, fullgraph=True
+            # A compile store holds it as it does the region's other
+            # variants, by a key that is the same in every process.
+            from mpas_pytorch import region_compile
+
+            jvp_variants[variant_key] = region_compile.compile_region(
+                transformed,
+                key=region_compile.region_key(
+                    f"{fn_name}:{token}:jvp:{_cache_key_digest(variant_key)}", transformed
+                ),
+                backend=backend, options=options, fullgraph=True,
             )
             _COMPILE_RUNTIME_COUNTERS["wrapper_create"] += 1
             _COMPILE_RUNTIME_COUNTERS["wrapper_cache_miss"] += 1

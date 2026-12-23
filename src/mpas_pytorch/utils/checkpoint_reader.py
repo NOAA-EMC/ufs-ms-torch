@@ -3,8 +3,10 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Read MPAS NetCDF files (grid, initial conditions, history) into tensors."""
 
+import math
+import os
 import warnings
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Self, cast
 
@@ -200,14 +202,17 @@ class CheckpointReader:
             if index.ndim != 1 or (index.size and (index[0] < 0 or (np.diff(index) <= 0).any())):
                 raise ValueError(f"rows of {dimension} must be ascending distinct indices")
             selected[dimension] = index
-        for name in dataset.variables:
-            if names is not None and name not in names:
-                continue
+        wanted = [name for name in dataset.variables if names is None or name in names]
+        read = _classic_rows(self.filepath, dataset, wanted, selected) if selected else {}
+        for name in wanted:
             var = dataset.variables[name]
             axes = [axis for axis, dim in enumerate(var.dimensions) if dim in selected]
             if len(axes) > 1:
                 raise ValueError(f"{name} has more than one selected dimension")
-            arr = _read_rows(var, axes[0], selected[var.dimensions[axes[0]]]) if axes else var[:]
+            if name in read:
+                arr = read.pop(name)
+            else:
+                arr = _read_rows(var, axes[0], selected[var.dimensions[axes[0]]]) if axes else var[:]
             if name in validated_fields:
                 self._validate_raw_array(arr, name, dtype=dtype)
 
@@ -265,16 +270,180 @@ class CheckpointReader:
 # Standalone functions for common operations
 
 
-def _read_rows(var, axis: int, index: np.ndarray, block: int = 1 << 16):
-    """``var[..., index, ...]`` along ``axis``, reading only the blocks of ``block`` rows that hold an index."""
+_CLASSIC_TYPES = {1: "i1", 2: "S1", 3: ">i2", 4: ">i4", 5: ">f4", 6: ">f8", 7: "u1", 8: ">u2", 9: ">u4", 10: ">i8",
+                  11: ">u8"}
+# Row reads in flight per process (_classic_rows): on a parallel file system several times faster than one at a time.
+CLASSIC_READS_IN_FLIGHT = 16
+
+
+def _classic_layout(path: Path) -> dict[str, tuple[int, tuple[str, ...], str]] | None:
+    """{variable: (byte offset of its data, dimension names, big-endian dtype)} from the header of a classic-format
+    netCDF file (CDF-1, CDF-2 or CDF-5), whose variables are stored contiguously and uncompressed; None for another
+    format (netCDF-4/HDF5). A record variable's offset is that of its first record."""
+    with open(path, "rb") as f:
+        head = f.read(8)
+        if head[:3] != b"CDF" or head[3] not in (1, 2, 5):
+            return None
+        version = head[3]
+        f.seek(0)
+        size = os.fstat(f.fileno()).st_size
+        data = f.read(min(size, 1 << 20))
+        wide = version == 5  # CDF-5: 64-bit counts
+        pos = 4
+
+        def need(n):
+            nonlocal data
+            while pos + n > len(data) and len(data) < size:
+                f.seek(len(data))
+                data += f.read(min(size - len(data), 1 << 20))
+
+        def int32():
+            nonlocal pos
+            need(4)
+            value = int.from_bytes(data[pos:pos + 4], "big", signed=True)
+            pos += 4
+            return value
+
+        def count():  # NON_NEG: 32-bit, 64-bit in CDF-5
+            nonlocal pos
+            n = 8 if wide else 4
+            need(n)
+            value = int.from_bytes(data[pos:pos + n], "big", signed=True)
+            pos += n
+            return value
+
+        def name():
+            nonlocal pos
+            n = count()
+            need(n + 3)
+            text = data[pos:pos + n].decode()
+            pos += (n + 3) // 4 * 4
+            return text
+
+        def attributes():
+            nonlocal pos
+            int32()  # NC_ATTRIBUTE or ABSENT
+            for _ in range(count()):
+                name()
+                kind = int32()
+                n = count() * np.dtype(_CLASSIC_TYPES[kind]).itemsize
+                need(n + 3)
+                pos += (n + 3) // 4 * 4
+
+        count()  # number of records
+        int32()  # NC_DIMENSION or ABSENT
+        dimensions = []
+        for _ in range(count()):
+            dimensions.append(name())
+            count()
+        attributes()
+        int32()  # NC_VARIABLE or ABSENT
+        layout = {}
+        for _ in range(count()):
+            variable = name()
+            ids = [count() for _ in range(count())]
+            attributes()
+            kind = int32()
+            count()  # vsize
+            offset_bytes = 8 if version != 1 else 4  # OFFSET: 32-bit in CDF-1
+            need(offset_bytes)
+            begin = int.from_bytes(data[pos:pos + offset_bytes], "big", signed=True)
+            pos += offset_bytes
+            layout[variable] = (begin, tuple(dimensions[i] for i in ids), _CLASSIC_TYPES[kind])
+        return layout
+
+
+def _classic_rows(path: Path, dataset, names, selected: Mapping[str, np.ndarray]) -> dict[str, np.ma.MaskedArray]:
+    """The row reads of ``load_all`` for the variables of a classic-format file that allow it, as ``_read_rows``
+    returns them (same runs, values and netCDF4 masks), with ``CLASSIC_READS_IN_FLIGHT`` reads in flight: netCDF-C
+    reads one request at a time, and a rank's rows of a large mesh are hundreds of requests per field, each waiting
+    on the file system. A variable qualifies when its only selected dimension is the first one after leading
+    dimensions of length 1 (one record) and it needs no scaling or valid-range masking; the others are read by
+    ``_read_rows``. {} for a netCDF-4 file."""
+    layout = _classic_layout(path)
+    if layout is None:
+        return {}
+    plans = {}
+    for name in names:
+        var = dataset.variables[name]
+        if name not in layout or var.dtype.kind not in "iuf" or {"scale_factor", "add_offset", "valid_min", "valid_max",
+                                                                   "valid_range"} & set(var.ncattrs()):
+            continue
+        begin, dims, kind = layout[name]
+        axes = [axis for axis, dim in enumerate(dims) if dim in selected]
+        if len(axes) != 1 or any(var.shape[i] != 1 for i in range(axes[0])):
+            continue
+        axis, index = axes[0], selected[dims[axes[0]]]
+        if index.size and index[-1] >= var.shape[axis]:
+            raise ValueError(f"{name}: row {index[-1]} outside its {var.shape[axis]} rows")
+        tail = var.shape[axis + 1:]
+        row_bytes = np.dtype(kind).itemsize * math.prod(tail)
+        gap = max(1, (1 << 20) // max(row_bytes, 1))  # the runs of _read_rows
+        runs = np.split(index, np.flatnonzero(np.diff(index) > gap) + 1) if index.size else []
+        plans[name] = (begin, kind, var.shape[:axis], tail, row_bytes, runs)
+    if not plans:
+        return {}
+    from concurrent.futures import ThreadPoolExecutor
+
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        def read(job):
+            name, k = job
+            begin, kind, _, tail, row_bytes, runs = plans[name]
+            run = runs[k]
+            raw = os.pread(descriptor, int(run[-1] - run[0] + 1) * row_bytes, begin + int(run[0]) * row_bytes)
+            return name, k, np.frombuffer(raw, dtype=kind).reshape(-1, *tail)[run - run[0]]
+
+        parts = {name: [None] * len(plan[5]) for name, plan in plans.items()}
+        with ThreadPoolExecutor(CLASSIC_READS_IN_FLIGHT) as pool:
+            for name, k, value in pool.map(read, [(name, k) for name, plan in plans.items() for k in range(len(plan[5]))]):
+                parts[name][k] = value
+    finally:
+        os.close(descriptor)
+    out = {}
+    for name, (_, kind, lead, tail, _, runs) in plans.items():
+        var = dataset.variables[name]
+        native = np.dtype(kind).newbyteorder("=")
+        values = (np.concatenate(parts.pop(name)) if runs else np.zeros((0, *tail), dtype=kind)).astype(native)
+        values = values.reshape(*lead, -1, *tail)
+        out[name] = np.ma.MaskedArray(values, mask=_netcdf4_mask(var, values))
+    return out
+
+
+def _netcdf4_mask(var, values: np.ndarray) -> np.ndarray:
+    """The mask netCDF4-python's automatic masking gives ``values`` of ``var`` (no scaling, no valid range): values
+    equal to its ``missing_value`` or ``_FillValue``, else to the type's default fill value (not for bytes); NaN fill
+    values mask NaNs."""
+    attributes = set(var.ncattrs())
+    fills = []
+    if "missing_value" in attributes:
+        fills += list(np.atleast_1d(var.getncattr("missing_value")))
+    if "_FillValue" in attributes:
+        fills.append(var.getncattr("_FillValue"))
+    elif values.dtype.itemsize > 1:
+        fills.append(nc.default_fillvals[values.dtype.str[1:]])
+    mask = np.zeros(values.shape, dtype=bool)
+    for fill in fills:
+        fill = np.array(fill, dtype=values.dtype)
+        mask |= np.isnan(values) if values.dtype.kind == "f" and np.isnan(fill) else values == fill
+    return mask
+
+
+def _read_rows(var, axis: int, index: np.ndarray, gap_bytes: int = 1 << 20):
+    """``var[..., index, ...]`` along ``axis``, reading each run of wanted rows as one slice.
+
+    Two runs join into one read when the rows between them hold less than ``gap_bytes`` of ``var``: one more request
+    costs about as much as reading that many bytes. So a rank of a large mesh reads about its own rows; fixed blocks
+    of 65,536 rows read far more on a large mesh, because a rank's rows touch many blocks."""
     if index.size and index[-1] >= var.shape[axis]:
         raise ValueError(f"{var.name}: row {index[-1]} outside its {var.shape[axis]} rows")
+    row_bytes = np.dtype(var.dtype).itemsize * math.prod(n for i, n in enumerate(var.shape) if i != axis)
+    gap = max(1, gap_bytes // max(row_bytes, 1))
     parts = []
-    for first in np.unique(index // block) * block:
+    for run in np.split(index, np.flatnonzero(np.diff(index) > gap) + 1) if index.size else []:
         key = [slice(None)] * var.ndim
-        key[axis] = slice(first, min(first + block, var.shape[axis]))
-        wanted = index[(index >= first) & (index < first + block)] - first
-        parts.append(np.ma.take(var[tuple(key)], wanted, axis=axis))
+        key[axis] = slice(int(run[0]), int(run[-1]) + 1)
+        parts.append(np.ma.take(var[tuple(key)], run - run[0], axis=axis))
     if not parts:
         shape = list(var.shape)
         shape[axis] = 0
@@ -332,3 +501,41 @@ def load_checkpoint(
                 names=names,
             ),
         )
+
+
+# One reader process of ``read_at_points``: the variables argv[2:] of the file argv[1] at the points on stdin, as
+# float32 rows on stdout.
+_POINT_READER = """
+import sys
+import numpy as np
+from netCDF4 import Dataset
+points = np.frombuffer(sys.stdin.buffer.read(), dtype=np.int64)
+with Dataset(sys.argv[1]) as ds:
+    ds.set_auto_maskandscale(False)
+    for name in sys.argv[2:]:
+        field = np.asarray(ds[name][0], dtype=np.float32)
+        sys.stdout.buffer.write(field.reshape(field.shape[0], -1)[:, points].tobytes())
+"""
+
+
+def read_at_points(path: str | Path, names: Sequence[str], points: np.ndarray, readers: int = 4) -> list[np.ndarray]:
+    """The first time level of each variable ``[time, level, ...]`` of ``path`` at the flat horizontal ``points``:
+    float32 ``[level, point]``. ``readers`` processes share the variables: HDF5 decompresses a variable on one core,
+    and netCDF is not thread-safe. They import only NumPy and netCDF4."""
+    import subprocess
+    import sys
+    from concurrent.futures import ThreadPoolExecutor
+
+    flat = np.asarray(points, dtype=np.int64).tobytes()
+
+    def read(first: int) -> np.ndarray:
+        mine = names[first::readers]
+        done = subprocess.run([sys.executable, "-c", _POINT_READER, str(path), *mine], input=flat, capture_output=True)
+        if done.returncode:
+            raise RuntimeError(f"{path}: reading {', '.join(mine)} failed: {done.stderr.decode(errors='replace')}")
+        return np.frombuffer(done.stdout, dtype=np.float32).reshape(len(mine), -1, len(points))
+
+    readers = min(readers, len(names))
+    with ThreadPoolExecutor(readers) as pool:
+        parts = list(pool.map(read, range(readers)))
+    return [parts[i % readers][i // readers] for i in range(len(names))]

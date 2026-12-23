@@ -31,6 +31,7 @@ from mpas_pytorch.dynamics.stencil_ops import (
     _static_slot_all_true,
     _tensor_version_cache_key,
     gather_rows,
+    static_index,
 )
 from mpas_pytorch.utils.checks import require_consistent_device
 
@@ -168,7 +169,7 @@ def _build_small_step_perturbation_connectivity_payload(
     slot_valid = edge_slots[None, :] < nEdgesOnCell[solve_cells][:, None]
     edge_valid = (edge0 >= 0) & (edge0 < nEdges)
     valid = slot_valid & edge_valid & active_mask[:, None]
-    safe_edge = edge0.clamp(min=0, max=max(nEdges - 1, 0)).to(dtype=torch.int64)
+    safe_edge = static_index(edge0.clamp(min=0, max=max(nEdges - 1, 0)), nEdges)
     edge_sign = edgesOnCell_sign[solve_cells, :active_slot_count]
     cell_range = StaticRange("small_step_perturbation.cells", cell_start, cell_end)
     cell_edge_relation = StaticSlotRelation(

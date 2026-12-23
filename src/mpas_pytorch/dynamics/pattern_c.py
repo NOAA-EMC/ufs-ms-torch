@@ -16,6 +16,7 @@ from typing import Any, cast
 import torch
 
 from mpas_pytorch.autodiff.soft_limiter import fct_sign_pm
+from mpas_pytorch.region_compile import graph_node
 from mpas_pytorch.dynamics.stencil_ops import (
     _accumulate_ordered_slot,
     _compile_active,
@@ -23,8 +24,8 @@ from mpas_pytorch.dynamics.stencil_ops import (
     _replace_rows,
     _slot_batches,
     _slot_gather_batch,
-    _static_mask_all_true,
     gather_rows,
+    static_index,
     sum_fortran_order,
 )
 
@@ -104,12 +105,8 @@ class PatternCOperator:
         }
 
 
-def _long_index(index: torch.Tensor) -> torch.Tensor:
-    return index if index.dtype == torch.int64 else index.to(dtype=torch.int64)
-
-
-def _safe_zero_invalid(indices0: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
-    return _long_index(torch.where(valid, indices0, torch.zeros_like(indices0)))
+def _safe_zero_invalid(indices0: torch.Tensor, valid: torch.Tensor, rows: int) -> torch.Tensor:
+    return static_index(torch.where(valid, indices0, torch.zeros_like(indices0)), rows)
 
 
 def _build_pattern_c_connectivity_payload(
@@ -122,6 +119,7 @@ def _build_pattern_c_connectivity_payload(
     edge_start: int,
     edge_end: int,
     n_adv_cells_max: int,
+    n_cells: int,
 ) -> dict[str, Any]:
     """Build scalar-independent Pattern C edge stencil scaffolding."""
     edge_slice = slice(edge_start - 1, edge_end)
@@ -139,6 +137,9 @@ def _build_pattern_c_connectivity_payload(
                 edge_count, 0, dtype=torch.bool, device=scalar_field.device
             ),
             "slot_valid_matrix_all": True,
+            "ten_slots": torch.empty(
+                edge_count, 1, dtype=torch.bool, device=scalar_field.device
+            ),
             "adv_coef": adv_coefs[edge_slice, :0],
             "adv_coef_3rd": adv_coefs_3rd[edge_slice, :0],
             "use_full_width_patch_path": False,
@@ -160,28 +161,24 @@ def _build_pattern_c_connectivity_payload(
         cells = adv_cells[:, slot] - 1
         if slot >= min_valid_slots:
             valid = slot < n_adv
-            cells = _safe_zero_invalid(cells, valid)
+            cells = _safe_zero_invalid(cells, valid, n_cells)
             slot_valid_matrix_cols.append(valid)
         else:
-            cells = _long_index(cells)
+            cells = static_index(cells, n_cells)
             slot_valid_matrix_cols.append(
                 torch.ones(edge_count, dtype=torch.bool, device=scalar_field.device)
             )
         slot_cells.append(cells)
     if slot_count == 0:
-        slot_cells_matrix = adv_cells[:, :0].to(dtype=torch.int64)
+        slot_cells_matrix = static_index(adv_cells[:, :0], n_cells)
         slot_valid_matrix = torch.empty(
             edge_count, 0, dtype=torch.bool, device=scalar_field.device
         )
     else:
         slot_cells_matrix = torch.stack(slot_cells, dim=1)
         slot_valid_matrix = torch.stack(slot_valid_matrix_cols, dim=1)
-    if slot_valid_matrix.device.type == "cpu":
-        slot_valid_matrix_all = bool(
-            _static_mask_all_true(slot_valid_matrix, allow_cuda_sync=True)
-        )
-    else:
-        slot_valid_matrix_all = False
+    # The coefficients are zero at invalid slots, by a differentiable product, so no reduction needs the mask.
+    coefficient_weight = slot_valid_matrix.to(dtype=adv_coefs.dtype)
 
     use_full_width_patch_path = False
     common_full_width_row_count = 0
@@ -194,9 +191,10 @@ def _build_pattern_c_connectivity_payload(
         "min_valid_slots": min_valid_slots,
         "slot_cells_matrix": slot_cells_matrix,
         "slot_valid_matrix": slot_valid_matrix,
-        "slot_valid_matrix_all": slot_valid_matrix_all,
-        "adv_coef": adv_coefs[edge_slice, :slot_count],
-        "adv_coef_3rd": adv_coefs_3rd[edge_slice, :slot_count],
+        "slot_valid_matrix_all": True,
+        "ten_slots": (slot_valid_matrix.sum(dim=1) == 10).view(-1, 1),
+        "adv_coef": adv_coefs[edge_slice, :slot_count] * coefficient_weight,
+        "adv_coef_3rd": adv_coefs_3rd[edge_slice, :slot_count] * coefficient_weight,
         "use_full_width_patch_path": use_full_width_patch_path,
         "common_full_width_row_count": common_full_width_row_count,
         "fallback_row_count": fallback_row_count,
@@ -240,7 +238,7 @@ def _compute_pattern_c_flux_rows_view_reduce(
     return sum_fortran_order(contrib, dim=1)
 
 
-@torch.compiler.allow_in_graph
+@graph_node
 def _pattern_c_ordered_view_reduce(
     scalar_field: torch.Tensor,
     uh_sign: torch.Tensor,

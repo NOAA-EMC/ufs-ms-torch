@@ -134,7 +134,7 @@ def sfc_nst_run(fields, solhr, table, control: NSSTControl):
     rho_w = thermal.density(tsea, salinity)
     alpha, beta = thermal.rhocoef(tsea, salinity, rho_w)
     le = (2.501 - 0.00237 * tsea) * 1.0e6
-    dwat = 2.11e-5 * (f["t1"] / 273.16) ** 1.94
+    dwat = 2.11e-5 * working_power(f["t1"] / 273.16, 1.94)
     tc = f["t1"] - 273.16
     dtmp = (1.0 + 3.309e-3 * tc - 1.44e-6 * tc * tc) * 0.02411 / (rho_a * CP)
     wetc = 622.0 * le * qss / (RD * f["t1"] * f["t1"])

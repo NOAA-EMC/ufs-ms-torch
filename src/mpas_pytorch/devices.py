@@ -86,9 +86,9 @@ def current_stream(device: torch.device | str):
 
 
 def capturing(device: torch.device | str) -> bool:
-    """Whether the device's current stream is recording a CUDA graph (only CUDA records graphs in this model)."""
+    """Whether the device's current stream is recording a graph (CUDA or XPU)."""
     device = torch.device(device)
-    return device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+    return device.type in ACCELERATORS and module(device).is_current_stream_capturing()
 
 
 def device_name(device: torch.device | str) -> str | None:

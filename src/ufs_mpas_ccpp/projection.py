@@ -8,9 +8,9 @@ from __future__ import annotations
 from dataclasses import dataclass, fields, replace
 
 import torch
-from mpas_pytorch import _torch_compat as torch_compat
 from mpas_pytorch.constants import UFS_CONSTANTS, ConstantsProfile
 from mpas_pytorch.diagnostics import physics_interface_surface_pressure
+from mpas_pytorch.precision import DeviceChecks
 from ufs_physics_common.precision import working_power
 
 from .containers import NativeAtmosphere, ProjectionMesh, Statein, static_tensor
@@ -155,6 +155,8 @@ def hydrostatic_pressure(
             raise ValueError(f"{name} shape does not match rho_zz")
     if rdzw.shape != (shape[1],) or zgrid.shape != (shape[0], shape[1] + 1):
         raise ValueError("hydrostatic coordinate thickness/height extents do not match")
+    # One device assertion for these checks (DeviceChecks): one reduction per shape.
+    checks = DeviceChecks("invalid hydrostatic input")
     for name, value in (
         ("rho_zz", rho_zz),
         ("theta_m", theta_m),
@@ -164,16 +166,13 @@ def hydrostatic_pressure(
         ("zgrid", zgrid),
     ):
         _working_on_device(name, value, rho_zz.device, rho_zz.dtype)
-        torch_compat.assert_async(
-            torch.isfinite(value).all(), f"nonfinite hydrostatic {name}"
-        )
+        checks.require(torch.isfinite(value), f"nonfinite hydrostatic {name}")
     dz = zgrid[:, 1:] - zgrid[:, :-1]
-    torch_compat.assert_async((dz > 0.0).all(), "nonpositive geometric layer thickness")
-    torch_compat.assert_async(
-        (rdzw > 0.0).all(), "nonpositive coordinate reciprocal thickness"
-    )
-    torch_compat.assert_async((rho_zz > 0.0).all(), "nonpositive dry mass density")
-    torch_compat.assert_async((qv > -1.0).all(), "invalid hydrostatic water-vapor mass basis")
+    checks.require(dz > 0.0, "nonpositive geometric layer thickness")
+    checks.require(rdzw > 0.0, "nonpositive coordinate reciprocal thickness")
+    checks.require(rho_zz > 0.0, "nonpositive dry mass density")
+    checks.require(qv > -1.0, "invalid hydrostatic water-vapor mass basis")
+    checks.finish()
 
     dpdry = constants.G * rho_zz / rdzw
     water_mass = 1.0 + qv
@@ -307,17 +306,14 @@ def project_atmosphere(
     bindings = tracers.bindings[:n_apply]
     device = raw.device
     values = raw.index_select(2, static_tensor(tuple(b.mpas_index for b in bindings), dtype=torch.int64, device=device))
+    # One device assertion for the projection's checks (DeviceChecks): one reduction per shape.
+    checks = DeviceChecks("invalid projection")
     for index, binding in enumerate(bindings):
         if binding.ccpp_owned:
             value = values[..., index]
-            torch_compat.assert_async(
-                (torch.isfinite(value) & (value.abs() <= 1.0e30)).all(),
-                f"invalid MPAS tracer {binding.name}",
-            )
-            torch_compat.assert_async(
-                (value >= roundoff_floor(binding.negative_floor, value)).all(),
-                f"negative MPAS tracer {binding.name}",
-            )
+            checks.require(torch.isfinite(value) & (value.abs() <= 1.0e30), f"invalid MPAS tracer {binding.name}")
+            checks.require(value >= roundoff_floor(binding.negative_floor, value),
+                           f"negative MPAS tracer {binding.name}")
     owned_tracer = static_tensor(tuple(b.ccpp_owned for b in bindings), dtype=torch.bool, device=device)
     negative, counts, minima = _negative_tracer_statistics(values, owned_tracer)
     values = torch.where(negative, 0.0, values)
@@ -342,9 +338,7 @@ def project_atmosphere(
         constants=constants,
     )
     for name, value in (("prsl", hydrostatic.pmid), ("prsi", hydrostatic.pint)):
-        torch_compat.assert_async(
-            (torch.isfinite(value) & (value > 0.0)).all(), f"invalid projected {name}"
-        )
+        checks.require(torch.isfinite(value) & (value > 0.0), f"invalid projected {name}")
     surface_pressure = physics_interface_surface_pressure(
         nCells=owned,
         rho_zz=rho_zz,
@@ -376,9 +370,10 @@ def project_atmosphere(
     # Unowned rows (halo) keep their previous values; a fully owned domain needs no copy.
     full = owned == target.tgrs.shape[0]
     for name, active in values.items():
-        torch_compat.assert_async(torch.isfinite(active).all(), f"nonfinite projected {name}")
+        checks.require(torch.isfinite(active), f"nonfinite projected {name}")
         if not full:
             values[name] = torch.cat((active, getattr(target, name)[owned:]), dim=0)
+    checks.finish()
     return AtmosphericProjection(
         statein=replace(target, **values),
         surface_pressure=surface_pressure if owned == native.surface_pressure.shape[0] else torch.cat(

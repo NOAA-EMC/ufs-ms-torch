@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Selected physics commit followed by the maintained MPAS timestep."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -50,7 +51,43 @@ def native_boundary_supported(config: dict, device: torch.device | None = None) 
     return device is not None and torch.device(device).type == "cpu"
 
 
-def advance_physics_dynamics(
+def _synced_dycore_steps(dtp, cap_step_index, completed_dycore_steps, *, dt):
+    """The source counter sync max(prior, kdt-1), after the interval and counter checks: scalar work in one
+    compiled glue region."""
+    torch_compat.assert_async(torch.isfinite(dtp) & (dtp == dt),
+        "selected physics interval must equal the dycore timestep")
+    torch_compat.assert_async((cap_step_index >= 1) & (completed_dycore_steps >= 0)
+        & (completed_dycore_steps < 2147483647), "invalid or overflowing dycore counter")
+    return torch.maximum(completed_dycore_steps, torch.clamp_min(cap_step_index - 1, 0))
+
+
+@dataclass(frozen=True)
+class CommittedInterval:
+    """A physics commit ready for its dycore step: the first half of ``advance_physics_dynamics``.
+
+    A caller that holds the physics records (Statein, the prefix, the radiation result) can release
+    them between ``commit_physics_interval`` and ``advance_committed_interval``, so they are not live
+    through the dycore.
+    """
+
+    committed: dict[str, Any]
+    native_commit: NativeCommitResult
+    step_config: dict[str, Any]
+    synced: torch.Tensor
+    reference: torch.Tensor
+    differentiable: bool
+    shared: Mapping[str, int]
+    n_cells_solve: int
+
+
+def advance_physics_dynamics(before: dict[str, Any], surface: NativeSurface, statein, prefix, *,
+                             mesh: dict[str, Any], config: dict[str, Any], **arguments) -> PhysicsDynamicsResult:
+    """Finalize -> phase1 commit -> synchronize/refresh -> one MPAS interval (both halves at once)."""
+    interval = commit_physics_interval(before, surface, statein, prefix, mesh=mesh, config=config, **arguments)
+    return advance_committed_interval(interval, mesh=mesh, config=config)
+
+
+def commit_physics_interval(
     before: dict[str, Any],
     surface: NativeSurface,
     statein,
@@ -66,8 +103,8 @@ def advance_physics_dynamics(
     cap_step_index: torch.Tensor,
     completed_dycore_steps: torch.Tensor,
     _native_boundary_output: bool = False,
-) -> PhysicsDynamicsResult:
-    """Finalize -> phase1 commit -> synchronize/refresh -> one MPAS interval.
+) -> CommittedInterval:
+    """Finalize -> phase1 commit -> synchronize/refresh, ready for one MPAS interval.
 
     The physics interval equals config_dt: one physics call per dycore step, with no coupling
     subcycle. The authenticated commit entry selects refresh-only dycore preparation, retains
@@ -89,14 +126,10 @@ def advance_physics_dynamics(
         or not isinstance(dt, (float, int)) or isinstance(dt, bool) or dt <= 0
     ):
         raise ValueError("physics/dynamics requires a device-local timestep and static config_dt")
-    torch_compat.assert_async(torch.isfinite(dtp) & (dtp == dt),
-        "selected physics interval must equal the dycore timestep")
     for count in (cap_step_index, completed_dycore_steps):
         if count.shape != () or count.dtype != torch.int32 or count.device != reference.device:
             raise ValueError("dycore counters require device-local int32 scalars")
-    torch_compat.assert_async((cap_step_index >= 1) & (completed_dycore_steps >= 0)
-        & (completed_dycore_steps < 2147483647), "invalid or overflowing dycore counter")
-    synced = torch.maximum(completed_dycore_steps, torch.clamp_min(cap_step_index - 1, 0))
+    synced = glue(_synced_dycore_steps)(dtp, cap_step_index, completed_dycore_steps, dt=dt)
     # Do not publish a successful interval or increment its carry if integration fails.
     finalized = glue(finalize_stateout)(prefix, dtp=dtp)
     committed, native_commit = commit_mpas_state(
@@ -124,6 +157,15 @@ def advance_physics_dynamics(
     # of the previous state is an error (version counters: host metadata, no device read).
     shared = {} if differentiable else {
         n: v._version for n, v in committed.items() if isinstance(v, torch.Tensor) and before.get(n) is v}
+    return CommittedInterval(committed, native_commit, step_config, synced, reference, differentiable, shared,
+                             statein.tgrs.shape[0])
+
+
+def advance_committed_interval(interval: CommittedInterval, *, mesh: dict[str, Any],
+                               config: dict[str, Any]) -> PhysicsDynamicsResult:
+    """Run the dycore step of a committed interval (``commit_physics_interval``)."""
+    committed, step_config, reference = interval.committed, interval.step_config, interval.reference
+    dt, differentiable, shared = config["config_dt"], interval.differentiable, interval.shared
     with cost_meter.region("dycore_step"):  # a null context when the meter is off
         advanced = run_timestep(committed, mesh, config=step_config,
             dt=dt, device=reference.device, differentiable=differentiable,
@@ -131,7 +173,7 @@ def advance_physics_dynamics(
     written = sorted(n for n, version in shared.items() if committed[n]._version != version)
     if written:
         raise RuntimeError(f"the dycore's no-grad step wrote into the previous state: {written}")
-    return PhysicsDynamicsResult(advanced, native_commit, synced + 1)
+    return PhysicsDynamicsResult(advanced, interval.native_commit, interval.synced + 1)
 
 
 # Dycore work buffers and time levels that each step creates again and no later step, physics or commit
@@ -161,18 +203,20 @@ def dycore_step_config(config: dict[str, Any], mesh: dict, *, differentiable: bo
 
     Private keys stay out of the continuation identity, so one run config serves every kind of
     step. One static payload store per mesh serves every step. Differentiable steps checkpoint the
-    dycore's RK stages (``runtime_policy.dycore_checkpoint_enabled``). Compiled dycore regions run under
-    derivatives only where qualified: reverse mode with ``with_dycore_compile(reverse=True)``.
-    Forward-mode steps, and reverse-mode steps of a forward-only compiled config, run the
-    regions eagerly: the eager differentiable step, which is the reference. Persist the
-    cold-step eager override in this config so later checkpoint recomputation keeps it.
+    dycore unless the memory plan says otherwise (``runtime_policy.dycore_checkpoint_enabled``). Compiled dycore
+    regions run under derivatives only where qualified: reverse mode with ``with_dycore_compile(reverse=True)``.
+    Forward-mode steps, and reverse-mode steps of a forward-only compiled config, run the regions eagerly: the eager
+    differentiable step, which is the reference. Persist the cold-step eager override in this config so later
+    checkpoint recomputation keeps it.
     """
     # The UFS host builds the MPAS core without DO_PHYSICS: no end-of-step zeroing of negative scalars.
     step_config = {**config, "_dycore_static_payloads": _static_payloads(mesh),
                    "_step_local_fields": STEP_LOCAL_NATIVE_FIELDS if step_local_fields_enabled() else (),
                    "_zero_negative_scalars": False}
-    if differentiable and dycore_checkpoint_enabled():
-        step_config["gradient_checkpointing"] = True
+    if differentiable:
+        step_config.pop("gradient_checkpointing", None)
+        if dycore_checkpoint_enabled():
+            step_config["gradient_checkpointing"] = True
     if differentiable and config.get("config_use_torch_compile", False) and (
             forward_mode or dycore_forward_only(config) or eager_regions_active()):
         step_config["_torch_compile_suspended"] = True

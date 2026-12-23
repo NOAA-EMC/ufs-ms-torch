@@ -11,6 +11,7 @@ from dataclasses import dataclass, replace
 
 import torch
 from mpas_pytorch import _torch_compat as torch_compat
+from mpas_pytorch.precision import DeviceChecks
 from ufs_physics_common.precision import wide_dtype
 
 from .containers import static_tensor
@@ -290,6 +291,8 @@ def ozone_2015(
         raise ValueError("ozone2015 requires six complete forcing coefficients")
     if dtp.ndim != 0:
         raise ValueError("ozone2015 timestep must be a scalar tensor")
+    # One device assertion for the inputs and one for the outputs (DeviceChecks): one reduction per shape.
+    checks = DeviceChecks("invalid ozone2015 input")
     for name, value in (
         ("pressure", pressure), ("temperature", temperature),
         ("pressure thickness", pressure_thickness), ("ozone", ozone),
@@ -298,15 +301,14 @@ def ozone_2015(
         if (value.dtype not in WORKING_DTYPES or (value.ndim and value.dtype != pressure.dtype)
                 or value.device != pressure.device):
             raise ValueError(f"ozone2015 requires colocated {name} in the working dtype")
-        torch_compat.assert_async(torch.isfinite(value).all(), f"nonfinite ozone2015 {name}")
+        checks.require(torch.isfinite(value), f"nonfinite ozone2015 {name}")
     if any(value.shape != pressure.shape for value in (temperature, pressure_thickness, ozone)):
         raise ValueError("ozone2015 model field extents differ")
-    torch_compat.assert_async(
-        (pressure > 0.).all() & (temperature > 0.).all()
-        & (pressure_thickness > 0.).all() & (dtp > 0.)
-        & (log_pressure[:-1] > log_pressure[1:]).all(),
-        "invalid ozone2015 thermodynamics, timestep or descending forcing grid",
-    )
+    message = "invalid ozone2015 thermodynamics, timestep or descending forcing grid"
+    checks.require((pressure > 0.) & (temperature > 0.) & (pressure_thickness > 0.), message)
+    checks.require(dtp > 0., message)
+    checks.require(log_pressure[:-1] > log_pressure[1:], message)
+    checks.finish()
 
     logp = torch.log(pressure)
     coefficients = forcing_at_model_levels(logp, log_pressure, forcing)
@@ -338,9 +340,25 @@ def ozone_2015(
     result = {"oz": updated, "do3_dt_prd": prod[..., 0] * dtp,
               "do3_dt_ozmx": loss * (updated - prod[..., 5]) * dtp,
               "do3_dt_temp": thermal * dtp, "do3_dt_ohoz": overhead * dtp}
+    checks = DeviceChecks("invalid ozone2015 output")
     for value in result.values():
-        torch_compat.assert_async(torch.isfinite(value).all(), "nonfinite ozone2015 output")
+        checks.require(torch.isfinite(value), "nonfinite ozone2015 output")
+    checks.finish()
     return result
+
+
+def h2o_local_minimum(pressure: torch.Tensor) -> torch.Tensor:
+    """This rank's lowest log pressure of each level over its columns, [nlev] (h2ophys pmin)."""
+    return torch.log(pressure).amin(dim=0)
+
+
+def h2o_level_minimum(local_minimum: torch.Tensor) -> torch.Tensor:
+    """The lowest log pressure of each level over the columns of the source call, [nlev], from every
+    rank's ``h2o_local_minimum``: the call's columns are all cells (one decision on every rank), so on
+    a partition the ranks' minima are gathered (``rank_values``). Exact: a minimum does not depend on the order.
+    Called outside compiled regions: the gather is a process-group transfer, which a recording XPU graph cuts out
+    (``cuda_graph_timestep.graph_cut``)."""
+    return rank_values(local_minimum).amin(dim=0)
 
 
 # module_h2ophys run: real(kind_phys), parameter :: prsmax=10000.0, pmaxl=log(prsmax)
@@ -355,12 +373,14 @@ def h2o_photochemistry(
     log_pressure: torch.Tensor,
     forcing: torch.Tensor,
     dtp: torch.Tensor,
+    level_minimum: torch.Tensor,
 ) -> dict[str, torch.Tensor]:
     """ty_h2ophys%run: NRL stratospheric water-vapour photochemistry (implicit relaxation).
 
     ``forcing`` is h2opl [ncol,levh2o,ncf>=3] (production, relaxation time scale, climatological
     mixing ratio). A level gets interpolated coefficients only if the lowest log-pressure over the
-    columns of the call (the source block) is below log(prsmax); otherwise its coefficients stay zero.
+    columns of the call (the source block; ``level_minimum`` [nlev], from ``h2o_level_minimum``) is
+    below log(prsmax); otherwise its coefficients stay zero.
     A column is updated where p < prsmax and the time scale is nonzero. Returns the updated
     ``h2o`` and the optional diagnostics ``dqv_dt_prd`` and ``dqv_dt_qvmx``.
     """
@@ -373,22 +393,26 @@ def h2o_photochemistry(
         raise ValueError("h2o photochemistry requires three forcing coefficients on every level")
     if dtp.ndim != 0 or h2o.shape != pressure.shape:
         raise ValueError("invalid h2o photochemistry timestep or water-vapour extent")
+    # One device assertion for the inputs and one for the outputs (DeviceChecks): one reduction per shape.
+    checks = DeviceChecks("invalid h2o photochemistry input")
     for name, value in (("pressure", pressure), ("water vapour", h2o), ("log pressure", log_pressure),
                         ("forcing", forcing), ("timestep", dtp)):
         if (value.dtype not in WORKING_DTYPES or (value.ndim and value.dtype != pressure.dtype)
                 or value.device != pressure.device):
             raise ValueError(f"h2o photochemistry requires colocated {name} in the working dtype")
-        torch_compat.assert_async(torch.isfinite(value).all(), f"nonfinite h2o photochemistry {name}")
-    torch_compat.assert_async(
-        (pressure > 0.).all() & (dtp > 0.) & (log_pressure[:-1] > log_pressure[1:]).all(),
-        "invalid h2o photochemistry pressure, timestep or descending forcing grid",
-    )
+        checks.require(torch.isfinite(value), f"nonfinite h2o photochemistry {name}")
+    message = "invalid h2o photochemistry pressure, timestep or descending forcing grid"
+    checks.require(pressure > 0., message)
+    checks.require(dtp > 0., message)
+    checks.require(log_pressure[:-1] > log_pressure[1:], message)
+    checks.finish()
     logp = torch.log(pressure)
     coefficients = forcing_at_model_levels(logp, log_pressure, forcing)
-    # Per level, `if (pmin < pmaxl)` over the columns of the call; pmin is a reduction of values.
-    # On a partition the columns of the call are all cells (one rank's decision, on every rank).
-    interpolated = rank_values(torch.amin(logp, dim=0)).amin(dim=0) < H2O_PMAXL
-    pltc = torch.where(interpolated[None, :, None], coefficients, 0.0)
+    # Per level, `if (pmin < pmaxl)` over the columns of the call (``h2o_level_minimum``).
+    if (level_minimum.shape != pressure.shape[1:]
+            or level_minimum.dtype != pressure.dtype or level_minimum.device != pressure.device):
+        raise ValueError("h2o photochemistry requires the per-level minimum log pressure of the call")
+    pltc = torch.where((level_minimum < H2O_PMAXL)[:, None], coefficients, 0.0)
     production, scale, climatology = pltc[..., 0], pltc[..., 1], pltc[..., 2]
     nonzero = scale != 0.0
     update = (pressure < H2O_PRSMAX) & nonzero
@@ -400,6 +424,8 @@ def h2o_photochemistry(
         "dqv_dt_qvmx": torch.where(
             nonzero, (updated - climatology) * dtp / torch.where(nonzero, scale, 1.0), 0.0),
     }
+    checks = DeviceChecks("invalid h2o photochemistry output")
     for value in result.values():
-        torch_compat.assert_async(torch.isfinite(value).all(), "nonfinite h2o photochemistry output")
+        checks.require(torch.isfinite(value), "nonfinite h2o photochemistry output")
+    checks.finish()
     return result

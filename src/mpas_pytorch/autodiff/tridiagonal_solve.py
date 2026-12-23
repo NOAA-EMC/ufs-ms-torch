@@ -19,16 +19,19 @@ def _tridiag_solve_forward(
     Keep the original association at every level. Building the final tensor
     once avoids whole-array slice-scatter temporaries when Inductor functionalizes
     an in-place sweep; no parallel scan or alternative numerical equation is used.
+    The sweeps run on level-major copies, so the threads of one level read adjacent
+    columns (coalesced on a GPU, contiguous on a CPU); only the layout changes.
     """
     n_levels = a_tri.shape[1]
     if n_levels == 0:
         return rhs.clone()
-    columns = list(rhs.unbind(dim=1))
+    a_tri, alpha_tri, gamma_tri = (x.t().contiguous() for x in (a_tri, alpha_tri, gamma_tri))
+    columns = list(rhs.t().contiguous().unbind(dim=0))
     for k in range(1, n_levels):
-        columns[k] = (columns[k] - a_tri[:, k] * columns[k - 1]) * alpha_tri[:, k]
+        columns[k] = (columns[k] - a_tri[k] * columns[k - 1]) * alpha_tri[k]
     for k in range(n_levels - 1, -1, -1):
-        columns[k] = columns[k] - gamma_tri[:, k] * columns[k + 1]
-    return torch.stack(columns, dim=1)
+        columns[k] = columns[k] - gamma_tri[k] * columns[k + 1]
+    return torch.stack(columns, dim=0).t().contiguous()
 
 
 def _validate_solve_inputs(

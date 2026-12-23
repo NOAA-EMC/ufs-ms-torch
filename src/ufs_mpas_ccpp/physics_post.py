@@ -8,6 +8,7 @@ from typing import Mapping
 
 import torch
 from mpas_pytorch import _torch_compat as torch_compat
+from mpas_pytorch.precision import DeviceChecks
 
 from ufs_physics_common.compile_policy import compiled
 
@@ -52,17 +53,19 @@ def maximum_hourly_diagnostics(fields, *, reset, control):
         raise ValueError("hourly diagnostics requires a nonempty float32/float64 column/layer state")
     if reset.shape != () or reset.dtype != torch.bool or reset.device != reference.device:
         raise ValueError("hourly reset requires a device-local logical scalar")
+    checks = DeviceChecks("invalid hourly diagnostics")  # one device assertion, one reduction per shape
     for name in (*HOURLY_FIELDS, "u10m", "v10m", "pgr", "t2m", "q2m", "rain"):
         value = f[name]
         if value.shape != reference.shape[:1] or value.dtype != reference.dtype or value.device != reference.device:
             raise ValueError(f"invalid hourly diagnostic {name}")
-        torch_compat.assert_async(torch.isfinite(value).all(), f"nonfinite hourly diagnostic {name}")
+        checks.require(torch.isfinite(value), f"nonfinite hourly diagnostic {name}")
     dtp = f["dtp"]
     if dtp.shape != () or dtp.dtype != reference.dtype or dtp.device != reference.device:
         raise ValueError("hourly diagnostics requires a device-local timestep")
-    torch_compat.assert_async((dtp > 0.) & torch.isfinite(dtp)
-        & ((reference[:,0] > 0.) & (f["pgr"] > 0.) & (f["t2m"] > 35.86)).all(),
-        "invalid hourly temperature/pressure/timestep")
+    message = "invalid hourly temperature/pressure/timestep"
+    checks.require((dtp > 0.) & torch.isfinite(dtp), message)
+    checks.require((reference[:,0] > 0.) & (f["pgr"] > 0.) & (f["t2m"] > 35.86), message)
+    checks.finish()
     out = {n:f[n] for n in HOURLY_FIELDS}
     for name in ("spd10max", "u10max", "v10max", "t02max", "rh02max"):
         out[name] = torch.where(reset, -999., f[name])

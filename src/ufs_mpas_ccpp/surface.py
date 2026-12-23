@@ -103,6 +103,8 @@ def initialize_surface(
     matrix_fields = {"sh2o", "smois", "tslb", "greenfrac", "albedo12m"}
     for field in fields(native):
         value = getattr(native, field.name)
+        if value is None:  # an optional statistic the selected inputs do not read (checked where read)
+            continue
         dtype = torch.int32 if field.name in integer_fields else real
         if value.device != device or value.dtype != dtype:
             raise ValueError(f"invalid surface dtype/device: {field.name}")
@@ -483,8 +485,15 @@ def initialize_surface(
         "ol3",
         "ol4",
     )
-    hprime = [x(name) for name in terrain_names]
-    hprime.extend((theta * 180.0 / math.pi, gamma, sigma, elevation))
+    if control.gwd_inputs not in ("mpas_coupling", "gfs_v17"):
+        raise ValueError("gwd_inputs must be 'mpas_coupling' or 'gfs_v17'")
+    large = "ls" if control.gwd_inputs == "gfs_v17" else ""
+    if large and any(getattr(native, name + large) is None for name in terrain_names):
+        raise ValueError("gfs_v17 GWD inputs require the ls orographic statistics")
+    hprime = [x(name + large) for name in terrain_names]
+    # drag_suite reads elvmax as a height above the model surface (its zl); gwd_elvmax is above sea level.
+    top = torch.clamp_min(elevation - x("ter"), 0.0) if large else elevation
+    hprime.extend((theta * 180.0 / math.pi, gamma, sigma, top))
     hprime.extend(x(name + "ss") for name in terrain_names)
     set_members(torch.stack(hprime, dim=1), "hprime")
     return SurfaceInitialization(

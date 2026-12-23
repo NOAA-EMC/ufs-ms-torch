@@ -79,7 +79,7 @@ def regional_compile():
     global _regional
     previous, _regional = _regional, True
     try:
-        with compile_categories(COMPILE_CATEGORIES, recurrence_chunk_size=8):
+        with compile_categories(COMPILE_CATEGORIES, recurrence_chunk_size=32):
             yield
     finally:
         _regional = previous
@@ -121,8 +121,8 @@ def restore_compile_categories(previous: Iterable[str] | str | None) -> None:
 @contextmanager
 def compile_categories(categories: Iterable[str] | str | None, *, recurrence_chunk_size: int):
     global _recurrence_chunk_size
-    if type(recurrence_chunk_size) is not int or recurrence_chunk_size not in (4, 8):
-        raise ValueError("deep recurrence chunk size must be4 or8")
+    if type(recurrence_chunk_size) is not int or recurrence_chunk_size not in (4, 8, 16, 32):
+        raise ValueError("deep recurrence chunk size must be 4, 8, 16 or 32")
     previous_size = _recurrence_chunk_size
     previous = set_compile_categories(categories)
     _recurrence_chunk_size = recurrence_chunk_size

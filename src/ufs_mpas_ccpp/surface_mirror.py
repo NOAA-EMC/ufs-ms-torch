@@ -8,7 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass, fields, replace
 
 import torch
-from mpas_pytorch import _torch_compat as torch_compat
+from mpas_pytorch.precision import DeviceChecks
 
 from .projection import _working_on_device
 from .surface_containers import NativeSurface, Sfcprop
@@ -106,19 +106,15 @@ def mirror_surface(
     skin_upper = torch.where(
         land, torch.full_like(skin, 400.0), torch.full_like(skin, 350.0)
     )
-    torch_compat.assert_async(
-        (torch.isfinite(skin) & (skin >= 150.0) & (skin <= skin_upper)).all(),
-        "invalid CCPP surface temperature",
-    )
-    torch_compat.assert_async(
-        (
-            ~ocean
-            | (
-                torch.isfinite(sfcprop.tsfco[:n])
-                & (sfcprop.tsfco[:n] >= 150.0)
-                & (sfcprop.tsfco[:n] <= 350.0)
-            )
-        ).all(),
+    checks = DeviceChecks("invalid CCPP surface")  # one device assertion, one reduction per shape
+    checks.require(torch.isfinite(skin) & (skin >= 150.0) & (skin <= skin_upper), "invalid CCPP surface temperature")
+    checks.require(
+        ~ocean
+        | (
+            torch.isfinite(sfcprop.tsfco[:n])
+            & (sfcprop.tsfco[:n] >= 150.0)
+            & (sfcprop.tsfco[:n] <= 350.0)
+        ),
         "invalid CCPP sea-surface temperature",
     )
     sst = torch.where(ocean, sfcprop.tsfco[:n], native.sst[:n])
@@ -133,16 +129,14 @@ def mirror_surface(
     snowc = torch.where(
         land, sfcprop.sncovr[:n], torch.where(ice, sfcprop.sncovr_ice[:n], 0.0)
     )
-    torch_compat.assert_async(
-        (
-            torch.isfinite(snow)
-            & (snow >= 0.0)
-            & torch.isfinite(snowh)
-            & (snowh >= 0.0)
-            & torch.isfinite(snowc)
-            & (snowc >= 0.0)
-            & (snowc <= 1.0)
-        ).all(),
+    checks.require(
+        torch.isfinite(snow)
+        & (snow >= 0.0)
+        & torch.isfinite(snowh)
+        & (snowh >= 0.0)
+        & torch.isfinite(snowc)
+        & (snowc >= 0.0)
+        & (snowc <= 1.0),
         "invalid CCPP snow state",
     )
     levels = min(
@@ -156,23 +150,22 @@ def mirror_surface(
     smc, slc, stc = (
         getattr(sfcprop, name)[:n, :levels] for name in ("smc", "slc", "stc")
     )
-    torch_compat.assert_async(
-        (
-            ~land[:, None]
-            | (
-                torch.isfinite(smc)
-                & torch.isfinite(slc)
-                & torch.isfinite(stc)
-                & (smc >= 0.0)
-                & (smc <= 1.0)
-                & (slc >= 0.0)
-                & (slc <= smc + 1.0e-12)
-                & (stc >= 150.0)
-                & (stc <= 400.0)
-            )
-        ).all(),
+    checks.require(
+        ~land[:, None]
+        | (
+            torch.isfinite(smc)
+            & torch.isfinite(slc)
+            & torch.isfinite(stc)
+            & (smc >= 0.0)
+            & (smc <= 1.0)
+            & (slc >= 0.0)
+            & (slc <= smc + 1.0e-12)
+            & (stc >= 150.0)
+            & (stc <= 400.0)
+        ),
         "invalid CCPP soil state",
     )
+    checks.finish()
 
     def scalar_copy(value: torch.Tensor, active: torch.Tensor) -> torch.Tensor:
         return torch.cat((active, value[n:]), dim=0)

@@ -8,6 +8,7 @@ import math
 
 import torch
 from mpas_pytorch import _torch_compat as torch_compat
+from mpas_pytorch.precision import DeviceChecks
 
 from sa_tke_edmf_torch.diagnostics import add_diagnostic_
 from .containers import assert_all_finite
@@ -22,7 +23,7 @@ from .physics_prefix import PhysicsPrefixResult
 from ufs_physics_common.compile_policy import compiled, stored
 from ufs_physics_common.precision import working_power
 
-from .column_chunks import run_column_chunks
+from .column_chunks import run_column_chunks, run_full_batch, warm_due
 from .runtime_policy import (glue, column_chunk, scheme, scheme_column_chunk,
                              scheme_compile_selected, tempo_sedimentation_compaction)
 from .precision import working_like
@@ -43,12 +44,25 @@ def tempo_parameter_scales(parameter_scales):
 
 def apply_tempo(statein,prefix,*,tables,min_layer_depth,control,scales=None):
     """Keep persistent container updates outside the compiled TEMPO tensor region."""
+    # The call index stays outside the region: in the source its first call only starts the aerosol fields, which the
+    # binding refuses (_tempo_tendencies), so a region that read it would compile the same graph twice.
+    if type(control["tempo_call_index"]) is not int:
+        raise TypeError("TEMPO requires static tempo_call_index")
+    if control["tempo_call_index"] < 1:
+        raise ValueError("TEMPO call index must be positive")
     work,diagnostics = prefix.interstitial,prefix.carry.intdiag
     precipitation = tuple(work[name] for name in ("prcpmp","rainmp","icemp","snowmp","graupelmp"))
-    call = (compiled(_tempo_tendencies) if column_chunk() is None and scheme_compile_selected("apply_tempo")
-            else _tempo_tendencies)
-    ten_t,result = call(statein,prefix.stateout.gq0,prefix.stateout.gt0,precipitation,
-        diagnostics["refl_10cm"],tables=tables,min_layer_depth=min_layer_depth,control=control,scales=scales)
+    region = (compiled(_tempo_tendencies) if column_chunk() is None and scheme_compile_selected("apply_tempo")
+              else None)
+    args = (statein,prefix.stateout.gq0,prefix.stateout.gt0,precipitation,diagnostics["refl_10cm"])
+    options = dict(tables=tables,min_layer_depth=min_layer_depth,control=control,scales=scales)
+    if region is None:
+        ten_t,result = _tempo_tendencies(*args,**options)
+    else:
+        # The region's eager first call (table caches) runs on WARM_COLUMNS columns, as the radiation's and the
+        # column-block kernels' do: on the whole batch it would set the forecast's device peak.
+        ten_t,result = run_full_batch(lambda columns: region(*columns,**options),args,ncol=statein.tgrs.shape[0],
+            axis=0,warm=lambda columns: region.warm(*columns,**options),pending=warm_due(region,options))
     updated = replace(prefix,interstitial={**work,"ten_t":ten_t,
         "ten_u":result.ten_u,"ten_v":result.ten_v,"ten_q":result.ten_q,
         "prcpmp":result.prcp,"rainmp":result.rain,"icemp":result.ice,
@@ -61,19 +75,15 @@ def apply_tempo(statein,prefix,*,tables,min_layer_depth,control,scales=None):
 def _tempo_tendencies(statein,q,t,precipitation,refl_10cm,*,tables,min_layer_depth,control,scales=None):
     """Run the existing TEMPO wrapper/core/limiter on live shallow-post state.
 
-    The source's local initialized itimestep is one on its first call. It
-    increments once per wrapper call, not per inner sedimentation step.
     ``scales``: the TEMPO parameter scales by core name (``tempo_parameter_scales``; 1-element
     views from ``parameters.region_views``, or 0-d tensors, beside ``control``, which takes static
     values only); None: no op.
     """
-    for name in ("imp_physics","ntrac","tempo_call_index"):
+    for name in ("imp_physics","ntrac"):
         if type(control[name]) is not int:
             raise TypeError(f"TEMPO requires static {name}")
     if control["imp_physics"] != 88 or control["ntrac"] != 10:
         raise NotImplementedError("TEMPO binding selects the ten-tracer cap")
-    if control["tempo_call_index"] < 1:
-        raise ValueError("TEMPO call index must be positive")
     for name in ("ltaerosol","lthailaware","convert_dry_rho","lradar","semi_sedi","tempo_mp_is_init"):
         if type(control[name]) is not bool:
             raise TypeError(f"TEMPO requires static {name}")
@@ -92,21 +102,24 @@ def _tempo_tendencies(statein,q,t,precipitation,refl_10cm,*,tables,min_layer_dep
         qs=q[:,:,4],qg=q[:,:,5],ni=q[:,:,6],nr=q[:,:,7],tgrs=t,
         prsl=statein.prsl,prsi=statein.prsi,phii=statein.phii,omega=statein.vvl,
         refl_10cm=refl_10cm,prslk=statein.prslk)
+    # One device assertion for the inputs and one for the outputs (DeviceChecks): one reduction per shape.
+    checks = DeviceChecks("invalid TEMPO input")
     for name,value in profiles.items():
         shape = (t.shape[0],t.shape[1]+1) if name in ("phii", "prsi") else t.shape
         if value.shape != shape or value.dtype != t.dtype or value.device != t.device:
             raise ValueError(f"invalid TEMPO {name} allocation")
-        torch_compat.assert_async(torch.isfinite(value).all(),f"nonfinite TEMPO {name}")
+        checks.require(torch.isfinite(value),f"nonfinite TEMPO {name}")
     for name,value in zip(("prcp","rain","ice","snow","graupel"),precipitation):
         if value.shape != t.shape[:1] or value.dtype != t.dtype or value.device != t.device:
             raise ValueError(f"invalid TEMPO {name} allocation")
-        torch_compat.assert_async(torch.isfinite(value).all(),f"nonfinite TEMPO {name}")
+        checks.require(torch.isfinite(value),f"nonfinite TEMPO {name}")
         profiles[name] = value
     dz = (statein.phii[:,1:]-statein.phii[:,:-1])/mp_tempo.CON_G
-    torch_compat.assert_async((dz >= min_layer_depth).all(),"TEMPO live layer violates prepared depth bound")
-    torch_compat.assert_async(((q[:,:,0] >= 0.) & (q[:,:,0] < 1.) & (t > 0.) & (statein.prsl > 0.)
-                        & (statein.tgrs > 0.) & (statein.qgrs[:,:,0] >= 0.) & (statein.qgrs[:,:,0] < 1.)).all(),
-                        "invalid TEMPO humidity/temperature/pressure")
+    checks.require(dz >= min_layer_depth,"TEMPO live layer violates prepared depth bound")
+    checks.require((q[:,:,0] >= 0.) & (q[:,:,0] < 1.) & (t > 0.) & (statein.prsl > 0.)
+                   & (statein.tgrs > 0.) & (statein.qgrs[:,:,0] >= 0.) & (statein.qgrs[:,:,0] < 1.),
+                   "invalid TEMPO humidity/temperature/pressure")
+    checks.finish()
     profiles.pop("prslk")
     # The static substep bounds follow fall-speed ceilings (runtime_policy "bound"); a column needing
     # more substeps sets region tempo.bound.<kind> and the interval driver reruns the step one ceiling
@@ -119,7 +132,7 @@ def _tempo_tendencies(statein,q,t,precipitation,refl_10cm,*,tables,min_layer_dep
     result = _tempo_core(profiles,dict(dtp=control["dtp"],dt_inner=control["dt_inner"],
         min_layer_depth=min_layer_depth,tables=tables,semi_sedi=control["semi_sedi"],
         convert_dry_rho=control["convert_dry_rho"],do_radar_ref=control["lradar"],
-        itimestep=control["tempo_call_index"],sedimentation_compaction=tiers,
+        sedimentation_compaction=tiers,
         semi_lagrangian_window_sources=policy["window"] if "window" in policy else None,
         lane_compaction=dict(policy["lanes"]) if "lanes" in policy else None,
         max_sedimentation_fall_speed=(ceilings["rain_graupel"] if "rain_graupel" in ceilings
@@ -134,11 +147,36 @@ def _tempo_tendencies(statein,q,t,precipitation,refl_10cm,*,tables,min_layer_dep
         **({} if scales is None else {"parameter_scales": scales})))
     if torch_native.SEDIMENTATION_SUBSTEP_OVERFLOW not in result.diagnostics:
         raise RuntimeError("TEMPO omitted its required sedimentation overflow diagnostic")
+    result = _finite_when_overflowed(result)
     ten_t = mp_tempo.mp_tempo_post_run(result.ten_t,statein.prslk,control["ttendlim"])
+    checks = DeviceChecks("invalid TEMPO output")
     for name in ("ten_q","ten_t","ten_u","ten_v","prcp","rain","ice","snow","graupel","sr","refl_10cm"):
-        torch_compat.assert_async(torch.isfinite(getattr(result,name)).all(),f"nonfinite TEMPO output {name}")
-    torch_compat.assert_async(torch.isfinite(ten_t).all(),"nonfinite TEMPO limited temperature tendency")
+        checks.require(torch.isfinite(getattr(result,name)),f"nonfinite TEMPO output {name}")
+    checks.require(torch.isfinite(ten_t),"nonfinite TEMPO limited temperature tendency")
+    checks.finish()
     return ten_t,result
+
+
+def _finite_when_overflowed(result):
+    """``result`` with the non-finite values of an overflowed call set to 0; a call without overflow unchanged.
+
+    An overflowed call (``result.compaction_overflow``) is not exact: the driver discards it and runs the physics
+    again one rung up (``cycle._run_capacity_region``, ``cycle._run_coupled_operation``; ``on_overflow="assert"``
+    stops the run). The lanes beyond a buffer can leave its outputs non-finite. The finite checks after this, in
+    TEMPO's wrapper and in the schemes after it, would stop the run before that rerun. A call without overflow keeps
+    every value and every check.
+    """
+    overflowed = result.compaction_overflow
+
+    def finite(value):
+        if not (isinstance(value, torch.Tensor) and value.is_floating_point()):
+            return value
+        return torch.where(overflowed, torch.nan_to_num(value, nan=0., posinf=0., neginf=0.), value)
+
+    return replace(result, tendencies={name: finite(value) for name, value in result.tendencies.items()},
+                   diagnostics={name: finite(value) for name, value in result.diagnostics.items()},
+                   **{name: finite(getattr(result, name)) for name in
+                      ("ten_q", "ten_t", "ten_u", "ten_v", "prcp", "rain", "graupel", "ice", "snow", "sr", "refl_10cm")})
 
 
 def _tempo_core(profiles,static):
@@ -345,7 +383,13 @@ def run_microphysics_sequence(statein, grid, prefix, *, hpbl, ud_mf, prevsq,
     The caller owns projection/ozone preparation and the final native commit.
     Persistent updraft and cloud history enter and leave this sequence unchanged
     except for their source updates. No cold initialization occurs here.
+
+    ``prefix`` may come as a one-element list, which the sequence empties: the caller then holds no reference
+    to the entry, so its Stateout, tendencies and clw are freed once convection replaces them. Each superseded
+    stage result is released at its last read.
     """
+    if isinstance(prefix, list):
+        prefix = prefix.pop()
     if type(tempo_control["dtp"]) not in (int, float):
         raise TypeError("microphysics sequence requires a static TEMPO timestep")
     torch_compat.assert_async(dtp == tempo_control["dtp"],
@@ -359,13 +403,17 @@ def run_microphysics_sequence(statein, grid, prefix, *, hpbl, ud_mf, prevsq,
         parameter_scales=parameter_scales)
     clouds, history = prepare_convective_clouds(statein, shallow.prefix,
         cloud_history, clstp=clstp, dtidx=dtidx, control=cloud_control)
+    ud_mf = shallow.ud_mf
+    prefix = deep = shallow = None
     tempo_scales = parameters.region_views(tempo_parameter_scales(parameter_scales), statein.tgrs)
     tempo, _ = apply_tempo(statein, clouds, tables=tables,
         min_layer_depth=min_layer_depth, control=tempo_control,
         **({} if tempo_scales is None else {"scales": tempo_scales}))
+    clouds = None
     post = glue(apply_microphysics_post)(statein, grid, tempo, dtp=dtp, frain=frain,
         dtidx=dtidx, control=post_control)
+    tempo = None
     final = finish_microphysics(statein, post, dtp=dtp, kdt=kdt,
         avg_max_length=avg_max_length, dtidx=dtidx, is_photochem=is_photochem,
         control=tail_control)
-    return MicrophysicsSequenceResult(final, shallow.ud_mf, history)
+    return MicrophysicsSequenceResult(final, ud_mf, history)

@@ -18,78 +18,85 @@ from sa_tke_edmf_torch.tracers import caloric_indices, satmedmf_hydrometeor_indi
 CV_VAPOR = water_heat_capacities(cp=CP, rd=RD, rv=RV)[0]
 CP_VAPOR = CV_VAPOR + RV
 
-def _tridin_heat_tracers(lower: torch.Tensor, diagonal: torch.Tensor, upper: torch.Tensor, rhs_heat: torch.Tensor, rhs_tracers: torch.Tensor, *previous: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def _tridin_tracers(lower: torch.Tensor, diagonal: torch.Tensor, upper: torch.Tensor, rhs: torch.Tensor, *first_rows: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The solved tracers [ncol, level, tracer], and the upper rows and factors of the Thomas matrix for
+    ``_tridin_heat``."""
     KM = diagonal.shape[0]
-    # Level-major rows (``_heat_tracer_system_rhs`` writes them, with the first sweep row in ``previous``): each
+    # Level-major rows (``_heat_tracer_system_rhs`` writes them, with the first sweep row in ``first_rows``): each
     # sweep step reads one contiguous row ([ncol] or [ncol, ntrac]) per operand. The joins and end rows are
     # compiled regions around the compiled level blocks (eager, they would be strided copies and cats).
-    pieces = [[value[None]] for value in previous]
+    pieces = [[value[None]] for value in first_rows]
+    previous_upper, _, previous = first_rows
     for first in range(1, KM - 1, 4):
         stop = min(first + 4, KM - 1)
         result = run_compile_island(
-            "tridiagonal", "heat_forward_levels", _heat_forward_levels,
-            lower[first - 1:stop - 1], diagonal[first:stop], upper[first:stop],
-            rhs_heat[first:stop], rhs_tracers[first:stop], *previous,
+            "tridiagonal", "tracer_forward_levels", _tracer_forward_levels,
+            lower[first - 1:stop - 1], diagonal[first:stop], upper[first:stop], rhs[first:stop], previous_upper, previous,
         )
         for rows, value in zip(pieces, result, strict=True):
             rows.append(value)
-        previous = tuple(value[-1] for value in result)
-    upper_rows, heat_rows, tracer_rows, below_heat, below_tracers = run_compile_island(
-        "tridiagonal", "heat_forward_join", _heat_forward_join, tuple(map(tuple, pieces)), diagonal[KM - 1],
-        lower[KM - 2], rhs_heat[KM - 1], rhs_tracers[KM - 1])
-    heat_pieces, tracer_pieces = [below_heat[None]], [below_tracers[None]]
+        previous_upper, previous = result[0][-1], result[2][-1]
+    upper_rows, factors, tracer_rows, below = run_compile_island(
+        "tridiagonal", "tracer_forward_join", _tracer_forward_join, tuple(map(tuple, pieces)), diagonal[KM - 1],
+        lower[KM - 2], rhs[KM - 1])
+    solved = [below[None]]
     for stop in range(KM - 1, 0, -4):
         first = max(0, stop - 4)
-        heat, tracers = run_compile_island(
-            "tridiagonal", "heat_backward_levels", _heat_backward_levels,
-            upper_rows[first:stop], heat_rows[first:stop], tracer_rows[first:stop],
-            below_heat, below_tracers,
+        tracers = run_compile_island(
+            "tridiagonal", "tracer_backward_levels", _tracer_backward_levels,
+            upper_rows[first:stop], tracer_rows[first:stop], below,
         )
-        heat_pieces.append(heat)
-        tracer_pieces.append(tracers)
-        below_heat, below_tracers = heat[0], tracers[0]
-    return run_compile_island("tridiagonal", "heat_backward_join", _heat_backward_join,
-                              tuple(reversed(heat_pieces)), tuple(reversed(tracer_pieces)))
+        solved.append(tracers)
+        below = tracers[0]
+    tracers = run_compile_island("tridiagonal", "tracer_backward_join", _tracer_backward_join, tuple(reversed(solved)))
+    return tracers, upper_rows, factors
 
 
-def _heat_forward_join(pieces, diagonal_last, lower_last, rhs_heat_last, rhs_tracers_last):
-    upper_rows, heat_rows, tracer_rows = (torch.cat(rows, dim=0) for rows in pieces)
-    previous = (upper_rows[-1], heat_rows[-1], tracer_rows[-1])
-    fk = 1.0 / (diagonal_last - lower_last * previous[0])
-    below_heat = fk * (rhs_heat_last - lower_last * previous[1])
-    below_tracers = fk[:, None] * (rhs_tracers_last - lower_last[:, None] * previous[2])
-    return upper_rows, heat_rows, tracer_rows, below_heat, below_tracers
+def _tracer_forward_join(pieces, diagonal_last, lower_last, rhs_last):
+    upper_rows, factors, tracer_rows = (torch.cat(rows, dim=0) for rows in pieces)
+    factor = 1.0 / (diagonal_last - lower_last * upper_rows[-1])
+    below = factor[:, None] * (rhs_last - lower_last[:, None] * tracer_rows[-1])
+    return upper_rows, torch.cat((factors, factor[None]), dim=0), tracer_rows, below
 
 
-def _heat_backward_join(heat_pieces, tracer_pieces):
-    return (torch.cat(heat_pieces, dim=0).t().contiguous(),
-            torch.cat(tracer_pieces, dim=0).movedim(0, 1).contiguous())
+def _tracer_backward_join(pieces):
+    return torch.cat(pieces, dim=0).movedim(0, 1).contiguous()
 
 
-def _heat_forward_levels(lower, diagonal, upper, rhs_heat, rhs_tracers,
-                          previous_upper, previous_heat, previous_tracers):
-    upper_rows, heat_rows, tracer_rows = [], [], []
+def _tracer_forward_levels(lower, diagonal, upper, rhs, previous_upper, previous):
+    upper_rows, factors, tracer_rows = [], [], []
     for k in range(diagonal.shape[0]):
         factor = 1.0 / (diagonal[k] - lower[k] * previous_upper)
         previous_upper = factor * upper[k]
-        previous_heat = factor * (rhs_heat[k] - lower[k] * previous_heat)
-        previous_tracers = factor[:, None] * (rhs_tracers[k] - lower[k][:, None] * previous_tracers)
+        previous = factor[:, None] * (rhs[k] - lower[k][:, None] * previous)
         upper_rows.append(previous_upper)
-        heat_rows.append(previous_heat)
-        tracer_rows.append(previous_tracers)
-    return tuple(torch.stack(rows, dim=0) for rows in (upper_rows, heat_rows, tracer_rows))
+        factors.append(factor)
+        tracer_rows.append(previous)
+    return tuple(torch.stack(rows, dim=0) for rows in (upper_rows, factors, tracer_rows))
 
 
-def _heat_backward_levels(upper, heat, tracers, below_heat, below_tracers):
+def _tracer_backward_levels(upper, tracers, below):
     # Bounded outputs prevent a 54-level/9-tracer fused kernel's 12-16 KiB thread stack.
-    heat_rows, tracer_rows = [], []
+    rows = []
     for k in range(upper.shape[0] - 1, -1, -1):
-        below_heat = heat[k] - upper[k] * below_heat
-        below_tracers = tracers[k] - upper[k][:, None] * below_tracers
-        heat_rows.append(below_heat)
-        tracer_rows.append(below_tracers)
-    return (torch.stack(list(reversed(heat_rows)), dim=0),
-            torch.stack(list(reversed(tracer_rows)), dim=0))
+        below = tracers[k] - upper[k][:, None] * below
+        rows.append(below)
+    return torch.stack(list(reversed(rows)), dim=0)
+
+
+def _tridin_heat(lower, factors, upper_rows, rhs):
+    """Heat [ncol, level] from the factorization of ``_tridin_tracers``: the matrix is the tracers' own."""
+    value = factors[0] * rhs[0]
+    rows = [value]
+    for k in range(1, factors.shape[0]):
+        value = factors[k] * (rhs[k] - lower[k - 1] * value)
+        rows.append(value)
+    solved = [value]
+    for k in range(factors.shape[0] - 2, -1, -1):
+        value = rows[k] - upper_rows[k] * value
+        solved.append(value)
+    return torch.stack(list(reversed(solved)), dim=0).t().contiguous()
+
 
 def _mass_flux_bounds(pcnvflg: torch.Tensor, scuflg: torch.Tensor, kpbl: torch.Tensor, mrad: torch.Tensor, krad: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     device = kpbl.device
@@ -286,7 +293,7 @@ def _heat_tracer_system_rhs(q1: torch.Tensor, t1: torch.Tensor, delp: torch.Tens
     # The Thomas sweep's first row.
     fk = 1.0 / diagonal[0]
     return (lower, diagonal, upper, rhs_heat, rhs_tracers,
-            fk * upper[0], fk * rhs_heat[0], fk[:, None] * rhs_tracers[0])
+            fk * upper[0], fk, fk[:, None] * rhs_tracers[0])
 
 def _native_temperature(q, temperature, anchor, liquid_indices, ice_indices):
     """Recover physical temperature on the frozen PBL pressure-mass basis."""
@@ -399,19 +406,17 @@ def _heat_tracer_recovery(q1, t1, delp, prsl, zi, rdzt, dkt, q_half, tcko, tcdo,
         return run_compile_island("tridiagonal", name, fn, *args, **kwargs)
 
     system = region("heat_tracer_rhs", _heat_tracer_system_rhs, q1, t1, delp, prsl, zi, rdzt, dkt, q_half, tcko, tcdo, qcko, qcdo, xmf, xmfd, heat, evap, kpbl, mrad, krad, pcnvflg, scuflg, dt2, sa3dtke, use_lpt, ntcw, ntiw)
-    _, solved_tracers = region("heat_tracer_thomas", _tridin_heat_tracers, *system)
-    rhs_heat = region("heat_vapor_enthalpy_rhs", _vapor_enthalpy_rhs, system[3], q1, t1,
+    lower, diagonal, upper, rhs_heat, rhs_tracers, *first_rows = system
+    solved_tracers, upper_rows, factors = region("heat_tracer_thomas", _tridin_tracers, lower, diagonal, upper, rhs_tracers, *first_rows)
+    rhs_heat = region("heat_vapor_enthalpy_rhs", _vapor_enthalpy_rhs, rhs_heat, q1, t1,
                       phase_entry_temperature, solved_tracers, delp, prsl, rdzt, dkt, dt2, **calorics)
     rhs_heat = region("heat_mass_flux_vapor_enthalpy_rhs", _mass_flux_vapor_enthalpy_rhs, rhs_heat, q1, t1,
                       phase_entry_temperature, delp, prsl, rdzt, q_half, tcko, tcdo, qcko, qcdo,
                       xmf, xmfd, kpbl, krad, mrad, pcnvflg, scuflg, dt2, **calorics)
     rhs_heat = region("heat_surface_vapor_enthalpy_rhs", _surface_vapor_enthalpy_rhs, rhs_heat, q1, t1,
                       phase_entry_temperature, delp, prsl, evap, dt2, land_vapor_heat_flux, land_vapor_flux, **calorics)
-    # Water determines its own implicit flux first. Reuse the same Thomas program
-    # with an empty tracer axis for the coupled energy RHS; no tracer is solved twice.
-    heat_system = (*system[:3], rhs_heat, system[4][:, :, :0], system[5],
-                   (1.0 / system[1][0]) * rhs_heat[0], system[7][:, :0])
-    solved_heat, _ = region("heat_enthalpy_thomas", _tridin_heat_tracers, *heat_system)
+    # Water determines its own implicit flux first; the coupled energy RHS then takes the same factorization.
+    solved_heat = region("heat_enthalpy_thomas", _tridin_heat, lower, factors, upper_rows, rhs_heat)
     # Vapor and the borrowing hydrometeors are carried as their own fields and joined with the other tracers once
     # (in _heat_tracer_tendencies), so a borrow does not rewrite all tracers.
     vapor = region("heat_vapor_borrow", _borrow_tracer_negative_energy, solved_tracers, NTQV - 1, delp, active=active, lower_bound=lower_bound, upper_bound=upper_bound, k_count=KM // 2)

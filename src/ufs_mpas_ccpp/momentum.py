@@ -11,6 +11,7 @@ import torch
 from mpas_pytorch import _torch_compat as torch_compat
 from mpas_pytorch.constants import UFS_CONSTANTS, ConstantsProfile
 from mpas_pytorch.diagnostics import physics_interface_surface_pressure
+from mpas_pytorch.precision import DeviceChecks
 
 from .containers import NativeAtmosphere, ProjectionMesh, Stateout
 from .projection import _working_on_device
@@ -56,7 +57,7 @@ class MomentumCommit:
     edge_density: torch.Tensor
 
 
-def _wind_extents(native: NativeAtmosphere, stateout: Stateout) -> tuple[int, int]:
+def _wind_extents(native: NativeAtmosphere, stateout: Stateout, checks: DeviceChecks) -> tuple[int, int]:
     n = native.n_cells_solve
     if native.rho_zz.ndim != 2 or type(n) is not int:
         raise ValueError("native wind update requires explicit owned extent")
@@ -77,10 +78,7 @@ def _wind_extents(native: NativeAtmosphere, stateout: Stateout) -> tuple[int, in
         _working_on_device(name, value, device, dtype)
         if value.ndim != 2 or value.shape[0] < n or value.shape[1] != levels:
             raise ValueError(f"invalid Stateout wind extent: {name}")
-        torch_compat.assert_async(
-            (torch.isfinite(value[:n]) & (torch.abs(value[:n]) <= 10000.0)).all(),
-            "invalid CCPP wind",
-        )
+        checks.require(torch.isfinite(value[:n]) & (torch.abs(value[:n]) <= 10000.0), "invalid CCPP wind")
     return n, levels
 
 
@@ -92,7 +90,9 @@ def prepare_cell_wind_increment(
     This does not exchange halo rows. The host must exchange both returned
     buffers, even when a solve edge's second donor is not solve-owned.
     """
-    n, _ = _wind_extents(native, stateout)
+    checks = DeviceChecks("invalid wind increment")
+    n, _ = _wind_extents(native, stateout, checks)
+    checks.finish()
     return CellWindIncrement(
         torch.cat(
             (
@@ -129,7 +129,9 @@ def commit_momentum(
     Open edges have no closed native KE measure and require a boundary budget.
     The returned cell winds precede the host's subsequent reconstruction.
     """
-    n, levels = _wind_extents(native, stateout)
+    # One device assertion for the commit's checks (DeviceChecks): one reduction per shape.
+    checks = DeviceChecks("invalid momentum commit")
+    n, levels = _wind_extents(native, stateout, checks)
     nc, ne = mesh.n_cells, mesh.n_edges_solve
     if (
         type(nc) is not int
@@ -177,24 +179,15 @@ def commit_momentum(
             raise ValueError(
                 "exchanged wind increment extent does not match native buffer"
             )
-    torch_compat.assert_async(
-        (
-            (
-                exchanged_increment.zonal[:n]
-                == stateout.gu0[:n] - native.u_reconstruct_zonal[:n]
-            )
-            & (
-                exchanged_increment.meridional[:n]
-                == stateout.gv0[:n] - native.u_reconstruct_meridional[:n]
-            )
-        ).all(),
+    unchanged = ((exchanged_increment.zonal[:n] == stateout.gu0[:n] - native.u_reconstruct_zonal[:n])
+                 & (exchanged_increment.meridional[:n] == stateout.gv0[:n] - native.u_reconstruct_meridional[:n]))
+    checks.require(
+        unchanged,
         "halo exchange changed owned CCPP wind increments",
     )
     pairs = pairs[:ne]
     valid = (pairs >= 1) & (pairs <= nc)
-    torch_compat.assert_async(
-        valid.any(dim=1).all(), "native solve edge has no valid CCPP wind donor"
-    )
+    checks.require(valid.any(dim=1), "native solve edge has no valid CCPP wind donor")
     # Safe gather indices do not turn an invalid donor into a physical donor.
     indices = (pairs - 1).clamp(0, nc - 1)
     increment = adjoint_wind_increment(exchanged_increment, mesh, entry_moist_density)
@@ -211,9 +204,8 @@ def commit_momentum(
     updated_u = u[:ne] + increment
     updated_ru = updated_u * density_sum / torch.clamp_min(donor_count, 1.0)
     for value in (increment, updated_u, updated_ru):
-        torch_compat.assert_async(
-            torch.isfinite(value).all(), "nonfinite committed edge momentum"
-        )
+        checks.require(torch.isfinite(value), "nonfinite committed edge momentum")
+    checks.finish()
     atmosphere = replace(
         native,
         u_reconstruct_zonal=torch.cat(
@@ -283,25 +275,25 @@ def adjoint_wind_increment(
         raise ValueError("invalid adjoint momentum geometry extent")
     pairs = mesh.cells_on_edge[:ne]-1
     vertices = mesh.vertices_on_edge[:ne]-1
-    torch_compat.assert_async(((pairs >= 0) & (pairs < nc)).all(),
-                              "open momentum edge requires an explicit boundary energy budget")
-    torch_compat.assert_async(((vertices >= 0) & (vertices < mesh.cells_on_vertex.shape[0])).all(),
-                              "invalid momentum edge vertices")
+    # One device assertion for these checks (DeviceChecks): one reduction per shape.
+    checks = DeviceChecks("invalid momentum increment")
+    checks.require((pairs >= 0) & (pairs < nc), "open momentum edge requires an explicit boundary energy budget")
+    checks.require((vertices >= 0) & (vertices < mesh.cells_on_vertex.shape[0]), "invalid momentum edge vertices")
     pairs = pairs.clamp(0, nc-1)
     vertices = vertices.clamp(0, mesh.cells_on_vertex.shape[0]-1)
     vertex_cells = mesh.cells_on_vertex[vertices]-1
-    torch_compat.assert_async(((vertex_cells >= 0) & (vertex_cells < nc)).all(),
-                              "momentum vertex mass requires all adjacent halo cells")
+    checks.require((vertex_cells >= 0) & (vertex_cells < nc), "momentum vertex mass requires all adjacent halo cells")
     vertex_cells = vertex_cells.clamp(0, nc-1)
     edges = mesh.edges_on_cell[pairs]
     slots = torch.arange(edges.shape[2], device=device)[None, None, :]
     match = ((edges == torch.arange(1, ne+1, device=device)[:, None, None])
              & (slots < mesh.n_edges_on_cell[pairs, None]))
-    torch_compat.assert_async((match.sum(2) == 1).all(), "momentum donor lacks unique reconstruction edge")
+    checks.require(match.sum(2) == 1, "momentum donor lacks unique reconstruction edge")
     slot = match.to(torch.int64).argmax(2)
     coeff = mesh.coeffs_reconstruct[pairs, slot]
-    torch_compat.assert_async(torch.isfinite(coeff).all() & (coeff.abs().sum(2) > 0.).all(),
-                              "invalid or uninitialized active momentum reconstruction coefficient")
+    message = "invalid or uninitialized active momentum reconstruction coefficient"
+    checks.require(torch.isfinite(coeff), message)
+    checks.require(coeff.abs().sum(2) > 0., message)
     east, north = mesh.east[pairs], mesh.north[pairs]
     rz = (coeff[:, :, 0]*east[:, :, 0]+coeff[:, :, 1]*east[:, :, 1])+coeff[:, :, 2]*east[:, :, 2]
     rm = (coeff[:, :, 0]*north[:, :, 0]+coeff[:, :, 1]*north[:, :, 1])+coeff[:, :, 2]*north[:, :, 2]
@@ -312,8 +304,9 @@ def adjoint_wind_increment(
     vertex_density = vertex_density/mesh.area_triangle[vertices, None]
     edge_density = .3125*(cell_density[:, 0]+cell_density[:, 1])+.1875*(vertex_density[:, 0]+vertex_density[:, 1])
     edge_mass = (mesh.dc_edge[:ne]*mesh.dv_edge[:ne])[:, None]*edge_density
-    torch_compat.assert_async((torch.isfinite(edge_mass) & (edge_mass > 0.)).all()
-                              & (torch.isfinite(cell_density) & (cell_density > 0.)).all(), "invalid native momentum mass")
+    checks.require(torch.isfinite(edge_mass) & (edge_mass > 0.), "invalid native momentum mass")
+    checks.require(torch.isfinite(cell_density) & (cell_density > 0.), "invalid native momentum mass")
+    checks.finish()
     force = torch.zeros_like(edge_mass)
     for donor in range(2):
         cell = pairs[:, donor]

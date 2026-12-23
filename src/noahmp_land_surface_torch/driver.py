@@ -16,7 +16,7 @@ import torch
 from gfs_surface_layer_torch.driver import stability as surface_stability
 from mpas_pytorch import _torch_compat as torch_compat
 from mpas_pytorch import devices
-from ufs_physics_common.precision import wide_dtype
+from ufs_physics_common.precision import wide_dtype, working_power
 from .thermo import static_tensor
 
 from .land_body import (
@@ -1187,7 +1187,7 @@ def _glacier_flux(
     qair, _ = _limit_q_and_qsat(case_data, device=device)
     ps = _col_tensor(case_data, "ps", device=device)
     prsl1 = _optional_column(case_data, "prsl1", ps * 0.995, device=device)
-    prslk1 = _optional_column(case_data, "prslk1", (prsl1 / 100000.0).pow(0.2854), device=device)
+    prslk1 = _optional_column(case_data, "prslk1", working_power(prsl1 / 100000.0, 0.2854), device=device)
     prslki = _optional_column(case_data, "prslki", 1.0 / prslk1, device=device)
     eair = qair * prsl1 / (CON_EPS - CON_EPSM1 * qair)
     rhoair = (prsl1 + CON_EPSM1 * eair) / (NOAHMP_RAIR * t1)
@@ -1304,7 +1304,7 @@ def _glacier_flux(
     t2m = torch.where(ehb2 < 1.0e-5, tg, tg - shb / (rhoair * NOAHMP_CPAIR) / ehb2_safe)
     q2e = torch.where(ehb2 < 1.0e-5, qsfc, qsfc - evb / (NOAHMP_HSUB * rhoair) * (1.0 / ehb2_safe + 1.0))
     fire = _col_tensor(case_data, "dlwflx", device=device) + irb
-    trad = ((fire - (1.0 - 0.98) * _col_tensor(case_data, "dlwflx", device=device)) / (0.98 * NOAHMP_SB)).pow(0.25)
+    trad = working_power((fire - (1.0 - 0.98) * _col_tensor(case_data, "dlwflx", device=device)) / (0.98 * NOAHMP_SB), 0.25)
     stc = _glacier_tsnosoi_step(
         stc=stc,
         zsnso=zsnso,
@@ -1429,7 +1429,7 @@ def _compute_l(
     qforcing, _ = _limit_q_and_qsat(case_data, device=device)
     ps = _col_tensor(case_data, "ps", device=device)
     prsl1 = _optional_column(case_data, "prsl1", ps * 0.995, device=device)
-    prslki = _optional_column(case_data, "prslki", 1.0 / (prsl1 / 100000.0).pow(0.2854), device=device)
+    prslki = _optional_column(case_data, "prslki", 1.0 / working_power(prsl1 / 100000.0, 0.2854), device=device)
     virtual_temperature_for_density = t1 * (1.0 + CON_FVIRT * torch.clamp(q1, min=1.0e-8))
     virtfac_raw = 1.0 + CON_FVIRT * torch.clamp(q1, min=1.0e-8)
     zf = _col_tensor(case_data, "zf", device=device)
@@ -1520,7 +1520,7 @@ def _penman(case_data: Mapping[str, Any], tail: Mapping[str, torch.Tensor], l_fi
     t1 = _col_tensor(case_data, "t1", device=device)
     ps = _col_tensor(case_data, "ps", device=device)
     prsl1 = _optional_column(case_data, "prsl1", ps * 0.995, device=device)
-    prslki = _optional_column(case_data, "prslki", 1.0 / (prsl1 / 100000.0).pow(0.2854), device=device)
+    prslki = _optional_column(case_data, "prslki", 1.0 / working_power(prsl1 / 100000.0, 0.2854), device=device)
     qforcing, qsat = _limit_q_and_qsat(case_data, device=device)
     potential_temperature = t1 * prslki
     virtual_temperature = t1 * (1.0 + 0.61 * qforcing)
@@ -1689,6 +1689,7 @@ def _partition_template(case_data: Mapping[str, Any], indices: list[int], *, dev
             metadata["active_land_indices"], device=device, dtype=torch.int64)
         metadata["column_names"] = subset["_coupled_live_column_names"]
         subset[PREPARED_METADATA_KEY] = metadata
+        subset["_prepared_fpvs_table"] = fpvs_table_like(torch.empty(0, device=device, dtype=dtype))
     else:
         subset = prepare_noahmp_land_surface_case(subset, device=device, table_variant=table_variant)
     # Only what the partition changes: every other entry comes from the live case of each call.
@@ -1728,19 +1729,29 @@ def _with_live_columns(template: Mapping[str, Any], case_data: Mapping[str, Any]
     merged.update(template)
     merged["dimensions"] = {**case_data["dimensions"], "im": selector.numel()}
     merged.update(sliced)
-    merged["_prepared_fpvs_table"] = fpvs_table_like(sliced[PREPARED_TENSOR_COLUMNS_KEY]["t1"])
+    # The template's table (the same cached tensor) is an argument of a compiled region; a lookup in the module cache
+    # here would be state the region reads (a stored region has no such cache).
+    t1 = sliced[PREPARED_TENSOR_COLUMNS_KEY]["t1"]
+    table = merged.get("_prepared_fpvs_table")
+    if table is None or table.dtype != t1.dtype or table.device != t1.device:
+        merged["_prepared_fpvs_table"] = fpvs_table_like(t1)
     return merged
 
 
 def prepare_noahmp_driver_plan(case: Mapping[str, Any], *, device: str | torch.device,
                                table_variant: str = PACKAGE_TABLE_VARIANT, live_activity: bool = True,
-                               dtype: torch.dtype | None = None) -> dict[str, Any]:
+                               dtype: torch.dtype | None = None,
+                               group_sizes: tuple[int, int] | None = None) -> dict[str, Any]:
     """Everything ``run_noahmp_land_surface_driver`` derives from the host column lists, once per grid.
 
     The grid controls as device tensors, the land and glacier partitions and their static subset
     templates. Put it in the case under ``NOAHMP_DRIVER_PLAN_KEY``: the driver then runs no
     per-column host work and builds no host tensors, and a compiled call traces none of it. The
     result equals the driver without the plan.
+
+    ``group_sizes`` (land, glacier columns: a layout's largest, ``ufs_mpas_ccpp.land``) pads each nonempty group
+    to that size with repeats of its own columns, so every rank of a layout traces the same group shapes. A repeat
+    computes its column's bits again and spreads the same bits back.
     """
     case_data = load_case(case)
     dev = torch.device(device)
@@ -1749,6 +1760,9 @@ def prepare_noahmp_driver_plan(case: Mapping[str, Any], *, device: str | torch.d
         raise ValueError("Noah-MP plan requires float32 or float64")
     tables = noahmp_table_bundle(device=dev, table_variant=table_variant, dtype=real)
     land, ice = _host_partitions(case_data, tables, live_activity=live_activity)
+    if group_sizes is not None:
+        land, ice = (indices + [indices[i % len(indices)] for i in range(size - len(indices))] if indices else indices
+                     for indices, size in zip((land, ice), group_sizes, strict=True))
     groups = tuple((glacier, *_partition_template(case_data, indices, device=dev, table_variant=table_variant,
                                                   live_activity=live_activity, dtype=real))
                    for indices, glacier in ((land, False), (ice, True)) if indices)
@@ -1923,15 +1937,20 @@ def noahmp_driver_begin(
     case_data = load_case(case)
     dev = torch.device("cpu") if device is None else torch.device(device)
     tables = noahmp_table_bundle(device=dev, table_variant=table_variant, dtype=_case_real(case_data, dev))
-    output = {name: _col_tensor(case_data, name, device=dev) for name in NOAHMP_DRIVER_OUTPUT_FIELDS
-              if name not in (*NOAHMP_EXCHANGE_FIELDS, "taqxy", "slc_roundoffxy", "canopy_heat_capacityxy", "tburxy")}
+    # A loop, not a comprehension: Dynamo (torch 2.15) checks an inlined comprehension's closure by converting it to
+    # Python constants, which guards each per-column host record of case_data before the first tensor stops it, so
+    # a compiled region held every column's initial value as a constant (one variant per initial condition).
+    output = {}
+    for name in NOAHMP_DRIVER_OUTPUT_FIELDS:
+        if name not in (*NOAHMP_EXCHANGE_FIELDS, "taqxy", "slc_roundoffxy", "canopy_heat_capacityxy", "tburxy"):
+            output[name] = _col_tensor(case_data, name, device=dev)
     output["taqxy"] = _optional_column(case_data, "taqxy", _col_tensor(case_data, "tg3", device=dev) - 273.16, device=dev)
     output["slc_roundoffxy"] = _optional_column(case_data, "slc_roundoffxy", torch.zeros_like(output["slc"]), device=dev)
     output["canopy_heat_capacityxy"] = _optional_column(case_data, "canopy_heat_capacityxy",
         torch.full_like(output["slc"][:, :2], -1.), device=dev)
     output["tburxy"] = _optional_column(case_data, "tburxy", output["tgxy"], device=dev)
-    output.update({name: _optional_column(case_data, name, torch.zeros_like(output["tskin"]), device=dev)
-                   for name in NOAHMP_EXCHANGE_FIELDS})
+    for name in NOAHMP_EXCHANGE_FIELDS:  # a loop: see the output loop above
+        output[name] = _optional_column(case_data, name, torch.zeros_like(output["tskin"]), device=dev)
     if water_budget is not None:
         if water_budget:
             raise ValueError("Noah-MP water_budget must be an empty output mapping")
@@ -1955,8 +1974,10 @@ def noahmp_driver_begin(
         _check_grid_controls(case_data, plan["controls"], live_activity=live_activity)
         # Only the land partition is needed before the canopy loop; noahmp_driver_finish takes the
         # glacier partition's live columns (a compiled begin part would otherwise return them all).
-        groups = [(glacier, None if glacier else _with_live_columns(template, case_data, selector, live_activity=live_activity),
-                   selector) for glacier, template, selector in plan["groups"]]
+        groups = []  # a loop: see the output loop above
+        for glacier, template, selector in plan["groups"]:
+            groups.append((glacier, None if glacier else _with_live_columns(template, case_data, selector,
+                                                                            live_activity=live_activity), selector))
     g = state = hij = canopy = None
     for group_index, (glacier, subset, selector) in enumerate(groups):
         if not glacier:  # the land partition (at most one), up to its canopy iteration loop

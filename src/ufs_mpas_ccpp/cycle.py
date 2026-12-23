@@ -16,6 +16,7 @@ import torch
 from torch.nn.utils import get_total_norm
 from mpas_pytorch import _torch_compat as torch_compat
 from mpas_pytorch import devices
+from mpas_pytorch.cuda_graph_timestep import write_early
 from tempo_torch.mp_tempo import MpTempoInitialization, mp_tempo_init
 from tempo_torch.torch_native import TorchFrozenTables
 from rrtmgp_radiation_torch.setup import _solar_state
@@ -34,7 +35,8 @@ from .convective_clouds import ConvectiveCloudHistory, convective_cloud_clock
 from .distributed import consensus_regions, partition_scope
 from .dynamics import (
     MicrophysicsCommitResult, PhysicsDynamicsResult,
-    advance_physics_dynamics, commit_microphysics, dycore_step_config, native_boundary_supported,
+    advance_committed_interval, commit_microphysics, commit_physics_interval, dycore_step_config,
+    native_boundary_supported,
 )
 from .ledger import CumulativeLimiter
 from .precision import WORKING_DTYPES
@@ -176,7 +178,7 @@ class _CoupledCycleHead:
 class _CoupledCycleTail:
     state: CoupledCycleState
     microphysics_projection: AtmosphericProjection
-    microphysics_entry: PhysicsPrefixResult
+    microphysics_entry: PhysicsPrefixResult | None  # None with released records
     microphysics: MicrophysicsSequenceResult
     final: MicrophysicsCommitResult
     reservoirs: Mapping[str, Mapping[str, torch.Tensor]]
@@ -234,8 +236,8 @@ def _compact_coupled_dycore_phase(phase: _CoupledDycorePhase, *, mesh) -> _Coupl
     """
     from mpas_pytorch.atmosphere_model import NATIVE_STATE_KEYS, _native_step_context
 
-    if phase.statein is None:
-        raise ValueError("phase is already compact")
+    if phase.statein is None and phase.projection_support is None:
+        raise ValueError("compact phase without projection support")
     context = phase.native_context
     if context is None:
         context = _native_step_context(phase.native_state, mesh)
@@ -245,13 +247,21 @@ def _compact_coupled_dycore_phase(phase: _CoupledDycorePhase, *, mesh) -> _Coupl
             "native coupled phase requires positive-zero interface-pressure padding")
     elif set(phase.native_state) != set(NATIVE_STATE_KEYS):
         raise ValueError("native dynamics output must contain exactly five fields")
-    support = {name: getattr(phase.statein, name) for name in _PROJECTION_SUPPORT_KEYS}
-    support["lightning_threat"] = phase.statein.wgrs is not None
+    # Statein None: the physics was released before the dycore (_run_coupled_cycle_to_dycore).
+    prefix, support = ((phase.prefix, phase.projection_support) if phase.statein is None
+                       else _post_dynamics_physics(phase.statein, phase.prefix))
     return replace(phase,
         native_state={name: phase.native_state[name] for name in NATIVE_STATE_KEYS},
-        statein=None, prefix=replace(phase.prefix, stateout=None,
-            interstitial={name: phase.prefix.interstitial[name] for name in _POST_DYNAMICS_WORK_KEYS}),
-        native_context=context, projection_support=support)
+        statein=None, prefix=prefix, native_context=context, projection_support=support)
+
+
+def _post_dynamics_physics(statein, prefix):
+    """The physics inputs that the post-dynamics phase reads: the prefix without Stateout or consumed work, and
+    Statein's projection support."""
+    support = {name: getattr(statein, name) for name in _PROJECTION_SUPPORT_KEYS}
+    support["lightning_threat"] = statein.wgrs is not None
+    return replace(prefix, stateout=None,
+        interstitial={name: prefix.interstitial[name] for name in _POST_DYNAMICS_WORK_KEYS}), support
 
 
 def _materialize_coupled_dycore_phase(phase: _CoupledDycorePhase, *, mesh, config,
@@ -270,11 +280,7 @@ def _materialize_coupled_dycore_phase(phase: _CoupledDycorePhase, *, mesh, confi
     if (phase.statein is not None or support is None
         or set(support) != set(_PROJECTION_SUPPORT_KEYS) | {"lightning_threat"}):
         raise ValueError("compact phase has invalid projection support")
-    reference = phase.native_state["rho_p"]
-    statein = Statein.allocate(ncol=support["smc"].shape[0], nlev=reference.shape[1],
-        ntrac=phase.native_state["scalars"].shape[2], soil_levels=support["smc"].shape[1],
-        lightning_threat=support["lightning_threat"], device=reference.device, dtype=reference.dtype)
-    statein = replace(statein, **{name: support[name] for name in _PROJECTION_SUPPORT_KEYS})
+    statein = _statein_from_support(support, phase.native_state)
     forward_mode = torch_compat.forward_ad_active()
     step_config = dycore_step_config(config, mesh,
         differentiable=torch.is_grad_enabled() or forward_mode, forward_mode=forward_mode)
@@ -296,6 +302,21 @@ def _materialize_coupled_dycore_phase(phase: _CoupledDycorePhase, *, mesh, confi
     mark_complete_step_boundary(native, mesh=mesh, config=config, dt=config["config_dt"])
     return replace(phase, native_state=native, statein=statein, native_context=None,
         projection_support=None)
+
+
+def _statein_from_support(support, native_state) -> Statein:
+    """The tail's projection target, rebuilt from the projection support: the support members, and as zero-stride
+    zeros (``Statein.allocate``'s values, without storage) the members ``project_atmosphere`` writes over every owned
+    row. Statein has owned rows only and as many tracers as the native scalars, so the projection reads none of
+    these zeros, and no copy is held from the head through the dycore and the tail."""
+    reference = native_state["rho_p"]
+    ncol, nlev, ntrac = support["smc"].shape[0], reference.shape[1], native_state["scalars"].shape[2]
+    zero = reference.new_zeros(())
+    layer, level = zero.expand(ncol, nlev), zero.expand(ncol, nlev + 1)
+    return Statein(phii=level, prsi=level, prsik=level, phil=layer, prsl=layer, prslk=layer, pgr=zero.expand(ncol),
+        ugrs=layer, vgrs=layer, vvl=layer, tgrs=layer, qgrs=zero.expand(ncol, nlev, ntrac),
+        wgrs=layer if support["lightning_threat"] else None,
+        **{name: support[name] for name in _PROJECTION_SUPPORT_KEYS})
 
 
 def mark_cold_boundary(native_state, *, mesh, config, dt) -> None:
@@ -406,14 +427,19 @@ def radiation_triggers(step_index: int, *, clock_control) -> tuple[bool, bool]:
 
 @contextlib.contextmanager
 def _cycle_context(rungs: tuple, deterministic: bool, chunk: int | None, eager: bool,
-                   unchunked: frozenset[str] | None = None):
+                   unchunked: frozenset[str] | None = None, dycore_checkpoint: bool | None = None,
+                   radiation_columns: int | None = None):
     """A checkpointed cycle's conditions, in its forward and its recompute: the compaction rungs of the
-    forward, column chunks and eager mode, no nested dycore checkpointing or saved-tensor offload,
+    forward, column chunks (radiation's own bound too), dycore checkpoints and eager mode, no saved-tensor offload,
     and deterministic algorithms when asked (CUDA, XPU); all restored on exit."""
     replaced = restore_compaction_state(rungs)
     previous_chunk = runtime_policy.set_column_chunk(chunk)
     previous_unchunked = runtime_policy.set_unchunked_schemes(
         runtime_policy.unchunked_schemes() if unchunked is None else unchunked)
+    previous_radiation = runtime_policy.set_radiation_reverse_columns(
+        runtime_policy.radiation_reverse_columns() if radiation_columns is None else radiation_columns)
+    previous_checkpoint = runtime_policy.set_dycore_checkpoint(
+        runtime_policy.dycore_checkpoint_enabled() if dycore_checkpoint is None else dycore_checkpoint)
     token = runtime_policy._INSIDE_CYCLE_CHECKPOINT.set(True)
     was_deterministic = torch.are_deterministic_algorithms_enabled()
     warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
@@ -425,8 +451,10 @@ def _cycle_context(rungs: tuple, deterministic: bool, chunk: int | None, eager: 
     finally:
         torch.use_deterministic_algorithms(was_deterministic, warn_only=warn_only)
         runtime_policy._INSIDE_CYCLE_CHECKPOINT.reset(token)
+        runtime_policy.set_dycore_checkpoint(previous_checkpoint)
         runtime_policy.set_column_chunk(previous_chunk)
         runtime_policy.set_unchunked_schemes(previous_unchunked)
+        runtime_policy.set_radiation_reverse_columns(previous_radiation)
         restore_compaction_state(replaced)
 
 
@@ -499,6 +527,7 @@ def _tensor_leaves(value: Any) -> dict[str, torch.Tensor]:
                     visit(entry, f"{path}/{name}")
 
     visit(value, "")
+    visit = None  # the recursive closure holds itself and the listed tensors: free them without the garbage collector
     return leaves
 
 
@@ -614,6 +643,7 @@ def _rng_restored(state, device: torch.device):
 @dataclass
 class _RecomputePlan:
     body: Callable[..., Any]
+    conditions: Callable[[], contextlib.AbstractContextManager]
     previous: Any
     arguments: Mapping[str, Any]
     paths: tuple[str, ...]
@@ -658,9 +688,25 @@ class _CycleRecompute(torch.autograd.Function):
         with _rng_restored(plan.rng, plan.previous.sec.device), torch.enable_grad():
             recomputed = _tensor_leaves(plan.body(_replaced(plan.previous, local), _replaced(plan.arguments, local)))
         outputs = [recomputed[path] for path, _ in wanted]
+        # Outputs without a cotangent keep branches that the inner backward never runs, with their saved tensors.
+        del recomputed
         inner = [local[id(t)] for t in ctx.inputs]
-        grads_in = torch.autograd.grad(outputs, inner, [grad for _, grad in wanted], allow_unused=True)
+        # The inner backward recomputes the checkpoints nested in the cycle (the dycore's): under the forward's
+        # conditions too. Outside them a CUDA recompute would run without deterministic algorithms, a guard of
+        # every compiled region, and take another graph than its forward.
+        with plan.conditions():
+            grads_in = torch.autograd.grad(outputs, inner, [grad for _, grad in wanted], allow_unused=True)
         return (None, *grads_in)
+
+
+def _drop_saved(_tensor: torch.Tensor) -> None:
+    """Pack hook of a checkpointed cycle's forward: keep nothing (its graph is cut to ``_CycleRecompute``)."""
+    return None
+
+
+def _dropped_saved(_packed: None) -> torch.Tensor:
+    raise RuntimeError("the forward of a checkpointed coupled cycle keeps no saved tensors: differentiate the "
+                       "cycle through its _CycleRecompute node, not through graph made inside the cycle")
 
 
 def _checkpointed_cycle(previous, arguments: Mapping[str, Any], *, operator=None, state_of=None):
@@ -677,15 +723,19 @@ def _checkpointed_cycle(previous, arguments: Mapping[str, Any], *, operator=None
     """
     rungs = compaction_state()
     chunk, eager = column_chunk(), eager_regions_active()
-    unchunked = runtime_policy.unchunked_schemes()
+    unchunked, radiation_columns = runtime_policy.unchunked_schemes(), runtime_policy.radiation_reverse_columns()
+    dycore_checkpoint = runtime_policy.dycore_checkpoint_enabled()
     deterministic = devices.is_accelerator(previous.sec.device)
     forward_digest = []
     operator = run_coupled_cycle if operator is None else operator
     state_of = _completed_cycle_state if state_of is None else state_of
 
+    def conditions():
+        return _cycle_context(rungs, deterministic, chunk, eager, unchunked, dycore_checkpoint, radiation_columns)
+
     def body(state, run_arguments):
         # Each call (forward and every backward) restores the forward's conditions.
-        with _cycle_context(rungs, deterministic, chunk, eager, unchunked):
+        with conditions():
             result = operator(state, **run_arguments)
             digest = _state_digest(state_of(result))
             if forward_digest:
@@ -696,7 +746,11 @@ def _checkpointed_cycle(previous, arguments: Mapping[str, Any], *, operator=None
 
     rng = _rng_state(previous.sec.device)
     mark = _sequence_mark()
-    result = body(previous, arguments)
+    # The forward's graph is cut below and never differentiated: it keeps its nodes (for the cut) but no saved
+    # tensor, so its peak is the inference peak, not the whole cycle's activations. The recompute runs the same code
+    # without the hook, with the same compiled graphs.
+    with torch.autograd.graph.saved_tensors_hooks(_drop_saved, _dropped_saved):
+        result = body(previous, arguments)
     inside = {id(t): t for t in _differentiable_tensors(previous, "state")}
     differentiable = tuple(t for t in _differentiable_tensors(arguments, "arguments") if id(t) not in inside)
     inputs = [*inside.values(), *differentiable]
@@ -707,7 +761,7 @@ def _checkpointed_cycle(previous, arguments: Mapping[str, Any], *, operator=None
     if created:
         paths, outputs = zip(*created.values())
         _require_known_inputs(outputs, inputs, mark)
-        plan = _RecomputePlan(body, previous, arguments, paths, rng, outputs)
+        plan = _RecomputePlan(body, conditions, previous, arguments, paths, rng, outputs)
         _CycleRecompute.apply(plan, *inputs)
         plan.outputs = None
     return result
@@ -744,13 +798,24 @@ def _metered(fn=None, *, part=None):
     return call
 
 
+def timestep_clock(sec: torch.Tensor, dtp: torch.Tensor, *, initial_date: torch.Tensor, clock_control) -> StepClock:
+    """The cycle's compiled source clock (``prepare_timestep_clock``) for elapsed seconds ``sec``. The start hour
+    comes from the device date (``initial_date[4]``, as ``_seed_offset`` reads it), not from the host int of
+    ``clock_control``: a region stored by one run then loads in a run that starts at another hour."""
+    return glue(prepare_timestep_clock)(sec, dtp, **{**clock_control, "initial_hour": initial_date[4]})
+
+
 def _run_coupled_cycle_to_dycore(previous: CoupledCycleState, *, mesh, config, domain, grid,
     initial_date, global_ids, n_cells_global, clock_control, seed_control,
     radiation_config, radiation_tables, radiation_reset, diagnostic_reset, prefix_control,
     noah_case, physics_arguments, microphysics_arguments,
     ozone_table, ozone_control, crtrh, rhcmax, water_species,
-    _native_boundary_output=False) -> _CoupledCycleHead:
-    """Run the source cycle through dynamics, retaining only explicit tail inputs."""
+    _native_boundary_output=False, _release_records=False) -> _CoupledCycleHead:
+    """Run the source cycle through dynamics, retaining only explicit tail inputs.
+
+    Without observers, a caller that keeps only the phase (the native phase, or ``_release_records``: the cycle's
+    state alone) gets a head without the radiation, physics entry and physics records: they are released before
+    the dycore, not after it."""
     if type(previous.step_index) is not int or previous.step_index < 1:
         raise ValueError("coupled cycle requires a positive static step_index")
     dtp = physics_arguments["dtp"]
@@ -758,7 +823,7 @@ def _run_coupled_cycle_to_dycore(previous: CoupledCycleState, *, mesh, config, d
     # The clock (elapsed seconds, forecast hour, calendar) is in the clock dtype of the device (clock.py): float64
     # in every working dtype, float32 on MPS.
     clock_dtp = dtp.to(previous.sec.dtype)
-    clock = glue(prepare_timestep_clock)(previous.sec, clock_dtp, **clock_control)
+    clock = timestep_clock(previous.sec, clock_dtp, initial_date=initial_date, clock_control=clock_control)
     k = previous.step_index
     sw, lw, radiation_reset_now, physics_reset_now, first = step_variant(
         k, clock_control=clock_control, radiation_reset=radiation_reset)
@@ -810,6 +875,10 @@ def _run_coupled_cycle_to_dycore(previous: CoupledCycleState, *, mesh, config, d
                 aer_jdat=forcing_date if radiation_config.iaerflg else None),
         parameter_scales=physics_arguments.get("parameter_scales"),
         clock=clock, tables=radiation_tables, capacity_check=sw or lw)
+    # In a step graph the radiation carry goes to its boundary tensors here, not at the step's end (write_early):
+    # formed early, it would pin graph-pool memory through the physics and the dycore. The previous carry is read only
+    # by the resets above.
+    radiation = replace(radiation, carry=write_early(radiation.carry, previous.prefix.carry))
     # The original setup updates these held controls only on SW-active calls.
     solar = ({n: radiation.stages["setup"][n] for n in ("slag", "sdec", "cdec")}
              if sw else previous.solar)
@@ -817,17 +886,35 @@ def _run_coupled_cycle_to_dycore(previous: CoupledCycleState, *, mesh, config, d
         radiation.sfcprop, radiation.carry, previous.prefix.phy_f2d,
         {**solar, "solhr": clock.solhr}, physics_arguments["dtidx"], prefix_control)
     # UGWP v1 reads the tau file at the GFS_phys_time_vary forecast day (as the ozone forcing).
-    v1_day = ({"forecast_day": ozone_forecast_day(forcing_date)}
+    v1_day = ({"forecast_day": glue(ozone_forecast_day)(forcing_date)}
               if physics_arguments["gwd_control"].get("do_ugwp_v1", False) else {})
     physics = _run_capacity_region(run_physics_sequence, statein, grid, entry, previous.hpbl, noah_case,
         **{**physics_arguments, "solhr": clock.solhr, "julian": julian,
            "yearlen": yearlen.to(dtype=dtp.dtype), **v1_day})
-    dynamics = advance_physics_dynamics(previous.native_state, previous.native_surface,
+    interval = commit_physics_interval(previous.native_state, previous.native_surface,
         statein, physics.prefix, mesh=mesh, config=config, domain=domain,
         tracers=tracer_contract(), water_species=water_species,
         cumulative=previous.cumulative, dtp=dtp, cap_step_index=clock.kdt,
         completed_dycore_steps=previous.completed_dycore_steps,
         **({"_native_boundary_output": True} if _native_boundary_output else {}))
+    prefix, support = physics.prefix, None
+    if (_native_boundary_output or _release_records) and not observe:
+        # Without observers the caller keeps only the phase (_start_native_coupled_phase, run_coupled_cycle_state).
+        # Release the radiation result, the physics entry, Stateout and the consumed work and the commit's refreshed
+        # diagnostics before the dycore, not after it. The phase reads the commit's surface and cumulative limiter only.
+        # Statein is dropped too: the tail rebuilds the projection target from the projection support
+        # (_statein_from_support), so the head's atmospheric columns are not held through the dycore and the tail.
+        prefix, support = _post_dynamics_physics(statein, physics.prefix)
+        state = interval.native_commit.state
+        interval = replace(interval, native_commit=replace(interval.native_commit,
+            state=replace(state, atmosphere=None, diagnostics=None, u=None, ru=None, rtheta_p=None),
+            surface_mirror=None, edge_density=None, thermal_energy_increment=None))
+        physics, radiation, entry = replace(physics, prefix=prefix), None, None
+        # The head's projection result holds Statein, and the reset carry the radiation input: both dropped.
+        statein = projection = carry = None
+        del state
+    dynamics = advance_committed_interval(interval, mesh=mesh, config=config)
+    del interval
     if observe:
         reservoirs["after_phase1_radiation_physics_commit"] = physical_reservoirs(
             dynamics.native_commit.state.atmosphere, physics.prefix.sfcprop, physics.prefix.carry.intdiag,
@@ -837,17 +924,23 @@ def _run_coupled_cycle_to_dycore(previous: CoupledCycleState, *, mesh, config, d
             physics.prefix.sfcprop, physics.prefix.carry.intdiag,
             area_cell=mesh["areaCell"], rdzw=mesh["rdzw"], dtp=dtp)
     phase = _CoupledDycorePhase(dynamics.native_state, dynamics.native_commit.state.surface,
-        statein, physics.prefix, physics.hpbl, previous.ud_mf, previous.cloud_history,
+        statein, prefix, physics.hpbl, previous.ud_mf, previous.cloud_history,
         seeds, solar, yearlen, dynamics.native_commit.state.cumulative,
-        previous.sec, dynamics.completed_dycore_steps, k, clock, forcing_date)
+        previous.sec, dynamics.completed_dycore_steps, k, clock, forcing_date, projection_support=support)
     return _CoupledCycleHead(phase, radiation, entry, physics, dynamics, reservoirs)
 
 
 def _run_coupled_cycle_from_dycore(phase: _CoupledDycorePhase, *, mesh, config, domain, grid,
     clock_control, radiation_config, physics_arguments, microphysics_arguments,
-    ozone_table, ozone_control, crtrh, rhcmax, water_species, _output_fields=None, **_unused) -> _CoupledCycleTail:
-    """Finish the source cycle without the head's outputs or previous atmospheric state."""
+    ozone_table, ozone_control, crtrh, rhcmax, water_species, _output_fields=None, _release_records=False,
+    **_unused) -> _CoupledCycleTail:
+    """Finish the source cycle without the head's outputs or previous atmospheric state.
+
+    With ``_release_records`` (the caller keeps only ``.state``) the tail keeps no microphysics entry record."""
     phase = _materialize_coupled_dycore_phase(phase, mesh=mesh, config=config, output_fields=_output_fields)
+    if phase.statein is None:  # released before the dycore (_release_records): the target from the support
+        phase = replace(phase, statein=_statein_from_support(phase.projection_support, phase.native_state),
+                        projection_support=None)
     dtp = physics_arguments["dtp"]
     device = dtp.device
     ncol = phase.statein.tgrs.shape[0]
@@ -856,7 +949,7 @@ def _run_coupled_cycle_from_dycore(phase: _CoupledDycorePhase, *, mesh, config, 
     observe = cycle_observers_enabled()
     reservoirs = {}
     ozone_date = phase.forcing_date
-    forecast_day = ozone_forecast_day(ozone_date)
+    forecast_day = glue(ozone_forecast_day)(ozone_date)
     forcing = glue(update_ozone_forcing)(_static_ozone_grid(grid, ozone_table),
         ozone_table, forecast_day)
     # h2o_phys (GFS v17): the h2o table rides in the photochemistry control (``h2o_table``) so that
@@ -870,11 +963,17 @@ def _run_coupled_cycle_from_dycore(phase: _CoupledDycorePhase, *, mesh, config, 
     # The prefix never reads the stale qv alias (NativeAtmosphere.from_mpas_state), a tracer-slot view of scalars:
     # passed, the region's layout normalization copies it, a strided read of the whole tracer array.
     native = {name: value for name, value in phase.native_state.items() if name != "qv"}
-    micro_projection, micro_entry = glue(prepare_microphysics_prefix)(native,
+    micro_projection, micro_entry = prepare_microphysics_prefix(native,
         mesh, phase.statein, grid, phase.prefix, log_pressure=ozone_table.po3,
         forcing=forcing, dtp=dtp,
         control={**photochemistry_control,"first_time_step":first}, crtrh=crtrh, rhcmax=rhcmax, **h2o)
-    micro = _run_capacity_region(run_microphysics_sequence, micro_projection.statein, grid, micro_entry,
+    del forcing, h2o
+    # Released records: hand the entry over (run_microphysics_sequence empties the list), so that it is freed when
+    # convection replaces it. A capacity retry reruns the sequence from the same entry, so it keeps it.
+    entry = micro_entry
+    if _release_records and _CAPACITY_RETRY.get() is None:
+        entry, micro_entry = [micro_entry], None
+    micro = _run_capacity_region(run_microphysics_sequence, micro_projection.statein, grid, entry,
         **{**microphysics_arguments, "hpbl": phase.hpbl, "ud_mf": phase.ud_mf,
            "cloud_history": phase.cloud_history, "kdt": clock.kdt,
            "convection_control": {**microphysics_arguments["convection_control"],
@@ -882,8 +981,9 @@ def _run_coupled_cycle_from_dycore(phase: _CoupledDycorePhase, *, mesh, config, 
            # TEMPO reads its call index only as "first call or not" (mp_tempo.py is_first_step);
            # one value for all later calls keeps compiled regions from recompiling every cycle.
            "tempo_control": {**microphysics_arguments["tempo_control"], "tempo_call_index": min(k, 2)},
-           "clstp": convective_cloud_clock(clock.kdt, clock.lsswr, clock.fhour,
+           "clstp": glue(convective_cloud_clock)(clock.kdt, clock.lsswr, clock.fhour,
                nsswr=clock_control["nsswr"], fhswr=dtp.new_full((), radiation_config.fhswr))})
+    del entry
     final = commit_microphysics(phase.native_state, phase.native_surface,
         micro_projection.statein, micro.prefix, mesh=mesh, config=config, domain=domain,
         tracers=tracer_contract(), water_species=water_species,
@@ -931,6 +1031,17 @@ def run_coupled_cycle(previous: CoupledCycleState, *, mesh, config, domain, grid
         {**head.reservoirs, **tail.reservoirs})
 
 
+@_metered
+@_bound_in_policy_guard_mode
+def run_coupled_cycle_state(previous: CoupledCycleState, **arguments) -> CoupledCycleState:
+    """``run_coupled_cycle(...).state`` without the cycle's records: the step graphs keep only the state, so the
+    head's records are released before the dycore (``_release_records``) and the tail's when it returns."""
+    head = _run_coupled_cycle_to_dycore(previous, _release_records=True, **arguments)
+    phase = head.phase
+    del head
+    return _run_coupled_cycle_from_dycore(phase, _release_records=True, **arguments).state
+
+
 @_metered(part="head")
 @_bound_in_policy_guard_mode
 def _start_native_coupled_phase(previous: CoupledCycleState, **arguments) -> _CoupledDycorePhase:
@@ -952,10 +1063,11 @@ def _start_native_coupled_phase(previous: CoupledCycleState, **arguments) -> _Co
 @_metered(part="tail")
 @_bound_in_policy_guard_mode
 def _finish_native_coupled_phase(previous: _CoupledDycorePhase, **arguments) -> _CoupledCycleTail:
-    """Final partial operator: finish the pending source cycle without another dynamics call."""
+    """Final partial operator: finish the pending source cycle without another dynamics call. Its callers keep
+    only ``.state``, so the tail releases its records."""
     if previous.native_context is None or previous.statein is not None:
         raise ValueError("native coupled continuation requires a compact post-dynamics phase")
-    return _run_coupled_cycle_from_dycore(previous, **arguments)
+    return _run_coupled_cycle_from_dycore(previous, _release_records=True, **arguments)
 
 
 def _advance_native_coupled_phase(previous: _CoupledDycorePhase, *,
@@ -1219,22 +1331,26 @@ _SETTLED_GRAPHS = [0]
 def settle_compiled_heap() -> None:
     """After a step that compiled a graph, collect once and freeze what survives (``gc.freeze``).
 
+    After the first freeze, CPython's own full collections are off, and none runs between steps: cyclic garbage waits
+    for the next step that compiles. Generations 0 and 1 still collect automatically. Left on, full collections fell
+    in different steps on different ranks, and the other ranks waited for each one at the next halo exchange.
+
     Compiled regions keep millions of long-lived Python objects (guards, graph modules, kernels), and each
     compile leaves cyclic garbage. CPython's full collection scans every tracked object, so with that heap
-    one collection took 4-11 s on 12 Intel GPU ranks (about 700 graphs, 18-21 GiB host each). It fell in
-    steps that compiled nothing, at a different time on each rank, and every rank waited for it at the
-    next halo exchange. Collected here, in the step that compiled, the cost stays with the compile; later
-    collections scan only objects made after the freeze. Unfreezing first returns frozen objects that
-    died since to the collector. Eager steps add no graph and do nothing here."""
+    one collection takes seconds. Collected here, in
+    the step that compiled, the cost stays with the compile; later collections scan only objects made after the
+    freeze. Eager steps add no graph and do nothing here. Frozen objects are not unfrozen first, which would
+    take seconds in each step that compiled."""
     from torch._dynamo.utils import counters
 
     graphs = int(counters["stats"]["unique_graphs"])
     if graphs == _SETTLED_GRAPHS[0]:
         return
     _SETTLED_GRAPHS[0] = graphs
-    gc.unfreeze()
     gc.collect()
     gc.freeze()
+    first, second, _ = gc.get_threshold()
+    gc.set_threshold(first, second, 2**31 - 1)  # no automatic full collection (above)
 
 
 def run_coupled_interval(previous: CoupledCycleState, *, duration_seconds: int,

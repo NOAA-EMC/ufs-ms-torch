@@ -12,7 +12,7 @@ Hooks (each existing single entry point, nothing wrapped call site by call site)
 * ``compile_policy.compiled()``: every compiled physics region and glue block (and its eager first call) is a
   region named by the function. Calls made while a region is traced inline as before and are not hooks.
 * ``cycle.run_coupled_cycle`` (``step``): one coupled step, kind ``first``, ``radiation`` (SW or LW step) or
-  ``ordinary``. ``dynamics.advance_physics_dynamics`` (``region("dycore_step")``): the dycore step.
+  ``ordinary``. ``dynamics.advance_committed_interval`` (``region("dycore_step")``): the dycore step.
 * The dycore's compiled regions: mpas-pytorch's compile event sink (``compile_utils.set_compile_event_sink``),
   which the dycore calls at the start and end of every compiled-region call when a sink is set.
 * ``step_graphs.StepGraphRunner`` (``replay``): a step-graph replay (the first one records the graph). Inside a

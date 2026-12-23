@@ -17,6 +17,7 @@ from mpas_pytorch import _torch_compat as torch_compat
 from mpas_pytorch.profiling import profile_section, profiling_enabled
 
 from .halo import HaloGroupPlan, HaloTransport, build_halo_plan, build_local_halo_plans
+from .partition import CLONE_LAYER
 from .partition import MeshPartition
 
 # mpas_atm_halos.F. Python's separate *_old keys represent time level one;
@@ -199,6 +200,36 @@ class DynamicsHaloExchange:
                 for group, plan in self.group_plans.items()
             }
 
+    def _clone_pairs(self, entity: str) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """The clone rows of ``entity`` (``CLONE_LAYER``) and the real rows they repeat (same global ID), on the
+        transport's device; None when the entity has no clone rows."""
+        pairs = self.__dict__.setdefault("_clone_pair_cache", {})
+        if entity not in pairs:
+            part = self.partition.entity(entity)
+            clone = torch.nonzero(part.layers == CLONE_LAYER).flatten()
+            if not clone.numel():
+                pairs[entity] = None
+            else:
+                real = torch.nonzero(part.layers != CLONE_LAYER).flatten()
+                keys, order = torch.sort(part.global_ids[real])
+                at = torch.searchsorted(keys, part.global_ids[clone])
+                if bool((at >= keys.numel()).any()) or not torch.equal(keys[at.clamp(max=keys.numel() - 1)],
+                                                                      part.global_ids[clone]):
+                    raise ValueError(f"a {entity} clone row repeats no real row")
+                device = self.transport.device
+                pairs[entity] = (clone.to(device), real[order[at]].to(device))
+        return pairs[entity]
+
+    def _follow_sources(self, entity: str, field: torch.Tensor, *, inplace: bool) -> torch.Tensor:
+        """``field`` with its clone rows set to their source rows (in place on an inference-owned field)."""
+        pairs = self._clone_pairs(entity)
+        if pairs is None:
+            return field
+        clone, source = pairs
+        if inplace:
+            return field.index_copy_(0, clone, field.index_select(0, source))
+        return field.index_copy(0, clone, field.index_select(0, source))
+
     def exchange_cell_patches(
         self, *owned_fields: torch.Tensor
     ) -> tuple[torch.Tensor, ...]:
@@ -264,6 +295,15 @@ class DynamicsHaloExchange:
             )
         else:
             outputs = self.transport.exchange(self.group_plans[group], *fields)
+        # Clone rows of a padded layout take their source rows again (``_clone_rows``): nothing reads them, but no
+        # update keeps them equal either, so they would drift without bound until a device check that covers every row
+        # fails.
+        entities = tuple(entity for entity, _, names in bindings for _ in names)
+        outputs = tuple(
+            self._follow_sources(entity, out, inplace=out is field and private_inference)
+            if isinstance(self.transport, HaloTransport) else out
+            for entity, out, field in zip(entities, outputs, fields, strict=True)
+        )
         if all(out is field for out, field in zip(outputs, fields, strict=True)):
             return
         replacements = dict(zip(map(id, fields), outputs, strict=True))

@@ -21,7 +21,9 @@ Float64 by design in every working dtype on CPU and CUDA, float32 on MPS (no flo
 ``ufs_physics_common.precision.wide_dtype``): the clock and calendar (``clock.py``, the cycle's ``sec``,
 solar orbit and Julian dates in ``rrtmgp_radiation_torch/setup.py``, ozone time interpolation), and FP32's
 wide evaluations (FP64 operations rounded once; native FP32 on MPS). Dates and radiation seeds come from
-the clock's exact integer milliseconds, identical on every device. The accuracy of the ozone and MERRA-2
+the clock's exact integer milliseconds, identical on every device. A dataclass field marked
+``field(metadata={"dtype": "wide"})`` keeps the device's wide dtype in every working dtype (``move_tree``): the
+MERRA-2 bilinear weights, whose corner sums are FP64 sums rounded once. The accuracy of the ozone and MERRA-2
 time interpolation on MPS is not yet established. McICA uses the same integer
 Mersenne-Twister words in both precisions; FP64 uniforms divide by ``2**32 - 1``, while FP32 uses exact
 integer threshold predicates; the random index of the seed permutation is the FP64 form, on MPS formed from
@@ -61,6 +63,7 @@ from collections.abc import Mapping
 from typing import Any
 
 import torch
+from ufs_physics_common.precision import wide_dtype
 
 WORKING_DTYPES = (torch.float32, torch.float64)
 _HOST_SCALAR_TYPES = frozenset((int, float, bool, str, bytes, complex, type(None)))
@@ -108,13 +111,21 @@ def move_tree(tree: Any, *, dtype: torch.dtype | str | None = None,
     """Convert setup tensors once, preserving object aliases and the autograd graph.
 
     Integer/bool tensors keep their dtype. Named tuples and device metadata are
-    included. No conversion occurs inside a timestep or a compiled region.
+    included. No conversion occurs inside a timestep or a compiled region. A converted tensor keeps the
+    Dynamo dimension marks of its source (the MERRA-2 month-slot axis, ``merra2_to``): without them an f32
+    run's compiled radiation group guards the slot count of its start date.
     """
     dtype = resolve_dtype(dtype) if dtype is not None else None
     # The device tensors report (e.g. cuda:0 for "cuda"): device metadata is compared with tensor devices. The probe
     # is an integer tensor: a float64 default dtype cannot be allocated on MPS.
     device = torch.empty(0, dtype=torch.uint8, device=device).device if device is not None else None
     memo = {} if memo is None else memo
+
+    def wide(value: Any) -> Any:  # a field marked wide: the device's wide dtype, never the working dtype
+        if not isinstance(value, torch.Tensor):
+            return build(value)
+        target = device if device is not None else value.device
+        return value.to(device=target, dtype=wide_dtype(target))
 
     def build(value: Any) -> Any:
         # Host column metadata contains millions of immutable scalar leaves.
@@ -127,10 +138,15 @@ def move_tree(tree: Any, *, dtype: torch.dtype | str | None = None,
             if value.is_complex():
                 raise ValueError("complex tensors are not supported in a coupled case")
             out = value.to(device=device, dtype=dtype if value.is_floating_point() else None)
+            if out is not value:  # a converted tensor keeps its Dynamo dimension marks (maybe_mark_dynamic)
+                for name, mark in vars(value).items():
+                    if name.startswith(("_dynamo_", "_has_dynamo_")):
+                        setattr(out, name, mark)
         elif isinstance(value, torch.device):
             out = value if device is None else device
         elif dataclasses.is_dataclass(value) and not isinstance(value, type):
-            changes = {f.name: build(getattr(value, f.name)) for f in dataclasses.fields(value) if f.init}
+            changes = {f.name: (wide(getattr(value, f.name)) if f.metadata.get("dtype") == "wide" else
+                                build(getattr(value, f.name))) for f in dataclasses.fields(value) if f.init}
             out = value if all(v is getattr(value, k) for k, v in changes.items()) else dataclasses.replace(value, **changes)
         elif isinstance(value, Mapping):
             items = {k: build(v) for k, v in value.items()}

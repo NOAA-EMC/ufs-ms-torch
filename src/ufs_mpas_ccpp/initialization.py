@@ -29,8 +29,7 @@ from sa_sas_deep_convection_torch.samf_interstitials import (
 from .clock import _nint_nonnegative
 from .containers import NativeAtmosphere, ProjectionMesh, Statein, Stateout
 from .grid import Grid, GridProjection, project_grid
-from .distributed import global_rows
-from .ledger import _ordered_totals
+from .ledger import owned_totals
 from .nsst import NSSTControl
 from .physics_prefix import PhysicsPrefixControl
 from .precision import WORKING_DTYPES
@@ -503,6 +502,21 @@ def prepare_microphysics_controls(physics_namelist: Mapping[str, Any], *,
 
 V17_DATA_YEARS = 2  # the initial year and the next: a run may cross one new year
 RADIATION_DATA_HOURS = 384.0  # the lead whose MERRA-2 months a case prepares
+# MERRA-2 month slots a case prepares: a run of up to RADIATION_DATA_HOURS reads at most 3 months, and every case of a
+# mesh then holds a climatology of one shape, whatever its start date (a compiled region then serves any start date).
+MERRA2_SLOTS = 3
+
+
+def aerosol_months(year: int, month: int, day: int, hour: int, *, hours: float = RADIATION_DATA_HOURS) -> tuple[int, ...]:
+    """The MERRA-2 months a case prepares: those a run of ``hours`` reads (``aerinterpol``), then the months that
+    follow in time, to ``MERRA2_SLOTS`` (more only for a run that reads more)."""
+    from rrtmgp_radiation_torch.merra2 import months_needed
+
+    months, lead = set(months_needed(year, month, day, hour, hours=hours)), float(hours)
+    while len(months) < MERRA2_SLOTS:
+        lead += 24.0
+        months.update(months_needed(year, month, day, hour, hours=lead))
+    return tuple(sorted(months))
 
 
 def prepare_radiation_config(physics_namelist: Mapping[str, Any], *,
@@ -622,7 +636,7 @@ def _v17_radiation_data(value, *, input_dir, grid, jdat, aer_jdat, initial_year,
     input_dir = Path(input_dir)
     device = jdat.device
     years = range(initial_year, initial_year + V17_DATA_YEARS)
-    out["data_year0"] = initial_year
+    out["data_year0"] = torch.tensor(initial_year, dtype=torch.int64, device=device)
     if isol == 2:
         out["solc0"] = torch.tensor([_load_annual_solar_constant(y, filename="solarconstant_noaa_an.txt",
                                      physics_input_dir=input_dir) for y in years], dtype=torch.float64, device=device)
@@ -636,7 +650,7 @@ def _v17_radiation_data(value, *, input_dir, grid, jdat, aer_jdat, initial_year,
         if grid is None or aer_jdat is None:
             raise ValueError("MERRA-2 preparation needs the grid and aer_jdat")
         y, m, d, _, h = (int(v) for v in jdat.detach().cpu().tolist()[:5])
-        months = merra2.months_needed(y, m, d, h, hours=forecast_hours)
+        months = aerosol_months(y, m, d, h, hours=forecast_hours)
         out["merra2"] = merra2.merra2_to(
             merra2.prepare_merra2_climatology(input_dir, grid.xlat_d, grid.xlon_d, months), device)
         out["merra2_optics"] = merra2.merra2_to(merra2.load_merra2_optics(input_dir, con_pi=UFS_CONSTANTS.PI), device)
@@ -742,7 +756,7 @@ def _prepare_ugwpv1_gwd_controls(physics_namelist, ugwp_namelist, *, geometry, i
     """
     from pathlib import Path
 
-    from .gwd_v1 import prepare_ugwpv1
+    from .gwd_v1 import per_column_setup, prepare_ugwpv1
 
     def value(name, default):
         return _static_namelist_value(physics_namelist, name, default)
@@ -774,6 +788,8 @@ def _prepare_ugwpv1_gwd_controls(physics_namelist, ugwp_namelist, *, geometry, i
     # One host read of the reference pressures: the source initializes from host scalars.
     ugwpv1 = prepare_ugwpv1(ugwp_namelist, ak=tuple(geometry.ak.tolist()), bk=tuple(geometry.bk.tolist()),
                             levs=geometry.ak.numel()-1, tau_file=Path(input_dir) / "ugwp_limb_tau.nc")
+    # Its kvg and kion profiles follow the initial condition: one row of graph inputs, not guarded constants.
+    ugwpv1 = per_column_setup(ugwpv1)
     control = {**flags, "lonr": resolution, "ntrac": 10, "ntke": 9, "spp_gwd": 0,
         "tend_opt_gwd": value("tend_opt_gwd", 3), "lssav": True, "flag_for_gwd_generic_tend": True,
         "index_of_temperature": 10, "index_of_x_wind": 11, "index_of_y_wind": 12,
@@ -825,9 +841,10 @@ def initialize_reference_geometry(
         (torch.isfinite(area) & (area > 0.0)).all() & torch.isfinite(pressure).all(),
         "invalid native reference geometry inputs",
     )
-    totals = _ordered_totals(
-        global_rows(torch.cat((area[:, None], area[:, None] * pressure), dim=1), halo),
+    totals = owned_totals(
+        torch.cat((area[:, None], area[:, None] * pressure), dim=1),
         torch.zeros(pressure.shape[1] + 1, dtype=area.dtype, device=area.device),
+        halo,
     )
     global_area = totals[0]
     ak = totals[1:] / global_area

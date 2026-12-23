@@ -36,15 +36,88 @@ def working_power(base: torch.Tensor, exponent: float) -> torch.Tensor:
 
 
 
+# The device assertion rejects messages of this many characters or more: CUDA and XPU 255, MPS 250.
+_MESSAGE_LIMITS = {"cuda": 255, "mps": 250, "xpu": 255}
+
+
+def device_message(message: str, device: torch.device) -> str:
+    """``message`` for a device assertion on ``device``: CUDA and XPU reject messages of 255 characters or more, MPS
+    of 250 or more, so there a longer one keeps its first limit - 5 characters (250 on CUDA and XPU, 245 on MPS) and
+    ends with "...)"."""
+    limit = _MESSAGE_LIMITS.get(device.type)
+    return message[:limit - 5] + "...)" if limit is not None and len(message) >= limit else message
+
+
 def assert_async(predicate: torch.Tensor, message: str) -> None:
     """``torch._assert_async`` on every device, without a host read: a false predicate raises ``RuntimeError(message)``
     where the device reports it (on CPU at the call; on CUDA and MPS at a later synchronization, an
-    ``AcceleratorError``, a ``RuntimeError``). The MPS kernel rejects messages of 250 characters or more: there a longer
-    one keeps its first 245 characters and ends with "...)".
+    ``AcceleratorError``, a ``RuntimeError``). A message too long for the device is shortened (``device_message``).
     """
-    if predicate.device.type == "mps" and len(message) >= 250:
-        message = message[:245] + "...)"
-    torch_compat.assert_async(predicate, message)
+    torch_compat.assert_async(predicate, device_message(message, predicate.device))
+
+
+def combined_by_shape(conditions) -> list[torch.Tensor]:
+    """The Boolean tensors of ``conditions`` combined elementwise (and), one per shape and device, in first-seen order.
+
+    Compiled, Inductor does not fuse reductions of different inputs, so a reduction for each condition launched one
+    or two kernels; a reduction of each combined condition reads all its conditions in one. Eager, each condition
+    after the first of its shape costs one elementwise kernel, as its own reduction did.
+    """
+    combined: list[torch.Tensor] = []
+    for condition in conditions:
+        for index, group in enumerate(combined):
+            if group.shape == condition.shape and group.device == condition.device:
+                combined[index] = group & condition
+                break
+        else:
+            combined.append(condition)
+    return combined
+
+
+def all_true(conditions) -> torch.Tensor:
+    """Device Boolean: every element of every Boolean tensor in ``conditions`` is true (no host read).
+
+    One row reduction per shape (``combined_by_shape``; a row is an index of the first axis), then the rows of one
+    length combined and reduced once: a stack of one flag per condition copied each flag with a kernel, and a
+    global reduction of a combined condition may run in one CUDA block (``containers._finite_flags``).
+    """
+    rows: list[torch.Tensor] = []
+    for group in combined_by_shape(conditions):
+        rows.append(group.all(dim=tuple(range(1, group.ndim))) if group.ndim > 1 else group.reshape(-1))
+    ok = None
+    for flags in combined_by_shape(rows):
+        ok = flags.all() if ok is None else ok & flags.all()
+    return ok
+
+
+class DeviceChecks:
+    """Conditions checked by one device assertion, without a host read.
+
+    ``require(condition, message)`` takes an elementwise Boolean condition; ``finish()`` asserts that every element
+    of every condition is true (``all_true``: one reduction per shape). Compiled, each separate check (its reduction
+    and assertion) launched one to three kernels. Every element stays checked. A failure names every check of the
+    call (on CPU; a device keeps as many as its message limit holds), not the one that failed. Create and finish
+    it inside one compiled graph: across a graph break each condition would become a stored graph output.
+    """
+
+    def __init__(self, label: str):
+        self._label = label
+        self._conditions: list[torch.Tensor] = []
+        self._messages: list[str] = []
+
+    def require(self, condition: torch.Tensor, message: str) -> None:
+        if condition.dtype != torch.bool:
+            raise TypeError(f"device check {message!r} requires a Boolean condition")
+        self._conditions.append(condition)
+        self._messages.append(message)
+
+    def finish(self) -> None:
+        if self._conditions:
+            ok = all_true(self._conditions)
+            messages = "; ".join(dict.fromkeys(self._messages))
+            self._conditions, self._messages = [], []
+            assert_async(ok, f"{self._label} (one of: {messages})")
+
 
 def resolve_dtype(dtype: torch.dtype | str = DTYPE) -> torch.dtype:
     if dtype in (torch.float32, "float32"):

@@ -47,6 +47,7 @@ With step graphs disabled, global and CPU-partitioned forecasts retain native-fi
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import datetime as dt_
 import hashlib
@@ -829,8 +830,8 @@ def run_forecast(case: Mapping[str, Any] | str | Path, output_dir: str | Path, *
                  dtype: torch.dtype | str | None = None, setup_group=None,
                  partition_path: str | Path | None = None, owned_order: str = "hilbert", history: bool = True,
                  checkpoint_hours: float | None = None, resume: str | Path | None = None,
-                 resume_latest: bool = False,
-                 complete_cycle: bool = False, on_output=None) -> CoupledCycleState:
+                 resume_latest: bool = False, complete_cycle: bool = False, on_output=None,
+                 compile_store: str | Path | None = None) -> CoupledCycleState:
     """Run ``case`` to the absolute ``hours`` lead, with optional full coupled restart.
 
     ``on_output(lead_seconds)``, if given, is called after the files of each output time are submitted.
@@ -842,6 +843,9 @@ def run_forecast(case: Mapping[str, Any] | str | Path, output_dir: str | Path, *
     Every step runs every scheme full batch over the owned columns (``operational_profile``); no memory
     plan applies to the forward. ``step_graphs=False`` uses ordinary intervals without graph-pool memory;
     compilation of physics and dycore stays independent.
+    ``compile_store`` is a folder that keeps the compiled regions (``compile.store``): the first forecast of a
+    configuration compiles into it, and later ones, from any initial condition, load from it. It needs a case folder,
+    a compiled run and one rank. The output folder's ``regions.json`` counts what was loaded and compiled.
     ``partition_path`` (a ``graph.info.part.N`` file, N = world size) sets the cell owners when this call
     loads the case; one rank checks a ``part.1`` file. ``owned_order="hilbert"`` (the default) orders the owned rows
     of every entity in memory along a Hilbert curve of their centres (``mpas_pytorch.distributed.partition``), so
@@ -855,11 +859,14 @@ def run_forecast(case: Mapping[str, Any] | str | Path, output_dir: str | Path, *
 
     owned = not isinstance(case, Mapping)
     parallel = dist.is_initialized() and dist.get_world_size() > 1
-    # Several ranks replay step windows with the emulated recorder (an eager rerun per step; the window's overflow
-    # and finite decisions are consensus over the ranks). A CUDA Graph capture of the NCCL halo transport is not
-    # supported.
-    if parallel and step_graphs and target.type == "cuda":
-        raise ValueError("distributed CUDA runs do not support step graphs (CUDA Graph replay); use --no-step-graphs")
+    if compile_store is not None:
+        if parallel:
+            raise ValueError("a compile store supports one rank")
+        if not owned:
+            raise ValueError("a compile store needs a case folder")
+        if not (scheme_compile or dycore_compile):
+            raise ValueError("a compile store needs scheme_compile or dycore_compile")
+        case_folder = Path(case)
     if complete_cycle and (parallel or history):
         raise ValueError("complete-cycle publication requires one rank and --no-history")
     if complete_cycle and owned_order != "global":
@@ -972,8 +979,19 @@ def run_forecast(case: Mapping[str, Any] | str | Path, output_dir: str | Path, *
         _cycle_products(output_dir, **{**contract, "total_seconds": completed}, allow_later=True)
     previous = {}
     previous_asserts = compile_policy.set_compiled_asserts(True)
+    if scheme_compile or dycore_compile:
+        from .compile.tuning import rebase_static_autotuners
+
+        rebase_static_autotuners()
     try:
-        with torch.no_grad():
+        with torch.no_grad(), contextlib.ExitStack() as stack:
+            regions = None
+            if compile_store is not None:
+                from .compile import store
+
+                regions = stack.enter_context(store.compiled_regions(compile_store, store.identity(
+                    case_folder, arguments, device=target, dtype=native["u"].dtype, schemes=scheme_compile,
+                    dycore=dycore_compile), device=target))
             state = restored
             if state is None:
                 state = initialize_cold_cycle(native, mesh, config=config, **case["cold_arguments"]).state
@@ -983,8 +1001,11 @@ def run_forecast(case: Mapping[str, Any] | str | Path, output_dir: str | Path, *
                 native = case = None
             previous = operational_profile(state, duration_seconds=total - completed, arguments=arguments,
                                            scheme_compile=scheme_compile)
-            runtime_policy.prime_tempo_forecast(n_cells=sizes["nCells"], n_levels=sizes["nVertLevels"], dt=dt,
-                device=target.type, compiled=runtime_policy.scheme_compile_selected("apply_tempo"))
+            runtime_policy.prime_tempo_forecast(
+                ranks=dist.get_world_size() if parallel else 1, dt=dt, device=target.type,
+                compiled=runtime_policy.scheme_compile_selected("apply_tempo"), stored=regions is not None)
+            if regions is not None:
+                runtime_policy.set_sw_daylit_fraction(store.yearly_sw_daylit_fraction(state, arguments, regions.store))
             runtime_policy.set_step_graphs(step_graphs)
             # One runner: each step variant records once per forecast. The cold state's own tensors are handed
             # over; those sharing storage with what the driver still holds (the caller's case, mesh,
@@ -997,6 +1018,7 @@ def run_forecast(case: Mapping[str, Any] | str | Path, output_dir: str | Path, *
                 runner = StepGraphRunner(donated=[v for v in flatten_state(state)[0].values()
                                                   if isinstance(v, torch.Tensor)
                                                   and v.untyped_storage().data_ptr() not in held], **arguments)
+                stack.callback(runner.close)  # no recorded graph outlives its forecast
             native_phases = (total - completed > dt and runner is None and native_boundary_supported(config, device))
             handed, state = [state], None
             writer = StreamWriter(target, write=_reuse_stream if complete_cycle and (
@@ -1076,6 +1098,8 @@ def run_forecast(case: Mapping[str, Any] | str | Path, output_dir: str | Path, *
                     output.close(raise_error=False)
                 for output in writers:
                     output.raise_error()
+                if regions is not None:
+                    (output_dir / "regions.json").write_text(json.dumps(regions.report(), indent=1) + "\n")
                 if complete_cycle:
                     _publish_complete_cycle(output_dir, **contract)
     finally:
@@ -1139,6 +1163,9 @@ def command_parser() -> argparse.ArgumentParser:
                         help="compile radiation only; leave the other physics schemes eager")
     parser.add_argument("--dycore-compile", action="store_true")
     parser.add_argument("--compile", action="store_true", help="compile both physics and dycore regions")
+    parser.add_argument("--compile-store", type=Path, metavar="DIR",
+                        help="keep the compiled regions in DIR: the first forecast of a configuration compiles, later "
+                             "ones load (one rank)")
     parser.add_argument("--no-step-graphs", dest="step_graphs", action="store_false",
                         help="run ordinary intervals without CUDA graph capture")
     parser.add_argument("--no-history", dest="history", action="store_false",
@@ -1153,6 +1180,9 @@ def main(argv: list[str] | None = None, *, parser: argparse.ArgumentParser | Non
     options = parser.parse_args(argv)
     if options.radiation_compile and (options.scheme_compile or options.compile):
         parser.error("--radiation-compile conflicts with --scheme-compile and --compile")
+    if options.compile_store is not None and not (options.radiation_compile or options.scheme_compile
+                                                  or options.dycore_compile or options.compile):
+        parser.error("--compile-store needs --compile or another compile option")
     if torch.get_num_interop_threads() != 1:
         torch.set_num_interop_threads(1)
     if options.threads:
@@ -1193,7 +1223,8 @@ def main(argv: list[str] | None = None, *, parser: argparse.ArgumentParser | Non
                                          options.scheme_compile or options.compile),
                          dycore_compile=options.dycore_compile or options.compile, step_graphs=options.step_graphs,
                          partition_path=options.partition, owned_order=options.owned_order, history=options.history,
-                         on_output=progress, **{name: getattr(options, name) for name in run_options})
+                         on_output=progress, compile_store=options.compile_store,
+                         **{name: getattr(options, name) for name in run_options})
             record["status"] = "complete"
         except BaseException as error:
             record["status"] = f"failed: {type(error).__name__}: {error}"

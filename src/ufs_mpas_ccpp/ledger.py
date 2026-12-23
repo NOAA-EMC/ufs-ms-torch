@@ -12,7 +12,7 @@ from mpas_pytorch import _torch_compat as torch_compat
 from mpas_pytorch import devices
 
 from .containers import NativeAtmosphere, assert_all_finite, static_tensor
-from .distributed import global_rows, rank_values
+from .distributed import chain_total, current, global_rows, rank_values
 from .projection import TracerContract, _working_on_device
 from .reverse import ThermodynamicCommit
 
@@ -66,7 +66,29 @@ def _ordered_totals(values: torch.Tensor, initial: torch.Tensor) -> torch.Tensor
     return torch.cumsum(torch.cat((initial[None, :], rows), dim=0), dim=0)[-1]
 
 
-def _fixed_point_totals(rows: torch.Tensor) -> torch.Tensor:
+def owned_totals(values: torch.Tensor, initial: torch.Tensor, exchanger=None) -> torch.Tensor:
+    """``_ordered_totals`` of every rank's owned rows in global-ID order (``global_rows``), after ``initial``.
+
+    Float32 on a partition does not build the global rows: each rank adds its own rows exactly
+    (``_fixed_point_totals`` with the ranks' count, peaks and integer sums combined), which gives the global rows'
+    bits; only the residual below each value's represented part (zero for most values) is added in rank order. The
+    global rows and their sum hold about 1.8 KB per mesh cell on every rank. Float64 keeps the source-ordered scan
+    over the global rows, each block of global IDs on its rank in turn (``chain_total``; case preparation runs it in
+    float64 for every run): the same totals, and each owned row's derivative is the ranks' cotangents summed in rank
+    order, as with the global rows on every rank. The derivative of the replicated ``initial`` goes to rank 0's copy
+    (the global-rows scan gave each rank its own cotangent)."""
+    exchanger = current() if exchanger is None else exchanger
+    rows = values.reshape(-1, initial.numel())
+    if exchanger is None:
+        return _ordered_totals(rows, initial)
+    if rows.dtype == torch.float64:  # the scan in global-ID order, block by block along the ranks
+        return chain_total(rows, initial, _ordered_totals, exchanger)
+    local = torch.cat((initial[None, :], rows), dim=0) if exchanger.transport.rank == 0 else rows
+    return _fixed_point_totals(local, count=exchanger.partition.cells.global_count + 1,
+                               combine=lambda value: rank_values(value, exchanger))
+
+
+def _fixed_point_totals(rows: torch.Tensor, *, count: int | None = None, combine=None) -> torch.Tensor:
     """The float32 column sums of ``rows [N, k]``: the exact sum rounded once, on every device and in any row order.
 
     Each column in units of a power of two 2**shift that puts its largest magnitude near 2**bits
@@ -80,12 +102,19 @@ def _fixed_point_totals(rows: torch.Tensor) -> torch.Tensor:
     The integer parts carry no derivative (``round``'s is zero, the integers none); the result adds the float32 sum
     of each value minus its represented part, the bits below 2**(shift - 24) (zero for most values, at most
     N * 2**(shift - 25) in all), so autograd differentiates the total as the plain sum in both modes.
+
+    On a partition, ``rows`` are this rank's, ``count`` the rows of all ranks, and ``combine`` stacks each rank's
+    value (``rank_values``): the finite flags, peaks and integer sums of the ranks then give the global rows' bits.
     """
-    n = rows.shape[0]
+    n = rows.shape[0] if count is None else count
     bits = 62 - n.bit_length()
     finite = torch.isfinite(rows).all(dim=0)
+    if combine is not None:
+        finite = combine(finite.to(torch.int32)).amin(dim=0) > 0
     clean = torch.where(finite, rows, 0.0)
     peak = clean.abs().amax(dim=0)
+    if combine is not None:
+        peak = combine(peak).amax(dim=0)
     exponent = torch.ceil(torch.log2(torch.where(peak > 0.0, peak, 1.0))).to(torch.int32)
     shift = torch.clamp_min(exponent - bits, -102)  # at most 128 - bits <= 126 for N below 2**60: a normal power
 
@@ -97,18 +126,22 @@ def _fixed_point_totals(rows: torch.Tensor) -> torch.Tensor:
     # scaled - whole is exact (|.| <= 1/2, Sterbenz); its 24-bit fraction is an integer below 2**23.
     part = torch.round((scaled - whole) * 16777216.0)
     fraction = part.to(torch.int64).sum(dim=0)
+    whole_sum = whole.to(torch.int64).sum(dim=0)
+    # The represented part of each value is exact in float32 (scaled has 24 significant bits), so the remainder
+    # clean - represented is exact: the bits the integers dropped.
+    represented = (whole + part * 2.0**-24) * power(shift)
+    residual = (clean - represented).sum(dim=0)
+    if combine is not None:  # integer sums are exact in any order
+        fraction, whole_sum, residual = (combine(value).sum(dim=0) for value in (fraction, whole_sum, residual))
     carry = torch.div(fraction, 16777216, rounding_mode="floor")
     remainder = fraction - carry * 16777216  # [0, 2**24)
-    units = whole.to(torch.int64).sum(dim=0) + carry  # the sum is units + remainder / 2**24, times 2**shift
+    units = whole_sum + carry  # the sum is units + remainder / 2**24, times 2**shift
     # |units| < 2**38: the exact sum as one int64 of 2**(shift - 24) units, rounded once. Above, every float32 and
     # rounding midpoint at that size is an integer: 2 * units + (remainder > 0) rounds as the exact sum does.
     small = torch.abs(units) < 2**38
     fine = (units * 16777216 + remainder).to(torch.float32) * power(shift - 24)
     coarse = (2 * units + (remainder > 0).to(torch.int64)).to(torch.float32) * power(shift - 1)
-    # The represented part of each value is exact in float32 (scaled has 24 significant bits), so the remainder
-    # clean - represented is exact: the bits the integers dropped.
-    represented = (whole + part * 2.0**-24) * power(shift)
-    total = torch.where(small, fine, coarse) + (clean - represented).sum(dim=0)
+    total = torch.where(small, fine, coarse) + residual
     return torch.where(finite, total, float("nan")).to(rows.dtype)
 
 

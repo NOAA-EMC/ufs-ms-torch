@@ -50,9 +50,9 @@ from mpas_pytorch.dynamics.stencil_ops import (
     _pinned_identity,
     _static_connectivity_cache_allowed,
     _static_mask_all_true,
-    _static_slot_all_true,
     _tensor_version_cache_key,
     gather_rows,
+    static_index,
 )
 from mpas_pytorch.utils.checks import require_consistent_device
 
@@ -172,27 +172,10 @@ def _explicit_scalar_transport_static_all_true(
     return bool(_static_mask_all_true(mask, allow_cuda_sync=allow_cuda_sync))
 
 
-def _explicit_scalar_transport_slot_all_true(
-    mask: torch.Tensor,
-    *,
-    allow_cuda_sync: bool = False,
-) -> tuple[bool, ...]:
-    metadata = _static_slot_all_true(mask, allow_cuda_sync=allow_cuda_sync)
-    if metadata is None:
-        return tuple(False for _ in range(mask.shape[1]))
-    return metadata
-
-
-def _explicit_scalar_transport_long_index(index: torch.Tensor) -> torch.Tensor:
-    return index if index.dtype == torch.int64 else index.to(dtype=torch.int64)
-
-
 def _explicit_scalar_transport_safe_zero_invalid(
-    indices0: torch.Tensor, valid: torch.Tensor
+    indices0: torch.Tensor, valid: torch.Tensor, rows: int
 ) -> torch.Tensor:
-    return _explicit_scalar_transport_long_index(
-        torch.where(valid, indices0, torch.zeros_like(indices0))
-    )
+    return static_index(torch.where(valid, indices0, torch.zeros_like(indices0)), rows)
 
 
 def _explicit_scalar_transport_density_time_weights(
@@ -302,7 +285,7 @@ def _build_explicit_scalar_transport_connectivity_payload(
     edge_valid = edge_slots < n_edges_cell.unsqueeze(1)
     cell_edges_1based = edgesOnCell[cell_slice, :active_slot_count]
     cell_edges_0based = _explicit_scalar_transport_safe_zero_invalid(
-        cell_edges_1based - 1, edge_valid
+        cell_edges_1based - 1, edge_valid, nEdges
     )
     cell_edges_in_patch = (~edge_valid) | (
         (cell_edges_0based >= edge_start) & (cell_edges_0based < edge_end)
@@ -314,11 +297,13 @@ def _build_explicit_scalar_transport_connectivity_payload(
     cell_edges_local = _explicit_scalar_transport_safe_zero_invalid(
         cell_edges_0based - edge_start,
         cell_edges_in_patch & edge_valid,
+        nEdges,
     )
-    edge_sign = edgesOnCell_sign[cell_slice, :active_slot_count].to(dtype=compute_dtype)
-    edge_valid_all_by_slot = _explicit_scalar_transport_slot_all_true(
-        edge_valid, allow_cuda_sync=True
+    # Zero at invalid slots, by a differentiable product: the flux sum needs no mask.
+    edge_sign = edgesOnCell_sign[cell_slice, :active_slot_count] * edge_valid.to(
+        dtype=compute_dtype
     )
+    edge_valid_all_by_slot = (True,) * active_slot_count
     cell_edge_relation = StaticSlotRelation(
         "explicit_scalar_transport.cell_edges",
         indices=cell_edges_0based,
@@ -335,6 +320,7 @@ def _build_explicit_scalar_transport_connectivity_payload(
         edge_start=edge_start + 1,
         edge_end=edge_end,
         n_adv_cells_max=nAdvCellsMax,
+        n_cells=nCells,
     )
     pattern_c_operator = PatternCOperator(pattern_c_payload)
 
@@ -1250,7 +1236,7 @@ def atm_advance_scalars_work(
     advCellsForEdge: torch.Tensor,  # (nEdges+1, nAdvCellsMax) - contains 1-based cell indices
     adv_coefs: torch.Tensor,  # (nEdges+1, nAdvCellsMax)
     adv_coefs_3rd: torch.Tensor,  # (nEdges+1, nAdvCellsMax)
-    horiz_flux_arr: torch.Tensor,  # (nEdges+1, nVertLevels, num_scalars) - input/output
+    horiz_flux_arr: torch.Tensor,  # (nEdges+1, nVertLevels, num_scalars) - base, read only
     do_physics: bool = False,
     _compile_region_names: tuple[str, ...] | frozenset[str] | None = None,
     _compile_mode: str = "reduce-overhead",
@@ -1302,7 +1288,7 @@ def atm_advance_scalars_work(
         advCellsForEdge: Advection cell indices per edge (contains 1-based indices)
         adv_coefs: Advection coefficients
         adv_coefs_3rd: Third-order advection coefficients
-        horiz_flux_arr: Horizontal flux array (updated on output)
+        horiz_flux_arr: Base of the horizontal flux rows outside the owned patch (read only)
         coef_3rd_scale: config_coef_3rd_order scale (0-d tensor or None); multiplies coef_3rd_order and
             adv_coefs_3rd at their uses
 
@@ -1310,7 +1296,6 @@ def atm_advance_scalars_work(
         Dictionary containing:
             - scalar_new: Updated scalar values
             - scalar_tend_save: Scalar tendencies
-            - horiz_flux_arr: Horizontal fluxes at edges
     """
     device = require_consistent_device(
         "atm_advance_scalars_work",
@@ -1439,8 +1424,12 @@ def atm_advance_scalars_work(
         horiz_flux_arr,
         coef_3rd_scale,
     )
+    # The flux is not returned into the state: the next call reads it only as the base of the rows outside the
+    # owned patch, which are zero in every stored flux (the first call reads an absent, zero base, and no other code
+    # writes or exchanges it), so an absent base gives the same bits. Kept, it held an edge x level x scalar array
+    # through the monotonic transport of the last RK stage.
+    del horiz_flux_arr_out
     return {
         "scalar_new": scalar_new_out,
         "scalar_tend_save": scalar_tend_save_out,
-        "horiz_flux_arr": horiz_flux_arr_out,
     }

@@ -109,8 +109,14 @@ def allocate_physics_prefix_scratch(
     if dtype not in WORKING_DTYPES or min(ncol, nlev) < 1:
         raise ValueError("physics prefix requires nonempty float32/float64 column/layer state")
 
+    # Every reset is a stride-0 view of one element per dtype and value (as _zero_like; their readers write new
+    # tensors, and a write into one raises): one fill for all of them, where each field's own fill would be a kernel.
+    zero, large = (torch.full((), value, dtype=dtype, device=device) for value in (0.0, huge))
+    false = torch.zeros((), dtype=torch.bool, device=device)
+    integer_zero = torch.zeros((), dtype=torch.int32, device=device)
+
     def zeros(*shape):
-        return torch.zeros(shape, dtype=dtype, device=device)
+        return zero.expand(shape)
 
     scratch = {
         n: zeros(ncol)
@@ -170,7 +176,7 @@ def allocate_physics_prefix_scratch(
     }
     scratch.update(
         {
-            n: torch.full((ncol,), huge, dtype=dtype, device=device)
+            n: large.expand(ncol)
             for n in (
                 "ep1d_land",
                 "cmm_land",
@@ -218,11 +224,11 @@ def allocate_physics_prefix_scratch(
             scratch[f"{field}_{surface}"] = (
                 zeros(ncol)
                 if field == "ztmax"
-                else torch.full((ncol,), huge, dtype=dtype, device=device)
+                else large.expand(ncol)
             )
     scratch.update(
         {
-            n: torch.zeros(ncol, dtype=torch.bool, device=device)
+            n: false.expand(ncol)
             for n in (
                 "dry",
                 "wet",
@@ -236,7 +242,7 @@ def allocate_physics_prefix_scratch(
     )
     scratch["flag_iter"] = torch.ones(ncol, dtype=torch.bool, device=device)
     for name in ("islmsk", "islmsk_cice"):
-        scratch[name] = torch.zeros(ncol, dtype=torch.int32, device=device)
+        scratch[name] = integer_zero.expand(ncol)
     scratch["kinver"] = torch.full((ncol,), nlev, dtype=torch.int32, device=device)
     scratch["lndp_vgf"] = zeros()
     scratch["del"] = zeros(ncol, nlev)
@@ -255,7 +261,7 @@ def allocate_physics_prefix_scratch(
     for name in ("ten_t", "ten_u", "ten_v", "ten_t_pbl", "ten_q_pbl"):
         scratch[name] = zeros(ncol, nlev)
     scratch["tkeh"] = zeros(ncol, nlev + 1)
-    scratch["kpbl"] = torch.zeros(ncol, dtype=torch.int32, device=device)
+    scratch["kpbl"] = integer_zero.expand(ncol)
     for name in ("dusfc1", "dvsfc1", "dtsfc1", "dqsfc1"):
         scratch[name] = zeros(ncol)
     # CCPP_Interstitial reset initializes these before either GWD cap runs.
@@ -270,6 +276,19 @@ def allocate_physics_prefix_scratch(
 def _zero_like(like: torch.Tensor) -> torch.Tensor:
     """Zeros shaped like ``like``: a stride-0 view of one zero, a distinct tensor object per call."""
     return like.new_zeros(()).expand(like.shape)
+
+
+def _own_columns(scratch: Mapping[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """``scratch`` with each stride-0 column field ``[ncol]`` as real columns, one stack per dtype. The first surface
+    pass then reads the layouts the second reads (the first pass's writes), so each surface region has one compiled
+    variant, not one per pass."""
+    out = dict(scratch)
+    resets = [name for name, value in scratch.items() if value.ndim == 1 and value.stride(0) == 0]
+    for dtype in dict.fromkeys(scratch[name].dtype for name in resets):
+        names = [name for name in resets if scratch[name].dtype == dtype]
+        out.update(zip(names, torch.stack([scratch[name] for name in names]).unbind(0), strict=True))
+    return out
+
 
 def _get_prs(
     state: Statein, scratch: Mapping[str, torch.Tensor]
@@ -302,9 +321,10 @@ def _interstitial_1(
         "work2": 1.0 - work1,
         "islmsk": _nint_nonnegative(surface.slmsk).to(torch.int32),
     }
+    zero = state.tgrs.new_zeros(())  # stride-0 resets of one element (allocate_physics_prefix_scratch)
     for name in ("dudt", "dvdt", "dtdt"):
-        work[name] = torch.zeros_like(state.tgrs)
-    work["dqdt"] = torch.zeros_like(state.qgrs)
+        work[name] = zero.expand(state.tgrs.shape)
+    work["dqdt"] = zero.expand(state.qgrs.shape)
     return replace(carry, intdiag={**carry.intdiag, "psurf": state.pgr}), work
 
 
@@ -484,7 +504,7 @@ def prepare_physics_prefix(
         pre.sfcprop, scaled.carry, scaled.interstitial
     )
     carry, scratch = _interstitial_2(statein, pre.sfcprop, carry, scratch, control)
-    return PhysicsPrefixResult(scaled.stateout, pre.sfcprop, carry, phy_f2d, scratch)
+    return PhysicsPrefixResult(scaled.stateout, pre.sfcprop, carry, phy_f2d, _own_columns(scratch))
 
 
 def apply_surface_layer(

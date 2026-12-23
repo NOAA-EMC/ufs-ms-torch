@@ -62,6 +62,7 @@ from mpas_pytorch.dynamics.static_payloads import (
     StaticSlotRelation,
 )
 from mpas_pytorch.dynamics.stencil_ops import (
+    _INT32_ELEMENTS,
     _accumulate_ordered_slot,
     _active_slot_count,
     _clone_for_grad,
@@ -77,6 +78,7 @@ from mpas_pytorch.dynamics.stencil_ops import (
     _tensor_carries_autodiff,
     _tensor_version_cache_key,
     gather_rows,
+    static_index,
     sum_fortran_order,
 )
 from mpas_pytorch.profiling import profile_section
@@ -190,6 +192,21 @@ def _monotonic_scalar_transport_positive_scalar_all_cell_patch(
     return torch.cat(parts, dim=0)
 
 
+def _level_selected_form(n_levels: int) -> bool:
+    """Compiled inference forms a level-banded array as one tensor over all levels, each level's value selected
+    (``torch.where``) from the expressions of its band, not written band by band into an empty array: Inductor then
+    forms it inside its consumer (the cell edge updates read these arrays at their own element only) and stores none
+    of them. Band writes give an array several writers, which Inductor neither fuses into a consumer nor reuses for
+    the consumer's outputs. Eager and derivative runs keep the band writes."""
+    return n_levels > 2 and _compile_active() and not torch.is_grad_enabled()
+
+
+def _level_padded(value: torch.Tensor, *, before: int = 0, after: int = 0) -> torch.Tensor:
+    """``value`` with zero levels added below (``before``) or above (``after``) on dim 1, for a level selection that
+    never takes them."""
+    return torch.nn.functional.pad(value, (0, 0, before, after))
+
+
 def _monotonic_scalar_transport_apply_vertical_upwind_updates(
     *,
     scalar_old_rows: torch.Tensor,
@@ -208,6 +225,15 @@ def _monotonic_scalar_transport_apply_vertical_upwind_updates(
         return scalar_old_rows * rho_zz_old_rows.unsqueeze(2)
     rho = rho_zz_old_rows.unsqueeze(2)
     rd = rdnw[:n_levels].view(1, n_levels, 1)
+    if _level_selected_form(n_levels):
+        # The same terms in the same order, selected by level: f_k (the outgoing flux, none at the top level) and
+        # f_(k-1) (the incoming flux, none at the bottom level) padded to every level.
+        level = torch.arange(n_levels, device=scalar_old_rows.device).view(1, n_levels, 1)
+        stored = scalar_old_rows * rho
+        outgoing = torch.where(
+            level < n_levels - 1, stored - _level_padded(flux_upwind_mid, after=1) * rd, stored
+        )
+        return torch.where(level > 0, outgoing + _level_padded(flux_upwind_mid, before=1) * rd, outgoing)
     out = scalar_old_rows.new_empty(scalar_old_rows.shape)
     out[:, 0:1, :] = (
         scalar_old_rows[:, 0:1, :] * rho[:, 0:1, :]
@@ -236,6 +262,20 @@ def _monotonic_scalar_transport_scale_patches_from_mid_flux(
     tau: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute limiter scale patches without materializing padded wdtn rows."""
+    if _level_selected_form(n_vert_levels):
+        # Each level's lower and upper face flux, selected by level: the bottom and top faces from wdtn_patch, the
+        # interior faces from wdtn_mid_patch; then the band expressions below, the same for every level.
+        level = torch.arange(n_vert_levels, device=wdtn_patch.device).view(1, n_vert_levels, 1)
+        prev = torch.where(level == 0, wdtn_patch[:, 0:1, :], _level_padded(wdtn_mid_patch, before=1))
+        next_ = torch.where(
+            level == n_vert_levels - 1,
+            wdtn_patch[:, n_vert_levels : n_vert_levels + 1, :],
+            _level_padded(wdtn_mid_patch, after=1),
+        )
+        level_rdnw = rdnw[0:n_vert_levels].view(1, n_vert_levels, 1)
+        scale_in = -level_rdnw * ((-fct_max_zero(-next_, tau=tau)) - fct_max_zero(prev, tau=tau))
+        scale_out = -level_rdnw * (fct_max_zero(next_, tau=tau) - (-fct_max_zero(-prev, tau=tau)))
+        return scale_in, scale_out
     shape = (wdtn_patch.shape[0], n_vert_levels, wdtn_patch.shape[2])
     scale_in_patch = wdtn_patch.new_empty(shape)
     scale_out_patch = wdtn_patch.new_empty(shape)
@@ -326,7 +366,7 @@ def _monotonic_scalar_transport_apply_cell_edge_upwind_updates_from_static(
     scalar_new_rows: torch.Tensor,
     scale_in_patch: torch.Tensor,
     scale_out_patch: torch.Tensor,
-    flux_upwind_edge_patch: torch.Tensor,
+    upwind_at,
     flux_tmp_edge_patch: torch.Tensor,
     cell_edges_0based: torch.Tensor,
     edge_sign: torch.Tensor,
@@ -334,13 +374,14 @@ def _monotonic_scalar_transport_apply_cell_edge_upwind_updates_from_static(
     edge_valid_weight: torch.Tensor,
     tau: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Apply each ordered cell-edge update to its running accumulator."""
+    """Apply each ordered cell-edge update to its running accumulator.
+
+    ``upwind_at(edge_index)``: the upwind edge flux at those edges (cells x levels x scalars), a gather of a
+    stored edge array or the same expression formed from the gathered edge inputs."""
     n_cells = int(cell_edges_0based.shape[0])
     for slot in range(cell_edges_0based.shape[1]):
         edge_index = cell_edges_0based[:, slot]
-        scalar_contribution = gather_rows(
-            flux_upwind_edge_patch, edge_index
-        ) * signed_inv_area_weight[:, slot].view(n_cells, 1, 1)
+        scalar_contribution = upwind_at(edge_index) * signed_inv_area_weight[:, slot].view(n_cells, 1, 1)
         signed_flux = edge_sign[:, slot].view(n_cells, 1, 1) * gather_rows(
             flux_tmp_edge_patch, edge_index
         )
@@ -361,16 +402,17 @@ def _monotonic_scalar_transport_apply_cell_edge_upwind_updates_from_static(
 def _monotonic_scalar_transport_apply_cell_edge_flux_updates_from_static(
     *,
     scalar_new_rows: torch.Tensor,
-    flux_edge_patch: torch.Tensor,
+    flux_at,
     cell_edges_0based: torch.Tensor,
     signed_inv_area_weight: torch.Tensor,
 ) -> torch.Tensor:
-    """Subtract each limited edge flux from the running cell state."""
+    """Subtract each limited edge flux from the running cell state.
+
+    ``flux_at(edge_index, slot)``: the limited edge flux at that slot's edges (cells x levels x scalars), a gather of
+    a stored edge array or the same expression formed from the gathered edge inputs."""
     n_cells = int(cell_edges_0based.shape[0])
     for slot in range(cell_edges_0based.shape[1]):
-        contribution = gather_rows(
-            flux_edge_patch, cell_edges_0based[:, slot]
-        ) * signed_inv_area_weight[:, slot].view(n_cells, 1, 1)
+        contribution = flux_at(cell_edges_0based[:, slot], slot) * signed_inv_area_weight[:, slot].view(n_cells, 1, 1)
         if not torch.is_grad_enabled() and not _compile_active():
             scalar_new_rows.sub_(contribution)
         else:
@@ -584,10 +626,9 @@ def _neighbor_scalar_bounds_slots(
 
 
 def _monotonic_scalar_transport_safe_zero_invalid(
-    indices0: torch.Tensor, valid: torch.Tensor
+    indices0: torch.Tensor, valid: torch.Tensor, rows: int
 ) -> torch.Tensor:
-    out = torch.where(valid, indices0, torch.zeros_like(indices0))
-    return out if out.dtype == torch.int64 else out.to(dtype=torch.int64)
+    return static_index(torch.where(valid, indices0, torch.zeros_like(indices0)), rows)
 
 
 def _monotonic_scalar_transport_static_all_true(
@@ -806,7 +847,7 @@ def _monotonic_scalar_transport_pattern_c_flux_region(
         adv_coef=payload["adv_coef"],
         adv_coef_3rd=payload["adv_coef_3rd"],
         slot_cells_matrix=payload["slot_cells_matrix"],
-        slot_valid_matrix=payload["slot_valid_matrix"],
+        ten_slots=payload["ten_slots"],
         adv_coef_3rd_scale=coef_3rd_scale,
     )
     edge_active_mask = edge_cell_relation.active_3d
@@ -834,20 +875,20 @@ def _monotonic_scalar_transport_horizontal_source_flux(
     adv_coef: torch.Tensor,
     adv_coef_3rd: torch.Tensor,
     slot_cells_matrix: torch.Tensor,
-    slot_valid_matrix: torch.Tensor,
+    ten_slots: torch.Tensor,
     adv_coef_3rd_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Preserve SELECT CASE(10) association with fixed-shape tensor masks.
 
     ``adv_coef_3rd_scale`` (0-d tensor or None; the config_coef_3rd_order scale) multiplies each third-order
-    coefficient; 1.0 is bitwise neutral.
+    coefficient; 1.0 is bitwise neutral. ``ten_slots`` marks the edges with ten advection cells; the coefficients of
+    empty slots are zero.
     """
     velocity = uh_avg[edge_start:edge_end, :]
     # The same 1.0 as a constant, not a loaded input: compiled, each slot's [edge, level] factor then
     # reads four tensors, and Inductor inlines it into the tracer product it is broadcast into
     # instead of storing it (with a fifth read it stores all ten factor fields).
     one = torch.ones((), dtype=one.dtype, device=one.device)
-    ten_slots = (slot_valid_matrix.sum(dim=1) == 10).view(-1, 1)
     # copysign(one, velocity) as a select (same bits, signed zeros included; Metal codegen has no copysign).
     velocity_sign = torch.where(torch.signbit(velocity), -one, one)
     total: torch.Tensor | None = None
@@ -865,11 +906,7 @@ def _monotonic_scalar_transport_horizontal_source_flux(
             velocity * (a + velocity_sign * b),
         )
         scalar = gather_rows(scalar_field, slot_cells_matrix[:, slot])
-        contribution = torch.where(
-            slot_valid_matrix[:, slot].view(-1, 1, 1),
-            factor.unsqueeze(2) * scalar,
-            0.0,
-        )
+        contribution = factor.unsqueeze(2) * scalar
         del scalar, factor
         if total is None:
             # Ten-slot edges start from their first contribution; the others from 0 + it, as
@@ -971,7 +1008,7 @@ def _monotonic_scalar_transport_upwind_scale_prep_region(
             scalar_new_rows=scalar_new_rows,
             scale_in_patch=scale_in_patch,
             scale_out_patch=scale_out_patch,
-            flux_upwind_edge_patch=flux_upwind_edge_patch,
+            upwind_at=lambda edge_index: gather_rows(flux_upwind_edge_patch, edge_index),
             flux_tmp_edge_patch=flux_tmp_edge_patch,
             cell_edges_0based=cell_edge_relation.indices,
             edge_sign=cell_edge_relation.sign,
@@ -1122,7 +1159,7 @@ def _monotonic_scalar_transport_final_update_region(
     scalar_stage1 = (
         _monotonic_scalar_transport_apply_cell_edge_flux_updates_from_static(
             scalar_new_rows=scalar_cell_patch,
-            flux_edge_patch=flux_limited_patch,
+            flux_at=lambda edge_index: gather_rows(flux_limited_patch, edge_index),
             cell_edges_0based=cell_edge_relation.indices,
             signed_inv_area_weight=cell_edge_relation.weights,
         )
@@ -1223,12 +1260,15 @@ def _monotonic_scalar_transport_horizontal_upwind_value(
 
     n_levels = int(scalar_old_all.shape[1])
     level = torch.arange(n_levels, device=velocity.device, dtype=torch.long).view(1, -1)
-    flat_index = torch.where(
+    upstream_cell = torch.where(
         velocity >= 0.0,
         edge_cell_first.view(-1, 1),
         edge_cell_second.view(-1, 1),
     )
-    flat_index.mul_(n_levels).add_(level)
+    if scalar_old_all.shape[0] * n_levels >= _INT32_ELEMENTS:
+        upstream_cell = upstream_cell.to(dtype=torch.int64)  # an int32 table would wrap in the product
+    # Out of place, in this form: index_proof proves ``row * n_levels + level``.
+    flat_index = upstream_cell * n_levels + level
     upstream_value = gather_rows(
         scalar_old_all.reshape(-1, scalar_old_all.shape[2]),
         flat_index.reshape(-1),
@@ -1265,7 +1305,7 @@ def _monotonic_scalar_transport_streaming_scale_prepare_numeric(
     pattern_adv_coef: torch.Tensor,
     pattern_adv_coef_3rd: torch.Tensor,
     pattern_slot_cells: torch.Tensor,
-    pattern_slot_valid: torch.Tensor,
+    pattern_ten_slots: torch.Tensor,
     pattern_slot_valid_all: bool | None,
     pattern_use_full_width: bool,
     pattern_fallback_rows: torch.Tensor,
@@ -1346,7 +1386,7 @@ def _monotonic_scalar_transport_streaming_scale_prepare_numeric(
         adv_coef=pattern_adv_coef,
         adv_coef_3rd=pattern_adv_coef_3rd,
         slot_cells_matrix=pattern_slot_cells,
-        slot_valid_matrix=pattern_slot_valid,
+        ten_slots=pattern_ten_slots,
         adv_coef_3rd_scale=coef_3rd_scale,
     )
     flux_edge_patch = _monotonic_scalar_transport_masked_value_or_zero(
@@ -1406,12 +1446,45 @@ def _monotonic_scalar_transport_streaming_scale_prepare_numeric(
         flux_upwind_last = flux_upwind_edge_patch[:, :, last_scalar].clone()
     if return_scratch:
         flux_tmp_last = flux_tmp_edge_patch[:, :, last_scalar].clone()
+
+    def _upwind_at_formed(edge_index):
+        # Without derivatives: the upwind flux of the gathered edges, formed as above from their gathered inputs
+        # (the same elementwise expression and mask), so the cell updates hold no stored upwind edge x level x
+        # scalar array beside flux_tmp.
+        value = (
+            gather_rows(dv_edge_patch, edge_index).view(-1, 1, 1)
+            * dt
+            * _monotonic_scalar_transport_horizontal_upwind_value(
+                scalar_old_all=scalar_old_all,
+                velocity=gather_rows(uh_avg_edges, edge_index),
+                edge_cell_first=gather_rows(edge_cell_first, edge_index),
+                edge_cell_second=gather_rows(edge_cell_second, edge_index),
+                tau=tau,
+            )
+        )
+        return _monotonic_scalar_transport_masked_value_or_zero(
+            value,
+            gather_rows(edge_cell_valid, edge_index).unsqueeze(1).unsqueeze(2),
+            mask_all=edge_interior_all,
+        )
+
+    if is_grad_mode():
+        # Under derivatives the stored edge array is saved once; formed per slot, each slot would save its own
+        # gathered inputs.
+        stored = flux_upwind_edge_patch
+
+        def upwind_at(edge_index):
+            return gather_rows(stored, edge_index)
+    else:
+        upwind_at = _upwind_at_formed
+    del flux_upwind_edge_patch
+
     scalar_cell_patch, scale_in_cell_patch, scale_out_cell_patch = (
         _monotonic_scalar_transport_apply_cell_edge_upwind_updates_from_static(
             scalar_new_rows=scalar_new_rows,
             scale_in_patch=scale_in_patch,
             scale_out_patch=scale_out_patch,
-            flux_upwind_edge_patch=flux_upwind_edge_patch,
+            upwind_at=upwind_at,
             flux_tmp_edge_patch=flux_tmp_edge_patch,
             cell_edges_0based=cell_edge_indices,
             edge_sign=cell_edge_sign,
@@ -1420,7 +1493,6 @@ def _monotonic_scalar_transport_streaming_scale_prepare_numeric(
             tau=tau,
         )
     )
-    del flux_upwind_edge_patch
     del scale_out_patch, scale_in_patch
 
     if torch.is_grad_enabled():
@@ -1486,7 +1558,7 @@ def _monotonic_scalar_transport_streaming_limited_update_numeric(
     pattern_adv_coef: torch.Tensor,
     pattern_adv_coef_3rd: torch.Tensor,
     pattern_slot_cells: torch.Tensor,
-    pattern_slot_valid: torch.Tensor,
+    pattern_ten_slots: torch.Tensor,
     pattern_slot_valid_all: bool | None,
     pattern_use_full_width: bool,
     pattern_fallback_rows: torch.Tensor,
@@ -1541,6 +1613,9 @@ def _monotonic_scalar_transport_streaming_limited_update_numeric(
     coef_3rd_scale: torch.Tensor | None = None,  # read by the prepare phase only
     prepared: tuple[torch.Tensor, ...],
     scale_row_end: int | None = None,
+    limiter_own_cell: torch.Tensor | None = None,
+    limiter_other_cell: torch.Tensor | None = None,
+    limiter_slot_active: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -1565,46 +1640,77 @@ def _monotonic_scalar_transport_streaming_limited_update_numeric(
     grad_mode = is_grad_mode()
     if scale_row_end is not None:
         row_end = scale_row_end
-    c1_in, c2_in, c1_out, c2_out = _gather_limiter_scale_pairs(
-        scale_in_limited=scale_in_limited,
-        scale_out_limited=scale_out_limited,
-        edge_cell1_safe=edge_cell_first,
-        edge_cell2_safe=edge_cell_second,
-        row_start=row_start,
-        row_end=row_end,
-        edge_cell1_local_idx=edge_cell_first_local if scale_row_end is None else None,
-        edge_cell2_local_idx=edge_cell_second_local if scale_row_end is None else None,
-        edge_cell1_local_valid=edge_cell_first_local_valid
-        if scale_row_end is None
-        else None,
-        edge_cell2_local_valid=edge_cell_second_local_valid
-        if scale_row_end is None
-        else None,
-        edge_cell1_local_all=edge_cell_first_local_all
-        if scale_row_end is None
-        else None,
-        edge_cell2_local_all=edge_cell_second_local_all
-        if scale_row_end is None
-        else None,
-    )
+    local = scale_row_end is None
+    scale_in_all, scale_out_all = scale_in_limited, scale_out_limited
+
+    def limited_at(edge_index=None):
+        # The limited flux at the gathered edges (all edges for None): the same elementwise expressions and masks
+        # on the gathered edge inputs, so no edge x level x scalar limited flux is stored beside flux_after
+        # without derivatives.
+        def at(value):
+            return value if edge_index is None or value is None else gather_rows(value, edge_index)
+
+        c1_in, c2_in, c1_out, c2_out = _gather_limiter_scale_pairs(
+            scale_in_limited=scale_in_all,
+            scale_out_limited=scale_out_all,
+            edge_cell1_safe=at(edge_cell_first),
+            edge_cell2_safe=at(edge_cell_second),
+            row_start=row_start,
+            row_end=row_end,
+            edge_cell1_local_idx=at(edge_cell_first_local) if local else None,
+            edge_cell2_local_idx=at(edge_cell_second_local) if local else None,
+            edge_cell1_local_valid=at(edge_cell_first_local_valid) if local else None,
+            edge_cell2_local_valid=at(edge_cell_second_local_valid) if local else None,
+            edge_cell1_local_all=edge_cell_first_local_all if local else None,
+            edge_cell2_local_all=edge_cell_second_local_all if local else None,
+        )
+        flux = at(flux_after)
+        flux_limited = _monotonic_scalar_transport_signed_limiter_value(
+            flux,
+            fct_min(c1_out, c2_in),
+            fct_min(c1_in, c2_out),
+            tau=tau,
+        )
+        return _monotonic_scalar_transport_masked_select(
+            edge_active_mask if edge_active_all is True else at(edge_active_mask),
+            flux_limited,
+            flux,
+            mask_all=edge_active_all,
+        )
+
+    flux_limited_patch = None
+    if grad_mode or return_scratch:
+        # Under derivatives the stored edge array is saved once (formed per slot, each slot would save its own
+        # gathered inputs); the scratch return needs the stored last scalar.
+        flux_limited_patch = limited_at()
+        if return_scratch:
+            flux_limited_last = flux_limited_patch[:, :, last_scalar].clone()
+
+        def flux_at(edge_index, slot):
+            return gather_rows(flux_limited_patch, edge_index)
+    elif limiter_own_cell is not None and not local:
+        # Each row's own scales are read once instead of once per edge slot. The slot's sign says which end of the
+        # edge the row's cell is, so the flux direction selects the same two scales as limited_at, bit for bit.
+        own_in = gather_rows(scale_in_all, limiter_own_cell)
+        own_out = gather_rows(scale_out_all, limiter_own_cell)
+
+        def flux_at(edge_index, slot):
+            flux = gather_rows(flux_after, edge_index)
+            other = limiter_other_cell[:, slot]
+            outgoing = (flux >= 0.0) == (cell_edge_weights[:, slot].view(-1, 1, 1) > 0.0)
+            limited = flux * torch.where(
+                outgoing,
+                fct_min(own_out, gather_rows(scale_in_all, other)),
+                fct_min(own_in, gather_rows(scale_out_all, other)),
+            )
+            return torch.where(limiter_slot_active[:, slot].view(-1, 1, 1), limited, flux)
+    else:
+
+        def flux_at(edge_index, slot):
+            return limited_at(edge_index)
     # Only the gather consumes ghost scales. Vertical updates remain owned-cell work.
     scale_in_limited = scale_in_limited[: scalar_cell_patch.shape[0]]
     scale_out_limited = scale_out_limited[: scalar_cell_patch.shape[0]]
-    flux_limited = _monotonic_scalar_transport_signed_limiter_value(
-        flux_after,
-        fct_min(c1_out, c2_in),
-        fct_min(c1_in, c2_out),
-        tau=tau,
-    )
-    flux_limited_patch = _monotonic_scalar_transport_masked_select(
-        edge_active_mask,
-        flux_limited,
-        flux_after,
-        mask_all=edge_active_all,
-    )
-    if return_scratch:
-        flux_limited_last = flux_limited_patch[:, :, last_scalar].clone()
-    del flux_after, flux_limited, c1_in, c2_in, c1_out, c2_out
 
     wdtn_limited_mid = _monotonic_scalar_transport_signed_limiter_value(
         wdtn_mid_patch,
@@ -1629,12 +1735,12 @@ def _monotonic_scalar_transport_streaming_limited_update_numeric(
     scalar_stage1 = (
         _monotonic_scalar_transport_apply_cell_edge_flux_updates_from_static(
             scalar_new_rows=scalar_cell_patch,
-            flux_edge_patch=flux_limited_patch,
+            flux_at=flux_at,
             cell_edges_0based=cell_edge_indices,
             signed_inv_area_weight=cell_edge_weights,
         )
     )
-    del flux_limited_patch
+    flux_at = limited_at = flux_after = flux_limited_patch = None
     if grad_mode:
         scalar_stage2 = (
             scalar_stage1 - rdnw.view(1, n_vert_levels, 1) * vertical_limited_delta
@@ -1701,7 +1807,7 @@ def _monotonic_scalar_transport_streaming_scalar_transport_tile_numeric(
     pattern_adv_coef: torch.Tensor,
     pattern_adv_coef_3rd: torch.Tensor,
     pattern_slot_cells: torch.Tensor,
-    pattern_slot_valid: torch.Tensor,
+    pattern_ten_slots: torch.Tensor,
     pattern_slot_valid_all: bool | None,
     pattern_use_full_width: bool,
     pattern_fallback_rows: torch.Tensor,
@@ -1772,7 +1878,7 @@ def _monotonic_scalar_transport_streaming_scalar_transport_tile_numeric(
         pattern_adv_coef,
         pattern_adv_coef_3rd,
         pattern_slot_cells,
-        pattern_slot_valid,
+        pattern_ten_slots,
         pattern_slot_valid_all,
         pattern_use_full_width,
         pattern_fallback_rows,
@@ -1948,7 +2054,7 @@ def _monotonic_scalar_transport_streaming_static_arguments(
         payload.get("adv_coef"),
         payload.get("adv_coef_3rd"),
         payload.get("slot_cells_matrix"),
-        payload.get("slot_valid_matrix"),
+        payload.get("ten_slots"),
         payload.get("fallback_rows"),
     )
     if not all(isinstance(value, torch.Tensor) for value in pattern_tensors):
@@ -2064,6 +2170,8 @@ def _monotonic_scalar_transport_streaming_static_arguments(
 
 
 def _monotonic_scalar_transport_streaming_tile_plan(
+    *,
+    limiter_cells: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
     **static_kwargs: object,
 ) -> MonotonicScalarTransportStreamingTilePlan:
     """Build a stateless callable whose public signature contains dynamic tensors only."""
@@ -2109,6 +2217,9 @@ def _monotonic_scalar_transport_streaming_tile_plan(
             functools.partial(
                 _monotonic_scalar_transport_streaming_limited_update_numeric,
                 *static_args,  # type: ignore[arg-type]
+                limiter_own_cell=limiter_cells[0],
+                limiter_other_cell=limiter_cells[1],
+                limiter_slot_active=limiter_cells[2],
             ),
         ),
         store_callable=cast(
@@ -2599,6 +2710,37 @@ def _monotonic_scalar_transport_connectivity_payload_cache_key(
     )
 
 
+def _monotonic_scalar_transport_limiter_cells(
+    *,
+    edge_cells: tuple[torch.Tensor, torch.Tensor],
+    edge_sign: torch.Tensor,
+    slot_active: torch.Tensor,
+    row_start: int,
+    n_cells: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The limiter's scale rows by cell: each row's own cell, the cell across each slot's edge, and the active slots.
+
+    The edge sign says which end is the row's cell (positive: the first). A padding row lists the edges of the cell
+    it copies, so its own cell is that cell and not the row. A row whose active slots disagree on its cell gets the
+    row number -1, which the gather rejects."""
+    first = edge_sign > 0
+    own_by_slot = torch.where(first, edge_cells[0], edge_cells[1])
+    other = torch.where(first, edge_cells[1], edge_cells[0])
+    own = torch.arange(
+        row_start, row_start + edge_sign.shape[0], device=edge_sign.device, dtype=own_by_slot.dtype
+    )
+    if edge_sign.shape[1]:
+        slot = slot_active.to(torch.uint8).argmax(dim=1, keepdim=True)
+        own = torch.where(slot_active.any(dim=1), own_by_slot.gather(1, slot)[:, 0], own)
+        agrees = (~slot_active | (own_by_slot == own.unsqueeze(1))).all(dim=1)
+        own = torch.where(agrees, own, -1)
+    return (
+        static_index(own, n_cells),
+        static_index(torch.where(slot_active, other, 0), n_cells),
+        slot_active,
+    )
+
+
 def _build_monotonic_scalar_transport_connectivity_payload(
     *,
     device: torch.device,
@@ -2644,6 +2786,7 @@ def _build_monotonic_scalar_transport_connectivity_payload(
     density_cell_edges_0based = _monotonic_scalar_transport_safe_zero_invalid(
         density_cell_edges_1based - 1,
         density_edge_valid,
+        nEdges,
     )
     density_edge_sign = edgesOnCell_sign[solve_cell_slice, :density_max_edges].to(
         dtype=compute_dtype
@@ -2655,7 +2798,7 @@ def _build_monotonic_scalar_transport_connectivity_payload(
     neighbors_1based = cellsOnCell[solve_cell_slice, :neighbor_max_edges]
     neighbor_valid = (neighbors_1based >= 1) & (neighbors_1based <= nCells)
     neighbors_0based = _monotonic_scalar_transport_safe_zero_invalid(
-        neighbors_1based - 1, neighbor_valid
+        neighbors_1based - 1, neighbor_valid, nCells
     )
     neighbor_valid_all_by_slot = _monotonic_scalar_transport_slot_all_true(
         neighbor_valid,
@@ -2676,10 +2819,10 @@ def _build_monotonic_scalar_transport_connectivity_payload(
         (edge_cell1 < nCellsSolve) | (edge_cell2 < nCellsSolve)
     )
     edge_cell1_safe = _monotonic_scalar_transport_safe_zero_invalid(
-        edge_cell1, edge_interior
+        edge_cell1, edge_interior, nCells
     )
     edge_cell2_safe = _monotonic_scalar_transport_safe_zero_invalid(
-        edge_cell2, edge_interior
+        edge_cell2, edge_interior, nCells
     )
     edge_cell1_local_valid = (edge_cell1_safe >= cell_solve_start) & (
         edge_cell1_safe < cell_solve_end
@@ -2700,7 +2843,7 @@ def _build_monotonic_scalar_transport_connectivity_payload(
     edge_valid = edge_slots < n_edges_cell.unsqueeze(1)
     cell_edges_1based = edgesOnCell[solve_cell_slice, :neighbor_max_edges]
     cell_edges_0based = _monotonic_scalar_transport_safe_zero_invalid(
-        cell_edges_1based - 1, edge_valid
+        cell_edges_1based - 1, edge_valid, nEdges
     )
     edge_sign = edgesOnCell_sign[solve_cell_slice, :neighbor_max_edges].to(
         dtype=compute_dtype
@@ -2722,6 +2865,7 @@ def _build_monotonic_scalar_transport_connectivity_payload(
         edge_start=edge_start + 1,
         edge_end=edge_end,
         n_adv_cells_max=advCellsForEdge.shape[1],
+        n_cells=nCells,
     )
     pattern_c_operator = PatternCOperator(pattern_c_payload)
 
@@ -2863,6 +3007,13 @@ def _build_monotonic_scalar_transport_connectivity_payload(
         "edge_reduce_signed_inv_area": edge_reduce_signed_inv_area,
         "edge_reduce_valid_inv_area": edge_reduce_valid_inv_area,
         "cell_edge_reduce_relation": cell_edge_reduce_relation,
+        "limiter_cells": _monotonic_scalar_transport_limiter_cells(
+            edge_cells=(edge_cell1_safe[cell_edges_local], edge_cell2_safe[cell_edges_local]),
+            edge_sign=edge_sign,
+            slot_active=edge_reduce_valid & edge_active[cell_edges_local],
+            row_start=cell_solve_start,
+            n_cells=nCells,
+        ),
         "bdy_mask": bdy_mask,
         "bdy_mask_all": bdy_mask_all,
         "pattern_c_payload": pattern_c_payload,
@@ -3003,6 +3154,7 @@ def build_monotonic_scalar_transport_numeric_plan(
         "edge_interior_all": payload.get("edge_interior_all"),
         "edge_active_all": payload.get("edge_active_all"),
         "bdy_mask_all": payload.get("bdy_mask_all"),
+        "limiter_cells": payload["limiter_cells"],
         "prefer_low_memory_reductions": low_memory,
         "reduction_slot_tile_width": reduction_width,
     }
@@ -4031,6 +4183,7 @@ def _atm_advance_scalars_mono_work_no_chunk(
                 edge_interior_all=edge_interior_all,
                 edge_active_all=edge_active_all,
                 bdy_mask_all=conn["bdy_mask_all"],
+                limiter_cells=conn["limiter_cells"],
                 prefer_low_memory_reductions=prefer_low_memory_reductions,
                 reduction_slot_tile_width=reduction_slot_tile_width,
                 return_scratch=return_scratch,

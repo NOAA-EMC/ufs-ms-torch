@@ -5,12 +5,15 @@
 
 from __future__ import annotations
 
+import functools
+import math
 from dataclasses import dataclass
 from typing import Mapping
 
 import torch
 from mpas_pytorch import _torch_compat as torch_compat
 import torch.autograd.forward_ad as forward_ad
+from mpas_pytorch.precision import all_true, combined_by_shape, device_message
 
 
 def static_tensor(values, *, dtype: torch.dtype, device: torch.device | str) -> torch.Tensor:
@@ -28,24 +31,46 @@ def _freeze(values):
     return tuple(_freeze(v) for v in values) if isinstance(values, (list, tuple)) else values
 
 
-# The device assertion rejects messages of this many characters or more: CUDA and XPU 255, MPS 250.
-_MESSAGE_LIMITS = {"cuda": 255, "mps": 250, "xpu": 255}
-
-
-def device_message(message: str, device: torch.device) -> str:
-    """``message`` for a device assertion on ``device``: CUDA and XPU reject messages of 255 characters or more, MPS
-    of 250 or more, so there a longer one keeps its first limit - 5 characters (250 on CUDA and XPU, 245 on MPS) and
-    ends with "...)"."""
-    limit = _MESSAGE_LIMITS.get(device.type)
-    return message[:limit - 5] + "...)" if limit is not None and len(message) >= limit else message
 
 
 def _finite_flags(primals):
     # Return row flags across the compiled boundary. A fused global reduction
     # otherwise scans every field with one CUDA block on the 60km workload.
-    return tuple(torch.isfinite(value).all(dim=tuple(range(1, value.ndim)))
-                 if value.ndim > 1 else torch.isfinite(value).reshape(-1)
-                 for value in primals)
+    # Fields of one shape share one row reduction (combined_by_shape), not one each.
+    return tuple(finite.all(dim=tuple(range(1, finite.ndim))) if finite.ndim > 1 else finite.reshape(-1)
+                 for finite in combined_by_shape(torch.isfinite(value) for value in primals))
+
+
+def _all_finite(primals):
+    """Device flag, true when every element of ``primals`` is finite.
+
+    The maximum absolute value is finite exactly when every element is (NaN propagates). Contiguous
+    fields of one dtype share one multi-tensor reduction (Inductor calls the same aten op), a few kernels
+    for a list where ``aminmax`` launches one per field. Compiled, the
+    finiteness of other layouts (views, expanded fields) is combined elementwise per shape before one
+    reduction (``all_true``): ``aminmax`` launches one or two kernels per field there. Eager, they keep ``aminmax``:
+    one kernel per field.
+    """
+    compiling = torch.compiler.is_compiling()
+    groups: dict = {}
+    bounds = []
+    strided = []  # compiled: their finiteness, combined per shape (all_true)
+    for value in primals:
+        if value.is_contiguous():
+            groups.setdefault(value.dtype, []).append(value)
+        elif compiling:
+            strided.append(torch.isfinite(value))
+        else:
+            bounds.extend(torch.aminmax(value))
+    for group in groups.values():
+        bounds.extend(torch._foreach_norm(group, ord=math.inf))
+    if compiling:
+        # Inductor copies each operand of a stack of these scalars with its own kernel; it fuses a chain of maximums.
+        # Both propagate NaN, and the absolute value keeps -inf.
+        if bounds:
+            strided.append(torch.isfinite(functools.reduce(torch.maximum, (bound.abs() for bound in bounds))))
+        return all_true(strided)
+    return torch.isfinite(torch.stack(bounds)).all()
 
 
 def assert_all_finite(values: Mapping[str, torch.Tensor], label: str, *, exclude: tuple[str, ...] = (),
@@ -70,8 +95,7 @@ def assert_all_finite(values: Mapping[str, torch.Tensor], label: str, *, exclude
                 rows = compiled(_finite_flags, normalize_layouts=False)(primals)
                 flags = torch.cat(rows).all()
             else:
-                extrema = [bound for value in primals for bound in torch.aminmax(value)]
-                flags = torch.isfinite(torch.stack(extrema)).all()
+                flags = _all_finite(primals)
         message = f"nonfinite {label} (one of: {', '.join(names)})"
         # Keep the assertion outside the compiled predicate, independent of compiled-assert policy.
         torch_compat.assert_async(flags, device_message(message, flags.device))

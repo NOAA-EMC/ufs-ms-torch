@@ -7,7 +7,7 @@ from __future__ import annotations
 import torch
 from ufs_physics_common.precision import working_power
 from sa_tke_edmf_torch.autodiff import safe_positive_denominator, safe_sqrt_nonnegative
-from sa_tke_edmf_torch.compile import run_compile_island
+from sa_tke_edmf_torch.compile import regional, run_compile_island
 from sa_tke_edmf_torch.constants import (
     F32_0P001,
     F32_0P1,
@@ -226,33 +226,47 @@ def _mixing_length_parcel_chunk(
     rlmx_scale=None,
     elmx_scale=None,
 ):
+    """Upward and downward parcel displacements from every start level, in blocks of eight levels.
+
+    ``starts`` is ``arange(KM - 1)[None]``: column j of a [ncol, start] field is start level j. A parcel enters a
+    sweep at its start level, so an upward block [first, stop) changes the starts below ``stop`` only and a downward
+    block those from ``first`` up. Eager, a block computes these starts alone (the rest pass through), which holds
+    less for the backward. Compiled regions keep the full width: one graph per block shape serves every block.
+    """
     F32_0P001, F32_0P4 = real_coefficients
     KM = zl.shape[1]
     (indices, thvx_start, seed, zero, dz_all, shear_all, gotvx2_rows,
      thvx_rows, start_up, start_dn, initial_active) = run_compile_island(
         "k_mixing_length", "parcel_prepare", _parcel_prepare,
         zl, thvx, tke, gotvx, shr2, starts, F32_0P001)
-    energy, zlup = seed, zero
-    active_up = initial_active
-    for first in range(0, KM - 1, 8):
-        stop = min(first + 8, KM - 1)
-        energy, zlup, active_up = run_compile_island(
-            "k_mixing_length", "parcel_levels", _parcel_levels,
-            energy, zlup, active_up, thvx_start, dz_all[first:stop],
-            gotvx2_rows[first + 1:stop + 1], thvx_rows[first + 1:stop + 1],
-            shear_all[first:stop], start_up[first:stop], F32_0P4, upward=True,
-        )
-    energy = seed
-    zldn = zero
-    active_dn = initial_active
-    for stop in range(KM - 2, 0, -8):
-        first = max(0, stop - 8)
-        energy, zldn, active_dn = run_compile_island(
-            "k_mixing_length", "parcel_levels", _parcel_levels,
-            energy, zldn, active_dn, thvx_start, dz_all[first:stop],
-            gotvx2_rows[first:stop], thvx_rows[first:stop],
-            shear_all[first:stop], start_dn[first + 1:stop + 1], F32_0P4, upward=False,
-        )
+    count = seed.shape[1]
+    full_width = regional()
+    lengths = []
+    for upward in (True, False):
+        carry = (seed, zero, initial_active)
+        blocks = ([(first, min(first + 8, KM - 1)) for first in range(0, KM - 1, 8)] if upward else
+                  [(max(0, stop - 8), stop) for stop in range(KM - 2, 0, -8)])
+        for first, stop in blocks:
+            # One loop body, no helper function: Dynamo would compile a helper as a frame of its own (14 more graphs).
+            rows = slice(first + 1, stop + 1) if upward else slice(first, stop)
+            entered = start_up[first:stop] if upward else start_dn[first + 1:stop + 1]
+            low, high = (0, count) if full_width else (0, stop) if upward else (first, count)
+            narrow = high - low < count
+            inputs = (*carry, thvx_start)
+            if narrow:
+                inputs = tuple(value[:, low:high] for value in inputs)
+                entered = entered[:, :, low:high]
+            result = run_compile_island(
+                "k_mixing_length", "parcel_levels", _parcel_levels,
+                *inputs, dz_all[first:stop], gotvx2_rows[rows], thvx_rows[rows],
+                shear_all[first:stop], entered, F32_0P4, upward=upward,
+            )
+            if narrow:
+                result = tuple(torch.cat((new, old[:, high:]) if upward else (old[:, :low], new), dim=1)
+                               for old, new in zip(carry, result, strict=True))
+            carry = result
+        lengths.append(carry[1])
+    (zlup, zldn), (energy, _, active_dn) = lengths, carry
     return run_compile_island(
         "k_mixing_length", "parcel_finish", _parcel_finish,
         zi, zl, gotvx, tsea, stress, qv, phims, rlmnz, indices, thvx_start,

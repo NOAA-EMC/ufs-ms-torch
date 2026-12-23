@@ -3397,9 +3397,9 @@ def _vege_flux_setup(
     top_df = _gather_top_layer(df, snow_levels)
     top_dz = _gather_top_layer(dzsnso, snow_levels)
     top_stc = _gather_top_layer(temperature_snow_soil, snow_levels)
-    prslk1x = torch.pow(prsl1 / 100000.0, NOAHMP_EXNER_EXP)
+    prslk1x = working_power(prsl1 / 100000.0, NOAHMP_EXNER_EXP)
     prslkix = 1.0 / prslk1x
-    psfc_exner = torch.pow(ps / 100000.0, NOAHMP_EXNER_EXP)
+    psfc_exner = working_power(ps / 100000.0, NOAHMP_EXNER_EXP)
     prsik1x = 1.0 / psfc_exner
     prslk1x = prslk1x if prslk1_input is None else prslk1_input
     prslkix = prslkix if prslki_input is None else prslki_input
@@ -4518,9 +4518,9 @@ def _bare_flux_opt_sfc3_flat_impl(
     cm_work = cm_state if cm is None else cm
     ch_work = ch_state if ch is None else ch
     ustar_work = torch.sqrt(torch.clamp(cm_work, min=0.0)) * ur if ustarx is None else ustarx
-    prslk1x = torch.pow(prsl1 / 100000.0, NOAHMP_EXNER_EXP)
+    prslk1x = working_power(prsl1 / 100000.0, NOAHMP_EXNER_EXP)
     prslkix = 1.0 / prslk1x
-    psfc_exner = torch.pow(ps / 100000.0, NOAHMP_EXNER_EXP)
+    psfc_exner = working_power(ps / 100000.0, NOAHMP_EXNER_EXP)
     prsik1x = 1.0 / psfc_exner
     prslk1x = prslk1x if prslk1_input is None else prslk1_input
     prslkix = prslkix if prslki_input is None else prslki_input
