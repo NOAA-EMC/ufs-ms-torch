@@ -2577,8 +2577,9 @@ def run_simulation(
                         dt,
                         strict=strict,
                     )
+                    # An unedited boundary keeps its carried diagnostics; an edited one takes the new values.
                     _retain_boundary_diagnostics_when(
-                        state, cold_or_carried, ~resume_from_restart
+                        state, cold_or_carried, resume_from_restart
                     )
                 # Ordinary forward continuation consumes the complete boundary
                 # snapshot directly. Re-deriving rho_p/rtheta_p/pressure_p here

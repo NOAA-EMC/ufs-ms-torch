@@ -288,7 +288,8 @@ the effect.
 - The frozen fraction of precipitation is the frozen amount divided by the total precipitation, convective rain
   included.
 - Precipitation that the canopy intercepts exchanges heat with the canopy, and drip exchanges heat with the
-  ground once, without the 20 W m-2 limit.
+  ground once. As in Noah-MP, each of these heat fluxes is limited to 20 W m-2 for stability; heat beyond the
+  limit is not passed on.
 - The canopy stores heat in its biomass and intercepted water from its temperature at the start of the step.
   Canopy water melts or freezes from that stored heat, root water arrives with its heat, and evaporation,
   transpiration and dew are solved with the canopy heat inside the water available. Plant biomass that snow

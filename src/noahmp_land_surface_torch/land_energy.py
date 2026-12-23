@@ -18,6 +18,7 @@ It reads only the Noah-MP table file and takes tensor state prepared by the call
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 from functools import lru_cache
@@ -1945,7 +1946,9 @@ def _soilwater_limit_liquid_faces(liquid, trial, depth, faces, dt, precipitation
             "unfunded soil-water surface or root sink")
         total = down + up
         supply = torch.minimum(total, torch.clamp_min(budget, 0.))
-        take_down = torch.minimum(down, supply * (down / torch.where(total > 0., total, 1.)))
+        # The derivative of down / total divides by total**2, which underflows to zero below sqrt(tiny).
+        floor = math.sqrt(torch.finfo(total.dtype).tiny)
+        take_down = torch.minimum(down, supply * (down / torch.where(total > floor, total, 1.)))
         take_up = torch.minimum(up, supply - take_down)
         actual_down = torch.where(ready, take_down, actual_down)
         actual_up = torch.where(ready, take_up, actual_up)

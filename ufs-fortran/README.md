@@ -103,8 +103,8 @@ differ and the largest difference, and exits with 0 only if no value differs.
 
 We checked this with release 0.4.1 on the 240 km mesh (x1.10242, initial condition 2024-05-21 00Z, one rank, macOS
 arm64): no value differs at 1 h with time steps of 5, 12 and 20 minutes, or after each step of the 20-minute run. We
-checked release 0.6.0 on the 60 km mesh (x1.163842, initial condition 2024-05-21 00Z, one rank, macOS arm64): no
-value differs at 1 h.
+checked release 0.6.0 on the 60 km mesh (x1.163842, initial condition 2024-05-21 00Z, one rank, macOS arm64) and
+release 0.6.1 on the 240 km mesh with a 20-minute step: no value differs at 1 h.
 
 ### A PyTorch that uses the system math library
 

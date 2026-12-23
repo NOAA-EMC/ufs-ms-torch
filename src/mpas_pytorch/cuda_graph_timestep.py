@@ -19,6 +19,8 @@ by identity while its tensors go stale.
 
 from __future__ import annotations
 
+import contextlib
+import gc
 import weakref
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -160,6 +162,19 @@ def _capture_device(device: torch.device) -> torch.device:
 _GRAPH_POOLS: dict[int, tuple[Any, weakref.WeakSet]] = {}
 
 
+@contextlib.contextmanager
+def _no_collection_in_capture():
+    """Keep the garbage collector off during a capture. Collecting a dead Triton kernel unloads its module, which
+    CUDA does not permit while a stream is capturing: the capture would fail."""
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if enabled:
+            gc.enable()
+
+
 def _cuda_capture(record: Callable[[], None]) -> Callable[[], None]:
     """Record ``record`` without running it; return the replay launcher.
 
@@ -179,7 +194,7 @@ def _cuda_capture(record: Callable[[], None]) -> Callable[[], None]:
         entry = _GRAPH_POOLS[device] = (torch.cuda.graph_pool_handle(), weakref.WeakSet())
     pool, owners = entry
     # NCCL's watchdog thread queries events; only this thread is recorded.
-    with torch.cuda.graph(graph, pool=pool, capture_error_mode="thread_local"):
+    with _no_collection_in_capture(), torch.cuda.graph(graph, pool=pool, capture_error_mode="thread_local"):
         record()
     owners.add(graph)
     return graph.replay

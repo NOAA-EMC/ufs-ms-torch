@@ -617,6 +617,11 @@ def _ground_precip_after_interception(
     pahg = torch.where(fveg <= 0.0, 0.0, pah_cg / canopy_denominator)
     pahb = torch.where(fveg <= 0.0, pah_cg + pah_ag,
                        torch.where(fveg >= 1.0, 0.0, pah_ag / bare_denominator))
+    # Noah-MP's stability limits: this heat uses the leaf and ground temperatures of the previous step, outside the
+    # energy solve. Without the limits, heavy drip can make the ground temperature oscillate and diverge.
+    pahv = torch.clamp(pahv, min=-20.0, max=20.0)
+    pahg = torch.clamp(pahg, min=-20.0, max=20.0)
+    pahb = torch.clamp(pahb, min=-20.0, max=20.0)
     return (*water, pahv, pahg, pahb)
 
 
