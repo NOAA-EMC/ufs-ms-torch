@@ -6,18 +6,18 @@ import sys
 
 import pytest
 
-# Only operations with one correct rounding: compiled and eager values are equal with every math library.
+# Whole numbers, so nothing rounds: compiled and eager values are equal on every processor and math library.
 PHYSICS = """
 import torch
 
 def flux(x):
-    return x / (x + 1.0) * 3.0
+    return x * 3.0
 
 def step(x, y):
     return flux(x) + y * y
 
 def drag(x):
-    return torch.sqrt(x) - x
+    return x * x - x
 """
 RUN = """
 import json, sys
@@ -27,7 +27,7 @@ from mpas_pytorch import region_compile
 from ufs_mpas_ccpp.compile import store
 import physics
 
-x = torch.linspace(0.0, 2.0, 40, dtype=torch.float64).reshape(8, 5)
+x = torch.arange(40, dtype=torch.float64).reshape(8, 5)
 with torch.no_grad(), store.compiled_regions(sys.argv[1], {"dtype": "float64"}, device=torch.device("cpu")) as regions:
     step, drag = (region_compile.compile_region(f, key=region_compile.region_key(f.__name__, f), fullgraph=True,
                                                 dynamic=False) for f in (physics.step, physics.drag))
